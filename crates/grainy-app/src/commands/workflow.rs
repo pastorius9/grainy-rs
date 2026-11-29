@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use grainy_core::Settings;
 use grainy_engine::files::{load_photo, Photo};
 use grainy_engine::{CameraSource, Externals};
-use grainy_service::auto::{auto_records, auto_values, AutoKind, AutoSource};
+use grainy_service::auto::{auto_records, batch_auto_values, AutoKind, AutoSource};
 use grainy_service::Failure;
 use ndarray::Array2;
 use serde_json::{json, Map, Value};
@@ -316,6 +316,7 @@ enum AutoValue {
 
 /// The engine behind `photo_service.auto_values`: the 720-pixel source of a photo (or its offline preview) and
 /// the computation of the kind.
+#[derive(Clone)]
 struct Engine {
     kind: AutoKind,
     amount: f64,
@@ -417,8 +418,9 @@ fn start_auto(cx: &mut AppContext, auto: Auto, records: Vec<Value>) {
                 work_shared.set_done(n);
                 handle.progress(n, total, tr(label));
             };
-            let (values, _) = auto_values(&load, &mut engine, Some(handle.cancel_flag()), Some(&mut progress), true)
-                .map_err(|e| e.to_string())?;
+            let (values, _) =
+                batch_auto_values(kind, &load, &mut engine, Some(handle.cancel_flag()), Some(&mut progress), true)
+                    .map_err(|e| e.to_string())?;
             let Some(values) = values else { return Ok(Outcome::Cancelled) };
             let mut edits = Vec::new();
             let mut samples = Vec::new();

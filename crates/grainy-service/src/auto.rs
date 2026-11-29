@@ -97,6 +97,59 @@ pub fn auto_values<S: AutoSource>(
     Ok((Some(values), errors))
 }
 
+/// Compute independent tone and colour values with a bounded number of live RAW decodes.
+/// Report results, errors and progress in selection order. The caller writes the completed batch.
+pub fn batch_auto_values<S: AutoSource + Clone + Send>(
+    kind: AutoKind,
+    records: &[Value],
+    source: &mut S,
+    cancel: Option<&AtomicBool>,
+    mut progress: Option<&mut dyn FnMut(usize)>,
+    strict: bool,
+) -> Result<AutoValues<S::Value>>
+where
+    S::Value: Send,
+{
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let lanes = (threads / 4).clamp(1, 4);
+    if !matches!(kind, AutoKind::Tone | AutoKind::Color) || records.len() <= 1 || lanes == 1 {
+        return auto_values(records, source, cancel, progress, strict);
+    }
+    let mut values = Vec::with_capacity(records.len());
+    let mut errors = Vec::new();
+    for batch in records.chunks(lanes) {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Ok((None, errors));
+        }
+        let completed = std::thread::scope(|scope| -> Result<bool> {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|record| {
+                    let mut lane = S::clone(source);
+                    scope.spawn(move || auto_values(std::slice::from_ref(record), &mut lane, cancel, None, strict))
+                })
+                .collect();
+            for handle in handles {
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Ok(false);
+                }
+                let (one, failed) = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                errors.extend(failed);
+                let Some(one) = one else { return Ok(false) };
+                values.extend(one);
+                if let Some(update) = progress.as_mut() {
+                    update(values.len());
+                }
+            }
+            Ok(true)
+        })?;
+        if !completed || cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            return Ok((None, errors));
+        }
+    }
+    Ok((Some(values), errors))
+}
+
 /// The kinds of `photo_service.auto_job`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoKind {
@@ -139,4 +192,48 @@ pub fn auto_records(kind: AutoKind, records: &[Value]) -> Result<Vec<Value>> {
             Ok(Value::Object(record))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[derive(Clone)]
+    struct IdSource;
+    impl AutoSource for IdSource {
+        type Image = i64;
+        type Value = i64;
+        fn load(&mut self, record: &Value, _: &Path) -> std::result::Result<i64, Failure> {
+            self.offline(record)
+        }
+        fn offline(&mut self, record: &Value) -> std::result::Result<i64, Failure> {
+            match record["id"].as_i64().unwrap() {
+                3 => Err(Failure::new("ValueError", "missing test packet")),
+                id => Ok(id),
+            }
+        }
+        fn compute(&mut self, image: i64, _: &Value) -> std::result::Result<i64, Failure> {
+            Ok(image)
+        }
+    }
+
+    #[test]
+    fn ordered_batch_preserves_errors_and_stops_reporting_when_cancelled() {
+        let path = std::env::temp_dir().join(format!("grainy-auto-test-{}", std::process::id()));
+        let records: Vec<_> = (1..10).rev().map(|id| json!({"id":id, "path":path, "settings":{}})).collect();
+        let expected = auto_values(&records, &mut IdSource, None, None, false).unwrap();
+        let actual = batch_auto_values(AutoKind::Tone, &records, &mut IdSource, None, None, false).unwrap();
+        assert_eq!(actual, expected);
+
+        let cancel = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let mut stop = |n| {
+            progress.push(n);
+            cancel.store(true, Ordering::SeqCst);
+        };
+        let (values, _) =
+            batch_auto_values(AutoKind::Color, &records, &mut IdSource, Some(&cancel), Some(&mut stop), true).unwrap();
+        assert!(values.is_none());
+        assert_eq!(progress, [1]);
+    }
 }

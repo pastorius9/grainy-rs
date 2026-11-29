@@ -9,7 +9,7 @@ use std::path::Path;
 use grainy_core::{Image, Settings};
 use grainy_engine::files::{load_photo, Photo};
 use grainy_engine::{CameraSource, Externals, Options, Output};
-use grainy_service::auto::{auto_values, AutoKind, AutoSource};
+use grainy_service::auto::{batch_auto_values, AutoKind, AutoSource};
 use grainy_service::targets::{access, Access};
 use grainy_service::{Error, Failure};
 use ndarray::{Array2, Array3};
@@ -219,6 +219,7 @@ pub(crate) enum AutoValue {
     Sample(Array2<f32>),
 }
 
+#[derive(Clone)]
 struct AutoEngine<'a> {
     kind: AutoKind,
     amount: f64,
@@ -300,12 +301,13 @@ pub(crate) fn auto_outcome(
 ) -> AutoOutcome {
     let mut engine = AutoEngine { kind, amount, directory };
     let mut progress = |n: usize| job.set_done(n as i64);
-    let (values, errors) = match auto_values(load, &mut engine, Some(&job.cancel), Some(&mut progress), false) {
-        Err(error) => {
-            return AutoOutcome::Failed(format!("could not read or compute: {}", crate::util::english(&error)))
-        }
-        Ok(pair) => pair,
-    };
+    let (values, errors) =
+        match batch_auto_values(kind, load, &mut engine, Some(&job.cancel), Some(&mut progress), false) {
+            Err(error) => {
+                return AutoOutcome::Failed(format!("could not read or compute: {}", crate::util::english(&error)))
+            }
+            Ok(pair) => pair,
+        };
     let Some(values) = values else { return AutoOutcome::Cancelled };
     let normal = |value: Value| grainy_service::normalized(&value).unwrap_or(value);
     if kind == AutoKind::Roll {
