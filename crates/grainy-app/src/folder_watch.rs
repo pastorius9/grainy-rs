@@ -138,6 +138,7 @@ fn reconcile(sync: &mut FolderSync, catalog: &Catalog) {
 /// Once per frame: the start and interval timers of `FolderSync`, the check when the window becomes active, and
 /// the 20 second timer of the watched folders.
 pub fn poll(cx: &mut AppContext) {
+    crate::edit_in::poll(cx);
     if cx.doc.library_folder().is_none() || cx.state::<WatchState>().automatic_off {
         return;
     }

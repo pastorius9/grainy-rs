@@ -139,6 +139,7 @@ pub const REGISTRY: &[&[Command]] = &[
     feedback::COMMANDS,
     crate::hdr::COMMANDS,
     crate::filter_bar::COMMANDS,
+    crate::edit_in::COMMANDS,
 ];
 
 /// All commands.

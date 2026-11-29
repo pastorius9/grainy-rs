@@ -40,6 +40,7 @@ pub static EXTRA: &[Shortcut] = &[
     extra_row("분류", &["Ctrl+Shift+G"], "선택 사진 스택 해제", "stacks.unstack", "", false),
     extra_row("분류", &["Ctrl+Shift+N"], "새 컬렉션 만들기", "collections.new", "", false),
     extra_row("파일", &["Ctrl+R"], "탐색기·Finder에서 폴더 열기", "photo.show_folder", "", false),
+    extra_row("파일", &["Ctrl+Alt+E"], "외부 편집기로 편집", "photo.edit_in", "", false),
 ];
 
 /// Shift+key Auto-Advance culling bindings (Lightroom Classic parity: Shift+P/X/U/0–9 advance to the next photo).

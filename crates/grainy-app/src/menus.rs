@@ -30,6 +30,7 @@ const FILES: &[Entry] = &[
     ("카탈로그 검사", "file.integrity"),
     ("선택 사진 미리보기 다시 만들기", "file.rebuild_previews"),
     ("누락 폴더 다시 연결", "file.relink_folder"),
+    (crate::system_open::SHOW_FOLDER_IN_FILE_MANAGER, "photo.show_folder"),
 ];
 
 const LIBRARY: &[Entry] = &[
@@ -196,7 +197,11 @@ impl AppContext {
             ui.menu_button(tr(TITLES[4]), |ui| entries(ui, self, COLLECTIONS));
             ui.menu_button(tr(TITLES[5]), |ui| entries(ui, self, SYNC));
             ui.menu_button(tr(TITLES[6]), |ui| entries(ui, self, EXTRAS));
-            ui.menu_button(tr(TITLES[7]), |ui| entries(ui, self, WORKFLOW));
+            ui.menu_button(tr(TITLES[7]), |ui| {
+                entries(ui, self, WORKFLOW);
+                ui.separator();
+                ui.menu_button(tr("외부 편집기로 편집"), |ui| crate::edit_in::draw_submenu(ui, self));
+            });
             ui.menu_button(tr(TITLES[8]), |ui| self.settings_menu(ui));
         });
     }
@@ -292,6 +297,7 @@ impl AppContext {
             command(ui, self, "업데이트 확인…", "settings.update_check", Invocation::default());
         }
         command(ui, self, "AI 연결 (MCP)…", "ai.connection", Invocation::default());
+        command(ui, self, "외부 편집기 설정…", "edit_in.settings", Invocation::default());
         ui.separator();
         command(ui, self, "이번 버전의 달라진 점…", "settings.whats_new", Invocation::default());
         command(ui, self, "Grainy 정보…", "settings.about", Invocation::default());

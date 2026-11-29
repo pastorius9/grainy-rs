@@ -7,7 +7,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use grainy_codecs::ColorManager;
 use grainy_core::Settings;
@@ -335,11 +335,20 @@ fn side_replies_keep_the_renderer_busy_until_consumed() {
     assert!(worker.idle());
 }
 
+/// On-disk file stamp `(mtime, byte_len)` used to invalidate cached decoded sources when an external editor saves.
+type FileStamp = Option<(Option<SystemTime>, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
 /// A loaded source and what a develop needs to know about it.
 struct Source {
     path: PathBuf,
     resolution: Resolution,
     load_settings: LoadSettings,
+    file_stamp: FileStamp,
     photo: Arc<Photo>,
     token: u64,
     /// The file's oriented, uncropped (width, height).
@@ -422,6 +431,7 @@ fn loaded_source(
         path: path.to_path_buf(),
         resolution,
         load_settings: LoadSettings::new(path, settings),
+        file_stamp: file_stamp(path),
         photo,
         token,
         original,
@@ -501,6 +511,7 @@ impl PreviewState {
             path: parent.path.clone(),
             resolution: parent.resolution,
             load_settings: LoadSettings::new(&parent.path, settings),
+            file_stamp: parent.file_stamp,
             photo: Arc::new(photo),
             token: self.tokens,
             original: parent.original,
@@ -512,11 +523,10 @@ impl PreviewState {
 
     fn source(&mut self, job: &PreviewJob) -> Result<usize, String> {
         let key = LoadSettings::new(&job.path, &job.settings);
-        if let Some(at) = self
-            .sources
-            .iter()
-            .position(|s| s.path == job.path && s.resolution == job.resolution && s.load_settings == key)
-        {
+        let stamp = file_stamp(&job.path);
+        if let Some(at) = self.sources.iter().position(|s| {
+            s.path == job.path && s.resolution == job.resolution && s.load_settings == key && s.file_stamp == stamp
+        }) {
             // Most recently used last.
             let source = self.sources.remove(at);
             self.sources.push(source);
@@ -560,8 +570,10 @@ impl PreviewState {
     /// open photo's source stays). Errors are left for the real load to report.
     fn prefetch(&mut self, job: &PrefetchJob) -> bool {
         let key = LoadSettings::new(&job.path, &job.settings);
-        if self.sources.iter().any(|s| s.path == job.path && s.resolution == Resolution::Fit && s.load_settings == key)
-            || !grainy_library::file_access::present(&job.path)
+        let stamp = file_stamp(&job.path);
+        if self.sources.iter().any(|s| {
+            s.path == job.path && s.resolution == Resolution::Fit && s.load_settings == key && s.file_stamp == stamp
+        }) || !grainy_library::file_access::present(&job.path)
         {
             return false;
         }
@@ -836,6 +848,7 @@ fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
             path: path.clone(),
             resolution,
             load_settings: LoadSettings::new(&path, &job.settings),
+            file_stamp: None,
             photo: Arc::new(Photo::Linear(grainy_testkit::input("garden"))),
             token,
             original: (257, 193),
@@ -942,7 +955,10 @@ struct ThumbnailState {
 impl ThumbnailState {
     fn source(&mut self, path: &Path, settings: &Settings) -> Result<usize, String> {
         let key = LoadSettings::new(path, settings);
-        if let Some(at) = self.sources.iter().position(|s| s.path == path && s.load_settings == key) {
+        let stamp = file_stamp(path);
+        if let Some(at) = self.sources.iter().position(|s| {
+            s.path == path && s.load_settings == key && s.file_stamp == stamp
+        }) {
             let source = self.sources.remove(at);
             self.sources.push(source);
             return Ok(self.sources.len() - 1);

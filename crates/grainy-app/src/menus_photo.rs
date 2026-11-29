@@ -403,5 +403,7 @@ impl AppContext {
         }
         let nodes = current(self);
         draw(ui, self, &nodes);
+        ui.separator();
+        ui.menu_button(tr("외부 편집기로 편집"), |ui| crate::edit_in::draw_submenu(ui, self));
     }
 }
