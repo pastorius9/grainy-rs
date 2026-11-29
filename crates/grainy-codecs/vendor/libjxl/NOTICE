@@ -1,0 +1,26 @@
+JPEG XL encoding
+================
+
+libjxl 0.13.0, BSD-3-Clause and accompanying patent grant. The JPEG XL Project Authors.
+Source distribution: jpegxl-src 0.13.0
+https://static.crates.io/crates/jpegxl-src/jpegxl-src-0.13.0.crate
+Original SHA-256: fd1f5e5beddf52828c072887b7c10e0beea1651d39534e9e95f82710fd259ee7
+Only the upstream libjxl source subtree is used. The vendored source archive omits unused
+dependencies and ancillary files. No Rust crate wrapper is linked or compiled.
+Build-time change: native/jxl/build.rs disables the DecideIfWantICC call inside
+JxlEncoderSetICCProfile, retaining the supplied ICC bytes in lossy XYB codestreams.
+Upstream: https://github.com/libjxl/libjxl/tree/v0.13.0
+
+Included parts from this same distribution (revision pins from upstream deps.sh):
+- Highway 1.2.0, 457c891775a7397bdb0376bb1031e6e027af1c48, Apache-2.0 or BSD-3-Clause.
+  https://github.com/google/highway/tree/457c891775a7397bdb0376bb1031e6e027af1c48
+- Brotli 1.2.1, db24a98aed38a16de78cc05ca15cdd8dc2a0d92d, MIT.
+  https://github.com/google/brotli/tree/db24a98aed38a16de78cc05ca15cdd8dc2a0d92d
+- skcms 2025-09-16, 96d9171c94b937a1b5f0293de7309ac16311b722, BSD-3-Clause.
+  https://github.com/google/skcms/tree/96d9171c94b937a1b5f0293de7309ac16311b722
+- Some upstream build and support files carry Apache-2.0 notices; their headers are retained.
+
+Source-only extras retain the APNG Disassembler 2.8 notice (zlib) and the Highway
+contrib random generator dedication (CC0-1.0). Neither is linked by Grainy.
+
+The complete licence texts and patent grant accompany this notice.

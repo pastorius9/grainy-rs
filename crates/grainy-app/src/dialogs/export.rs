@@ -111,7 +111,10 @@ fn form(ui: &mut Ui, options: &mut ExportOptions) -> (Option<bool>, bool) {
     });
     row(ui, &tr("품질"), |ui| {
         if options.format_name() == "JPEG XL" {
-            widgets::label(ui, &tr("16비트 무손실"), t::MUTED, t::FONT_SIZE);
+            ui.add_enabled(!options.jxl_lossless, egui::DragValue::new(&mut options.quality).range(0..=100));
+            widgets::checkbox(ui, &mut options.jxl_lossless, &tr("무손실"));
+            ui.selectable_value(&mut options.jxl_8bit, true, tr("8비트"));
+            ui.selectable_value(&mut options.jxl_8bit, false, tr("16비트"));
         } else {
             ui.add_enabled(fields.quality, egui::DragValue::new(&mut options.quality).range(40..=100));
         }

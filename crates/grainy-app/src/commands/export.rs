@@ -25,6 +25,10 @@ pub const COMMANDS: &[Command] = &[
     },
     Command { id: "export.quick_small", label: "JPG (작은 크기 · 2048px)", enabled: can_quick, run: quick_small },
     Command { id: "export.quick_large", label: "JPG (원본 크기)", enabled: can_quick, run: quick_large },
+    Command { id: "export.quick_jxl", label: "JPEG XL (품질 85)", enabled: can_quick, run: quick_jxl },
+    Command {
+        id: "export.quick_jxl_lossless", label: "JPEG XL (무손실)", enabled: can_quick, run: quick_jxl_lossless
+    },
     Command { id: "export.quick_original", label: "원본 + 설정", enabled: can_quick, run: quick_original },
     Command { id: "export.history", label: "내보내기 기록…", enabled: always, run: show_history },
     Command { id: "export.reset_history", label: "내보내기 상태 초기화", enabled: always, run: reset_history },
@@ -170,6 +174,14 @@ fn quick_small(cx: &mut AppContext, _: &Invocation) {
 
 fn quick_large(cx: &mut AppContext, _: &Invocation) {
     quick(cx, "large");
+}
+
+fn quick_jxl(cx: &mut AppContext, _: &Invocation) {
+    quick(cx, "jxl");
+}
+
+fn quick_jxl_lossless(cx: &mut AppContext, _: &Invocation) {
+    quick(cx, "jxl-lossless");
 }
 
 fn quick_original(cx: &mut AppContext, _: &Invocation) {

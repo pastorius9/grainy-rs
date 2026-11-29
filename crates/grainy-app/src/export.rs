@@ -60,8 +60,10 @@ pub struct ExportOptions {
     pub folder: String,
     /// Index in [`FORMATS`].
     pub format: usize,
-    /// 40–100.
+    /// JPEG XL accepts 0–100. Other formats retain their 40–100 range.
     pub quality: u32,
+    pub jxl_lossless: bool,
+    pub jxl_8bit: bool,
     /// Long side in pixels; 0 keeps the original size.
     pub longest: u32,
     /// Index in [`COLOR_SPACES`].
@@ -78,6 +80,8 @@ impl Default for ExportOptions {
             folder: String::new(),
             format: 0,
             quality: 95,
+            jxl_lossless: false,
+            jxl_8bit: false,
             longest: 0,
             color_space: 0,
             keep_metadata: false,
@@ -126,12 +130,12 @@ impl ExportOptions {
     pub fn fields(&self) -> Fields {
         let f = self.format_name();
         Fields {
-            quality: matches!(f, "JPEG" | "AVIF" | "AVIF HDR 10-bit"),
+            quality: matches!(f, "JPEG" | "AVIF" | "AVIF HDR 10-bit") || (f == "JPEG XL" && !self.jxl_lossless),
             color_space: !matches!(f, "AVIF HDR 10-bit" | "TIFF HDR 32-bit" | "Original" | "JPEG XL"),
             longest: f != "Original",
             keep_metadata: f != "Original",
             grayscale: matches!(f, "JPEG" | "PNG" | "TIFF 8-bit" | "TIFF 16-bit"),
-            dither: matches!(f, "JPEG" | "AVIF" | "PNG" | "TIFF 8-bit"),
+            dither: matches!(f, "JPEG" | "AVIF" | "PNG" | "TIFF 8-bit") || (f == "JPEG XL" && self.jxl_8bit),
         }
     }
 
@@ -146,6 +150,8 @@ impl ExportOptions {
         self.format = index.min(FORMATS.len() - 1);
         if self.format_name() == "JPEG XL" {
             self.color_space = 0;
+        } else {
+            self.quality = self.quality.max(40);
         }
     }
 
@@ -166,6 +172,10 @@ impl ExportOptions {
         map.insert("folder".into(), self.folder.clone().into());
         map.insert("format".into(), self.format_name().into());
         map.insert("quality".into(), self.quality.into());
+        if self.format_name() == "JPEG XL" {
+            map.insert("jxl_lossless".into(), self.jxl_lossless.into());
+            map.insert("jxl_8bit".into(), self.jxl_8bit.into());
+        }
         map.insert("longest".into(), self.longest.into());
         map.insert("color_space".into(), COLOR_SPACES[self.color_space.min(3)].into());
         map.insert("keep_metadata".into(), self.keep_metadata.into());
@@ -183,6 +193,9 @@ impl ExportOptions {
         let space = text("color_space");
         Self {
             folder: text("folder"),
+            // Presets from lossless-only releases continue to produce lossless 16-bit files.
+            jxl_lossless: format == "JPEG XL" && flag("jxl_lossless"),
+            jxl_8bit: saved.get("jxl_8bit").and_then(Value::as_bool).unwrap_or(false),
             format: FORMATS.iter().position(|f| *f == format).unwrap_or(0),
             quality: saved.get("quality").and_then(Value::as_u64).unwrap_or(95) as u32,
             longest: saved.get("longest").and_then(Value::as_u64).unwrap_or(0) as u32,
@@ -199,6 +212,8 @@ impl ExportOptions {
         grainy_service::export::ExportOptions {
             format: self.format_name().to_owned(),
             quality: i64::from(self.quality),
+            jxl_lossless: self.jxl_lossless,
+            jxl_8bit: self.jxl_8bit,
             longest: Longest::Side(i64::from(self.longest)),
             color_space: COLOR_SPACES[self.color_space.min(3)].to_owned(),
             keep_metadata: self.keep_metadata,
@@ -214,7 +229,9 @@ impl ExportOptions {
             parse_format(self.format_name()).ok_or_else(|| format!("unknown format {}", self.format_name()))?;
         Ok(ExportRequest {
             format,
-            quality: f64::from(self.quality.clamp(40, 100)),
+            quality: f64::from(self.quality.clamp(if self.format_name() == "JPEG XL" { 0 } else { 40 }, 100)),
+            jxl_lossless: self.jxl_lossless,
+            jxl_8bit: self.jxl_8bit,
             longest: (self.longest > 0).then_some(SizeLimit::Longest(self.longest as usize)),
             color_space: COLOR_SPACES[self.color_space.min(3)].to_owned(),
             keep_metadata: self.keep_metadata,
@@ -462,7 +479,8 @@ impl Exporter for AppExporter {
             keywords: get("keywords").as_str().unwrap_or_default().to_owned(),
             grayscale: options.grayscale,
             dither: options.dither,
-            jxl_lossless: format == grainy_codecs::ExportFormat::JpegXl,
+            jxl_lossless: options.jxl_lossless,
+            jxl_8bit: options.jxl_8bit,
         };
         let path = get("path");
         let settings = get("settings").as_object().cloned().unwrap_or_default();

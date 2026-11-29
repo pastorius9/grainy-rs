@@ -377,7 +377,8 @@ impl grainy_service::export::Exporter for EngineExporter {
             keywords: get(job.record, "keywords").as_str().unwrap_or("").to_owned(),
             grayscale: options.grayscale,
             dither: options.dither,
-            jxl_lossless: format == grainy_codecs::ExportFormat::JpegXl,
+            jxl_lossless: options.jxl_lossless,
+            jxl_8bit: options.jxl_8bit,
         };
         let path = get(job.record, "path").as_str().unwrap_or("");
         let (w, h) = grainy_engine::files::export_photo(path, job.destination, &settings_of(job.record), &request)

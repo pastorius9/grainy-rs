@@ -2,6 +2,8 @@
 
 mod hdr_avif;
 mod jpeg;
+#[allow(unsafe_code)]
+mod jxl;
 mod metadata;
 mod pixels;
 mod raster;

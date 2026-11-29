@@ -5,7 +5,7 @@
 use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
-pub const ENGLISH: [(&str, &str); 114] = [
+pub const ENGLISH: [(&str, &str); 119] = [
     ("Grainy RS {0}의 달라진 점", "What's new in Grainy RS {0}"),
     ("Grainy RS가 {0} 버전으로 업데이트되었습니다.", "Grainy RS has been updated to version {0}."),
     ("AI에게 시키기 (로그인·모델 선택)…", "Ask AI (Sign In · Model)…"),
@@ -113,6 +113,11 @@ pub const ENGLISH: [(&str, &str); 114] = [
     ("아니요", "No"),
     ("원본 파일은 그대로 남습니다.", "The original files stay where they are."),
     ("준비됨", "Ready"),
+    ("무손실", "Lossless"),
+    ("JPEG XL (품질 85)", "JPEG XL (quality 85)"),
+    ("JPEG XL (무손실)", "JPEG XL (lossless)"),
+    ("8비트", "8-bit"),
+    ("16비트", "16-bit"),
     ("저장", "Save"),
     (
         "밝기 차이가 거의 없어 자동톤을 적용하지 않았습니다.",

@@ -192,8 +192,7 @@ fn the_format_list_and_the_fields_each_format_enables() {
             ("grayscale", fields.grayscale),
             ("dither", fields.dither),
         ] {
-            // The Rust JPEG XL writer is always lossless; the historical dialog enabled quality.
-            let expected = enabled[key].as_bool().unwrap() && !(name == "JPEG XL" && key == "quality");
+            let expected = enabled[key].as_bool().unwrap();
             assert_eq!(expected, value, "{name}: {key}");
         }
         assert_eq!(COLOR_SPACES[options.color_space], row["color_space"].as_str().unwrap(), "{name}: colour space");
@@ -825,4 +824,27 @@ fn the_failure_box_korean() {
 #[test]
 fn the_failure_box_english() {
     failures_snapshot(Language::English, "export-failures-en");
+}
+
+#[test]
+fn jxl_presets_and_previous_settings_round_trip() {
+    for (preset, lossless) in [("jxl", false), ("jxl-lossless", true)] {
+        let map = grainy_library::quick_export::preset(preset).unwrap();
+        let mut options = ExportOptions::from_saved(&map);
+        assert_eq!(options.format_name(), "JPEG XL");
+        assert_eq!(options.jxl_lossless, lossless);
+        assert!(!options.jxl_8bit);
+        assert_eq!(options.quality, 85);
+        options.folder = ".".into();
+        options.jxl_8bit = true;
+        options.quality = 0;
+        let saved = Value::Object(options.saved());
+        let stored = grainy_library::quick_export::validate_previous(&saved, false).unwrap();
+        assert_eq!(ExportOptions::from_saved(&stored), options);
+        let mut old = stored;
+        old.remove("jxl_lossless");
+        old.remove("jxl_8bit");
+        let migrated = ExportOptions::from_saved(&old);
+        assert!(migrated.jxl_lossless && !migrated.jxl_8bit);
+    }
 }

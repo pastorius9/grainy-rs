@@ -19,6 +19,13 @@ crate of the release build with its version and licence. Per-crate details are i
 LibRaw's parallel decoders use the MSVC OpenMP runtime (`vcomp140.dll`, part of the Microsoft Visual C++
 Redistributable), which is shipped beside the Windows executables.
 
+- **libjxl 0.13.0** (JPEG XL encoding, BSD-3-Clause with patent grant), statically linked with
+  **Highway 1.2.0** (Apache-2.0 or BSD-3-Clause), **Brotli 1.2.1** (MIT), and **skcms**
+  (2025-09-16, BSD-3-Clause). The upstream build files use Apache-2.0. The source-only
+  APNG Disassembler 2.8 (zlib) and Highway contrib random generator (CC0-1.0) retain their notices.
+  [Source archive](https://static.crates.io/crates/jpegxl-src/jpegxl-src-0.13.0.crate).
+  [Exact revisions and licence texts](crates/grainy-codecs/vendor/libjxl/NOTICE).
+
 ## Code ported from other projects
 
 | Source | Where | Licence |

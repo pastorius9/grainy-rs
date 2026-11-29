@@ -40,12 +40,13 @@ pub fn suffix(format: &str) -> Option<&'static str> {
 
 /// Port of `quick_export.preset`: `small`, `large` or `original`; anything else is a `ValueError(kind)`.
 pub fn preset(kind: &str) -> Result<Map<String, Value>> {
-    if !["small", "large", "original"].contains(&kind) {
+    let jxl = matches!(kind, "jxl" | "jxl-lossless");
+    if !jxl && !["small", "large", "original"].contains(&kind) {
         return Err(Error::value(kind));
     }
-    let value = json!({
-        "format": if kind == "original" { "Original" } else { "JPEG" },
-        "quality": if kind == "small" { 80 } else { 100 },
+    let mut value = json!({
+        "format": if jxl { "JPEG XL" } else if kind == "original" { "Original" } else { "JPEG" },
+        "quality": if jxl { 85 } else if kind == "small" { 80 } else { 100 },
         "longest": if kind == "small" { 2048 } else { 0 },
         "color_space": "sRGB",
         "keep_metadata": false,
@@ -53,6 +54,10 @@ pub fn preset(kind: &str) -> Result<Map<String, Value>> {
         "grayscale": true,
         "dither": true,
     });
+    if jxl {
+        value["jxl_lossless"] = (kind == "jxl-lossless").into();
+        value["jxl_8bit"] = false.into();
+    }
     Ok(value.as_object().cloned().unwrap_or_default())
 }
 
@@ -81,7 +86,15 @@ pub fn validate_previous(value: &Value, hdr_feature: bool) -> Option<Map<String,
     if !FORMATS.contains(&format) || (matches!(format, "TIFF HDR 32-bit" | "AVIF HDR 10-bit") && !hdr_feature) {
         return None;
     }
-    if !is_int_in(&result["quality"], 40, 100) || !is_int_in(&result["longest"], 0, 30000) {
+    let minimum = if format == "JPEG XL" { 0 } else { 40 };
+    if format == "JPEG XL" {
+        for key in ["jxl_lossless", "jxl_8bit"] {
+            if let Some(value) = object.get(key) {
+                result.insert(key.into(), value.as_bool()?.into());
+            }
+        }
+    }
+    if !is_int_in(&result["quality"], minimum, 100) || !is_int_in(&result["longest"], 0, 30000) {
         return None;
     }
     if !["sRGB", "Adobe RGB", "Display P3", "ProPhoto RGB"].contains(&result["color_space"].as_str()?) {

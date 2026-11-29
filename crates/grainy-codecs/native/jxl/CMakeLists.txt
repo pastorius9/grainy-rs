@@ -1,0 +1,20 @@
+cmake_minimum_required(VERSION 3.20)
+project(grainy_jxl LANGUAGES C CXX)
+# libjxl uses __FILE__ in diagnostics. Keep native source paths reproducible in both packages.
+if(MSVC)
+    cmake_path(NATIVE_PATH CMAKE_BINARY_DIR NORMALIZE native_build)
+    add_compile_options(/experimental:deterministic "/pathmap:${native_build}=/build/jxl")
+else()
+    add_compile_options("-ffile-prefix-map=${CMAKE_BINARY_DIR}=/build/jxl")
+endif()
+set(FETCHCONTENT_FULLY_DISCONNECTED ON)
+foreach(option BUILD_TESTING BUILD_SHARED_LIBS JPEGXL_ENABLE_TOOLS JPEGXL_ENABLE_DOXYGEN
+        JPEGXL_ENABLE_MANPAGES JPEGXL_ENABLE_BENCHMARK JPEGXL_ENABLE_EXAMPLES JPEGXL_ENABLE_JNI
+        JPEGXL_ENABLE_SJPEG JPEGXL_ENABLE_OPENEXR JPEGXL_BUNDLE_LIBPNG JPEGXL_ENABLE_TCMALLOC)
+    set(${option} OFF CACHE BOOL "" FORCE)
+endforeach()
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/archives")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/archives")
+add_subdirectory("${CMAKE_BINARY_DIR}/libjxl" upstream EXCLUDE_FROM_ALL)
+add_library(grainy_jxl STATIC encode.c)
+target_link_libraries(grainy_jxl PRIVATE jxl jxl_threads)

@@ -607,6 +607,10 @@ pub struct ExportOptions {
     pub format: String,
     /// `quality`.
     pub quality: i64,
+    /// Select lossless JXL encoding.
+    pub jxl_lossless: bool,
+    /// Use eight-bit JXL samples.
+    pub jxl_8bit: bool,
     /// `longest`.
     pub longest: Longest,
     /// `color_space`.
@@ -625,6 +629,8 @@ impl Default for ExportOptions {
         Self {
             format: "JPEG".into(),
             quality: 95,
+            jxl_lossless: false,
+            jxl_8bit: false,
             longest: Longest::Side(0),
             color_space: "sRGB".into(),
             keep_metadata: false,

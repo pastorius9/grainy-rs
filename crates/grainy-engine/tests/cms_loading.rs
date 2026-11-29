@@ -55,6 +55,28 @@ fn avif_and_jpeg_xl_exports_reopen_in_linear_light() {
     }
 }
 
+#[test]
+fn lossy_jxl_opens_through_the_photo_loader() {
+    use grainy_codecs::{export_image, ExportFormat, ExportOptions};
+    use grainy_engine::files::Cms;
+    let folder = tempfile::tempdir().unwrap();
+    let image = grainy_core::Image::from_shape_fn((65, 81, 3), |(_, _, c)| [0.2, 0.4, 0.7][c]);
+    for eight in [true, false] {
+        let path = folder.path().join(format!("quality-{eight}.jxl"));
+        let options =
+            ExportOptions { format: ExportFormat::JpegXl, jxl_8bit: eight, quality: 90., ..Default::default() };
+        export_image(&image, "unused", &path, &options, &Cms::for_export_of_developed_pixels()).unwrap();
+        let Photo::Linear(loaded) = load_photo(path, None, &grainy_core::defaults()).unwrap().photo else {
+            panic!("expected bitmap")
+        };
+        assert_eq!(loaded.dim(), image.dim());
+        for c in 0..3 {
+            let expected = ((image[[32, 40, c]] + 0.055) / 1.055).powf(2.4);
+            assert!((loaded[[32, 40, c]] - expected).abs() < 0.015, "{eight}: {c}: {:?}", loaded[[32, 40, c]]);
+        }
+    }
+}
+
 const CASES: [&str; 30] = [
     "gray8_plain_png",
     "gray8_icc_png",

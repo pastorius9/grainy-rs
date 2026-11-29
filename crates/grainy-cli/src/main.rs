@@ -19,7 +19,9 @@ render options:
   --settings <file.json>    the settings object the catalogue stores (missing keys are defaults)
   --format <name>           JPEG | PNG | \"PNG 16-bit\" | \"TIFF 8-bit\" | \"TIFF 16-bit\" | \"TIFF HDR 32-bit\" | AVIF |
                             \"AVIF HDR 10-bit\" | \"JPEG XL\" (default: from the output extension)
-  --quality <0-100>         JPEG and AVIF quality (default 95)
+  --quality <0-100>         JPEG, AVIF and lossy JPEG XL quality (default 95)
+  --lossless                write mathematically lossless JPEG XL
+  --jxl-depth <8|16>        JPEG XL bits per channel (default 16)
   --longest <N>             shrink so the long side is N pixels (never enlarges)
   --box <W>x<H>             shrink into a box (0 = no limit on that side), with --fit inside|cover
   --fit inside|cover        how the box is used (default inside)
@@ -29,7 +31,7 @@ render options:
   --keywords <a,b,c>        keywords with --keep-metadata
   --grayscale               neutral sRGB results become one-channel gray files
   --dither                  fixed triangular noise before 8-bit rounding
-JPEG XL: the pure-Rust encoder writes lossless files only (the quality is not used).";
+JPEG XL defaults to lossless unless --quality is supplied.";
 
 fn main() -> ExitCode {
     grainy_core::settings::set_hdr_feature(true);
@@ -119,6 +121,7 @@ fn render(args: &[String]) -> Result<(), String> {
     let mut output: Option<PathBuf> = None;
     let mut settings = Map::new();
     let mut request = ExportRequest::default();
+    let mut quality_given = false;
     let mut format: Option<ExportFormat> = None;
     let mut longest: Option<usize> = None;
     let mut boxed: Option<(usize, usize)> = None;
@@ -133,7 +136,16 @@ fn render(args: &[String]) -> Result<(), String> {
                 let name = value(arg)?;
                 format = Some(parse_format(&name).ok_or_else(|| format!("unknown format {name:?}"))?);
             }
+            "--lossless" => request.jxl_lossless = true,
+            "--jxl-depth" => {
+                request.jxl_8bit = match value(arg)?.as_str() {
+                    "8" => true,
+                    "16" => false,
+                    _ => return Err("--jxl-depth requires 8 or 16".into()),
+                };
+            }
             "--quality" => {
+                quality_given = true;
                 let text = value(arg)?;
                 request.quality = text.parse().map_err(|_| format!("--quality wants a number, not {text:?}"))?;
             }
@@ -181,9 +193,8 @@ fn render(args: &[String]) -> Result<(), String> {
         (_, Some((width, height))) => Some(SizeLimit::Box { width, height, cover }),
         _ => None,
     };
-    if request.format == ExportFormat::JpegXl {
+    if request.format == ExportFormat::JpegXl && !quality_given {
         request.jxl_lossless = true;
-        eprintln!("grainy-cli: note: JPEG XL is written lossless (the pure-Rust encoder has no distance mode)");
     }
     let (width, height) = export_photo(&source, &output, &settings, &request).map_err(|e| e.to_string())?;
     println!("{} ({width}x{height})", output.display());

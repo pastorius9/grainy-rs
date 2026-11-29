@@ -1,6 +1,6 @@
 # grainy-codecs
 
-Port of Grainy 0.6.8's non-RAW file pipeline, with injected ICC conversion. See [REPORT.md](REPORT.md) for measured parity, limitations and dependencies. JPEG decoding and reduced-IDCT previews match Pillow exactly in the generated corpus; JPEG exports are byte-identical for the same quantized pixels and metadata. Both this crate and LibRaw use the shared vendored `grainy-jpeg-sys`. JPEG XL's built-in encoder remains explicitly lossless.
+Port of Grainy 0.6.8's non-RAW file pipeline, with injected ICC conversion. See [REPORT.md](REPORT.md) for measured parity, limitations and dependencies. JPEG decoding and reduced-IDCT previews match Pillow exactly in the generated corpus; JPEG exports are byte-identical for the same quantized pixels and metadata. Both this crate and LibRaw use the shared vendored `grainy-jpeg-sys`. JPEG XL uses static libjxl for distance-based and lossless encoding at 8 or 16 bits.
 
 ```rust,ignore
 use grainy_codecs::{load_image, export_image, LoadOptions, ExportOptions};
