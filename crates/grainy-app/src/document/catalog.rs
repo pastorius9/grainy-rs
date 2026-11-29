@@ -1411,6 +1411,119 @@ pub mod import {
         }
     }
 
+    struct ImportPhoto<'a> {
+        path: &'a Path,
+        settings: Option<Settings>,
+        info: Value,
+        jpeg: Result<Vec<u8>, String>,
+    }
+
+    impl<'a> ImportPhoto<'a> {
+        fn prepare(path: &'a Path, rules: &[Value], srgb: &Option<Vec<u8>>) -> Result<Self, String> {
+            let (pixels, info, settings) = preview(path, rules)?;
+            let space = info["preview_color_space"].as_str().unwrap_or("sRGB");
+            let jpeg = crate::thumbjpeg::encode(&pixels, if space == "sRGB" { srgb.clone() } else { None });
+            Ok(Self { path, settings, info, jpeg })
+        }
+
+        fn add(&self, catalog: &Catalog) -> grainy_catalog::Result<i64> {
+            catalog.add(&self.path.to_string_lossy(), self.settings.as_ref(), Some(&self.info), false)
+        }
+
+        fn store(&self, catalog: &Catalog, id: i64) {
+            let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+            let jpeg = match &self.jpeg {
+                Ok(jpeg) => jpeg,
+                Err(error) => {
+                    log::warn!("thumbnail of {name} not encoded: {error}");
+                    return;
+                }
+            };
+            let defaults;
+            let settings = match &self.settings {
+                Some(settings) => settings,
+                None => {
+                    defaults = normalized(&Map::new());
+                    &defaults
+                }
+            };
+            if let Err(error) = grainy_catalog::preview::store_render_on(
+                catalog,
+                id,
+                settings,
+                jpeg,
+                &self.info["file_fingerprint"],
+                &Value::Null,
+                self.info["preview_color_space"].as_str().unwrap_or("sRGB"),
+            ) {
+                log::warn!("thumbnail of {name} not stored: {error}");
+            }
+        }
+    }
+
+    // Finish only rows that have already committed. If a packet transaction fails to commit,
+    // retry the validated packets individually, using the same durable publication protocol.
+    fn finish_import(
+        catalog: &Catalog,
+        photos: &[ImportPhoto<'_>],
+        ids: &[i64],
+        report: &mut Report,
+        sync: &mut Option<grainy_library::folder_sync::FolderSync>,
+    ) {
+        for (photo, &id) in photos.iter().zip(ids) {
+            report.added.push(id);
+            if let Some(sync) = sync.as_mut() {
+                let path = photo.path.to_string_lossy();
+                if let Err(error) = sync.imported(catalog, &path, false) {
+                    log::warn!("sync_excluded not updated for {path}: {error}");
+                }
+            }
+        }
+        let _store = grainy_core::timing::Span::new("library.import.store");
+        let store = || {
+            for (photo, &id) in photos.iter().zip(ids) {
+                photo.store(catalog, id);
+            }
+        };
+        if catalog
+            .immediate(|| {
+                store();
+                Ok(())
+            })
+            .is_err()
+        {
+            store();
+        }
+    }
+
+    fn commit_import(
+        catalog: &Catalog,
+        photos: &[ImportPhoto<'_>],
+        report: &mut Report,
+        sync: &mut Option<grainy_library::folder_sync::FolderSync>,
+    ) -> Result<(), String> {
+        if photos.is_empty() {
+            return Ok(());
+        }
+        let _publish = grainy_core::timing::Span::new("library.import.publish");
+        // A worker must never rebuild a newly visible row before its import packet is stored.
+        let _guard = crate::thumbjpeg::publication();
+        let add = grainy_core::timing::Span::new("library.import.add");
+        let ids = catalog
+            .immediate(|| photos.iter().map(|photo| photo.add(catalog)).collect::<grainy_catalog::Result<Vec<_>>>());
+        drop(add);
+        if let Ok(ids) = ids {
+            finish_import(catalog, photos, &ids, report, sync);
+        } else {
+            // One bad row must leave the same committed prefix as a single-file import.
+            for photo in photos {
+                let id = retrying(|| photo.add(catalog)).map_err(err)?;
+                finish_import(catalog, std::slice::from_ref(photo), &[id], report, sync);
+            }
+        }
+        Ok(())
+    }
+
     /// Port of `import_paths` (after the scan) and `import_next`: registers the folders (`register_folder`,
     /// `restore_folder`), then adds every file the library does not have yet (`Catalog.add` with the import's
     /// metadata) and stores its first thumbnail (`preview_store.store_render`). `progress(done, total, name)`
@@ -1460,63 +1573,64 @@ pub mod import {
                 cores.min((available / (1 << 30)).saturating_sub(2).clamp(1, 8) as usize)
             }
         };
-        let previews = queue
-            .chunks(lanes)
-            .take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed))
-            .flat_map(|batch| batch.par_iter().map(|&file| (file, preview(file, &rules))).collect::<Vec<_>>());
-        for (done, (file, result)) in previews.enumerate() {
+        const COMMIT_ROWS: usize = 16;
+        // Publish the first decoded group immediately, then amortize durable commits.
+        let (first, rest) = queue.split_at(lanes.min(queue.len()));
+        let mut start = 0;
+        for paths in std::iter::once(first).chain(rest.chunks(COMMIT_ROWS)) {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            progress(done, queue.len(), &name);
-            let (pixels, info, settings) = match result {
-                Ok(result) => result,
-                Err(reason) => {
-                    report.errors.push(format!("{name}: {}", crate::session_state::import_reason(file, &reason)));
-                    continue;
+            let mut photos = Vec::with_capacity(paths.len());
+            let prepared = paths
+                .chunks(lanes)
+                .take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed))
+                .flat_map(|batch| {
+                    batch.par_iter().map(|&file| (file, ImportPhoto::prepare(file, &rules, &srgb))).collect::<Vec<_>>()
+                });
+            for (offset, (file, result)) in prepared.enumerate() {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
                 }
-            };
-            // The oracle invalidates thumbnails after storing the import preview.
-            // Prevent a worker from retaining an interim rebuild before that packet exists.
-            let _publish_timing = grainy_core::timing::Span::new("library.import.publish");
-            let _publication = crate::thumbjpeg::publication();
-            let add = grainy_core::timing::Span::new("library.import.add");
-            let id = retrying(|| catalog.add(&file.to_string_lossy(), settings.as_ref(), Some(&info), false))
-                .map_err(err)?;
-            drop(add);
-            report.added.push(id);
-            if let Some(sync) = sync.as_mut() {
-                if let Err(error) = sync.imported(catalog, &file.to_string_lossy(), false) {
-                    log::warn!("sync_excluded not updated for {name}: {error}");
-                }
-            }
-            let saved = settings.unwrap_or_else(|| normalized(&Map::new()));
-            let space = info["preview_color_space"].as_str().unwrap_or("sRGB").to_owned();
-            let icc = if space == "sRGB" { srgb.clone() } else { None };
-            match crate::thumbjpeg::encode(&pixels, icc) {
-                Ok(jpeg) => {
-                    let source = info.get("file_fingerprint").cloned().unwrap_or(Value::Null);
-                    let _store = grainy_core::timing::Span::new("library.import.store");
-                    let stored = grainy_catalog::preview::store_render(
-                        catalog.directory(),
-                        id,
-                        &saved,
-                        &jpeg,
-                        &source,
-                        &Value::Null,
-                        &space,
-                    );
-                    if let Err(error) = stored {
-                        log::warn!("thumbnail of {name} not stored: {error}");
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                progress(start + offset, queue.len(), &name);
+                match result {
+                    Ok(photo) => photos.push(photo),
+                    Err(reason) => {
+                        report.errors.push(format!("{name}: {}", crate::session_state::import_reason(file, &reason)))
                     }
                 }
-                Err(error) => log::warn!("thumbnail of {name} not encoded: {error}"),
             }
+            commit_import(catalog, &photos, &mut report, &mut sync)?;
+            start += paths.len();
         }
         progress(queue.len(), queue.len(), "");
         Ok(report)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_import_batch_keeps_the_published_prefix() {
+    let scratch = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(scratch.path().join("library")).unwrap();
+    let paths: Vec<_> = ["a.png", "b.png", "c.png"].map(|name| scratch.path().join(name)).into();
+    for path in &paths {
+        image::RgbImage::from_pixel(8, 6, image::Rgb([71, 25, 150])).save(path).unwrap();
+    }
+    catalog
+        .connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON photos
+        WHEN NEW.name='b.png' BEGIN SELECT RAISE(ABORT,'injected import failure'); END;",
+        )
+        .unwrap();
+    let result = import::import_files(&catalog, &paths, &[], &AtomicBool::new(false), &|_, _, _| {});
+    assert!(result.unwrap_err().contains("injected import failure"));
+    assert_eq!(catalog.paths().unwrap().len(), 1);
+    let packet = grainy_catalog::preview::inspect(catalog.directory(), 1).unwrap();
+    assert!(packet.image.is_some());
+    assert_eq!(packet.state["rebuild"], false);
 }
 
 #[cfg(test)]
