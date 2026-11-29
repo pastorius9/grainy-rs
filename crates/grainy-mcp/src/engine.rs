@@ -132,8 +132,7 @@ fn u8_pixels(rgb: &Image) -> Array3<u8> {
 /// Port of `photo_images.render_preview`: H×W×3 sRGB bytes of the photo with its current edits, long side at
 /// most `longest` (as `reference_view.render_photo`).
 pub fn render_preview(record: &Value, longest: usize, directory: &Path) -> Result<Array3<u8>, Error> {
-    let map = settings_of(record);
-    let settings = Settings(map.clone());
+    let settings = Settings(settings_of(record));
     let size = 4096.min(1024.max(2 * longest));
     let (photo, info) = source(record, &settings, size, directory).map_err(Error::Failed)?;
     let saved = get(record, "info");
@@ -149,11 +148,17 @@ pub fn render_preview(record: &Value, longest: usize, directory: &Path) -> Resul
         externals: Externals::default(),
         ..Options::default()
     };
-    let working =
-        grainy_engine::develop(photo.source(), &map, &options).map_err(|e| Error::Failed(develop_failure(&e)))?;
-    let space = settings.str("working_space").to_owned();
-    let mut rgb = grainy_cms::output_rgb(&working, &space, grainy_cms::Destination::Named("sRGB"))
-        .map_err(|e| Error::Failed(failed("ValueError", e)))?;
+    let working = grainy_engine::develop(photo.source(), &settings.0, &options)
+        .map_err(|e| Error::Failed(develop_failure(&e)))?;
+    let space = settings.str("working_space");
+    // An SDR working result is already clipped. For sRGB this is the complete output_rgb
+    // conversion; HDR keeps its working-output clipping and ProPhoto keeps its ICC transform.
+    let mut rgb = if space != "ProPhoto" && !grainy_engine::working_settings(&settings.0).bool("hdr") {
+        working
+    } else {
+        grainy_cms::output_rgb(&working, space, grainy_cms::Destination::Named("sRGB"))
+            .map_err(|e| Error::Failed(failed("ValueError", e)))?
+    };
     let (h, w, _) = rgb.dim();
     if h.max(w) > longest {
         rgb = grainy_codecs::resize_float(&rgb, longest).map_err(|e| Error::Failed(failed("ValueError", e)))?;
@@ -174,15 +179,11 @@ pub fn cached_thumbnail(directory: &Path, ident: i64) -> Result<Option<Array3<u8
     let decoded = grainy_jpeg_sys::decode(&image, None).map_err(|e| Error::Failed(failed("OSError", e)))?;
     let (h, w) = (decoded.height as usize, decoded.width as usize);
     let channels = decoded.channels as usize;
-    let mut pixels = Array3::<u8>::zeros((h, w, 3));
-    for y in 0..h {
-        for x in 0..w {
-            let at = (y * w + x) * channels;
-            for c in 0..3 {
-                pixels[[y, x, c]] = decoded.pixels[at + if channels == 1 { 0 } else { c.min(channels - 1) }];
-            }
-        }
-    }
+    let mut pixels = if channels == 3 {
+        Array3::from_shape_vec((h, w, 3), decoded.pixels).map_err(|e| Error::Failed(failed("OSError", e)))?
+    } else {
+        Array3::from_shape_fn((h, w, 3), |(y, x, c)| decoded.pixels[(y * w + x) * channels + c.min(channels - 1)])
+    };
     if get(state, "color_space").as_str() == Some("ProPhoto RGB") {
         let image = pixels.mapv(|v| f32::from(v) / 255.0);
         let source = grainy_cms::profile("ProPhoto RGB").map_err(|e| Error::Failed(failed("ValueError", e)))?;
