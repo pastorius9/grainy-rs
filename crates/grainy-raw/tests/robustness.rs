@@ -2,7 +2,7 @@ use grainy_core::Image;
 use grainy_raw::dcp;
 use grainy_raw::proraw::{ProfileGainTableMap, TAG_PROFILE_GAIN_TABLE_MAP};
 use grainy_raw::rawcolor;
-use grainy_raw::{extract_thumbnail, metadata, RawFile};
+use grainy_raw::{extract_thumbnail, metadata, DecodeMode, RawFile};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -199,4 +199,218 @@ fn fuzz_corrupted_dcp_and_raw_containers_fail_cleanly() {
         }
     }
     assert!(start.elapsed() < Duration::from_secs(10), "RAW/DCP fuzz took {:?}", start.elapsed());
+}
+
+#[test]
+fn truncated_olympus_orf_fails_immediately_instead_of_hanging() {
+    // Minimal synthetic Olympus ORF header (IIRO) with MakerNote -> ImageProcessing (0x2040)
+    // setting ValidBits=12, tag0x640..0x653 so LibRaw enters olympus_load_raw() and hits EOF.
+    let dir = TempDir::new("grainy-raw-orf-eof");
+    let mut buf = Vec::new();
+    let put_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_le_bytes());
+    let put_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+    let put_entry = |b: &mut Vec<u8>, tag: u16, kind: u16, count: u32, val: u32| {
+        put_u16(b, tag);
+        put_u16(b, kind);
+        put_u32(b, count);
+        put_u32(b, val);
+    };
+
+    // ORF header: "IIRO" + IFD0 offset (8)
+    buf.extend_from_slice(b"IIRO");
+    put_u32(&mut buf, 8);
+
+    // Reserve IFD0 (9 entries = 2 + 9*12 + 4 = 114 bytes -> ends at 122)
+    let ifd0_pos = buf.len();
+    buf.resize(ifd0_pos + 114, 0);
+
+    // Strings
+    let make_off = buf.len() as u32;
+    buf.extend_from_slice(b"OLYMPUS CORPORATION\0");
+    let model_off = buf.len() as u32;
+    buf.extend_from_slice(b"E-M1MarkII\0");
+
+    // Exif IFD (1 entry: MakerNote 0x927c)
+    let exif_off = buf.len() as u32;
+    let exif_pos = buf.len();
+    buf.resize(exif_pos + 2 + 12 + 4, 0);
+
+    // Olympus MakerNote ("OLYMPUS\0II\x03\x00" + 1 entry: tag 0x2040 pointing to ImageProcessing IFD)
+    let mn_off = buf.len() as u32;
+    buf.extend_from_slice(b"OLYMPUS\0II\x03\x00");
+    let mn_ifd_off = buf.len() as u32;
+    put_u16(&mut buf, 1);
+    let ip_ifd_rel = (buf.len() + 12 + 4) as u32 - mn_off;
+    put_entry(&mut buf, 0x2040, 13, 1, ip_ifd_rel);
+    put_u32(&mut buf, 0);
+
+    // ImageProcessing sub-IFD with ValidBits(0x0611)=12, tag0x640..0x653
+    let ip_tags: &[(u16, u32)] = &[
+        (0x0611, 12),
+        (0x0640, 0),
+        (0x0641, 2),
+        (0x0642, 0),
+        (0x0643, 2),
+        (0x0644, 2),
+        (0x0645, 2),
+        (0x0646, 3),
+        (0x0647, 1),
+        (0x0648, 2),
+        (0x0649, 2),
+        (0x0650, 2),
+        (0x0651, 12),
+        (0x0652, 3),
+        (0x0653, 5),
+    ];
+    put_u16(&mut buf, ip_tags.len() as u16);
+    for &(t, v) in ip_tags {
+        put_entry(&mut buf, t, 3, 1, v);
+    }
+    put_u32(&mut buf, 0);
+    let mn_len = buf.len() as u32 - mn_off;
+
+    // Raw strip starts with valid checkhdr (tag0x653=5 -> 00 00 00 00 01, then 00 00) followed by EOF
+    let strip_off = buf.len() as u32;
+    buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    let _ = mn_ifd_off;
+
+    // Backfill Exif IFD
+    let mut exif_bytes = Vec::new();
+    put_u16(&mut exif_bytes, 1);
+    put_entry(&mut exif_bytes, 0x927c, 7, mn_len, mn_off);
+    put_u32(&mut exif_bytes, 0);
+    buf[exif_pos..exif_pos + exif_bytes.len()].copy_from_slice(&exif_bytes);
+
+    // Backfill IFD0
+    let mut ifd0 = Vec::new();
+    put_u16(&mut ifd0, 9);
+    put_entry(&mut ifd0, 256, 4, 1, 5184); // ImageWidth
+    put_entry(&mut ifd0, 257, 4, 1, 3888); // ImageLength
+    put_entry(&mut ifd0, 258, 3, 1, 16); // BitsPerSample
+    put_entry(&mut ifd0, 259, 3, 1, 1); // Compression
+    put_entry(&mut ifd0, 271, 2, 20, make_off); // Make
+    put_entry(&mut ifd0, 272, 2, 11, model_off); // Model
+    put_entry(&mut ifd0, 273, 4, 1, strip_off); // StripOffsets
+    put_entry(&mut ifd0, 279, 4, 1, 4_000_000); // StripByteCounts (> w*h/7 -> olympus_load_raw)
+    put_entry(&mut ifd0, 34665, 4, 1, exif_off); // ExifIFD
+    put_u32(&mut ifd0, 0);
+    buf[ifd0_pos..ifd0_pos + ifd0.len()].copy_from_slice(&ifd0);
+
+    let path = dir.0.join("truncated.orf");
+    fs::write(&path, &buf).unwrap();
+    let start = Instant::now();
+    let result = RawFile::open(&path);
+    assert!(result.is_err(), "truncated Olympus ORF must fail instead of succeeding with stale bytes");
+    assert!(start.elapsed() < Duration::from_secs(2), "truncated Olympus ORF took {:?}", start.elapsed());
+}
+
+#[test]
+#[ignore = "Set GRAINY_FUZZ_SAMPLE_DIR to a read-only folder of real RAW files to run mutated sample fuzzing"]
+fn fuzz_external_raw_sample_dir_from_env() {
+    let Ok(sample_dir) = std::env::var("GRAINY_FUZZ_SAMPLE_DIR") else {
+        return;
+    };
+    let mut samples: Vec<PathBuf> = fs::read_dir(&sample_dir)
+        .expect("read sample dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    samples.sort();
+    assert!(!samples.is_empty(), "no files in sample dir");
+
+    let work = TempDir::new("grainy-raw-sample-fuzz");
+    let mut rng: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next = || {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        rng
+    };
+
+    let mut total_cases = 0usize;
+    let mut worst = Duration::ZERO;
+    let mut worst_case = String::new();
+
+    for sample in &samples {
+        let orig = fs::read(sample).expect("read sample");
+        let name = sample.file_name().unwrap().to_string_lossy().into_owned();
+        let ext = sample.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "raw".into());
+        let len = orig.len();
+        // Verify each untouched real sample still opens and decodes cleanly.
+        let mut raw = RawFile::open(sample).unwrap_or_else(|e| panic!("valid sample {name} failed open: {e}"));
+        let decoded = raw.postprocess(DecodeMode::Camera, true).unwrap_or_else(|e| panic!("valid sample {name} failed decode: {e}"));
+        assert!(decoded.dim().0 > 0 && decoded.dim().1 > 0, "valid sample {name} empty");
+
+        let mut cases: Vec<(String, Vec<u8>)> = Vec::new();
+        for &cut in &[16usize, 256, 4096, 65536, 524_288, len / 2, len.saturating_sub(1)] {
+            if cut < len {
+                cases.push((format!("trunc_{cut}"), orig[..cut].to_vec()));
+            }
+        }
+        let header_span = len.min(8192);
+        for i in 0..8 {
+            let mut buf = orig.clone();
+            for _ in 0..(1 + (next() % 6)) {
+                let idx = (next() as usize) % header_span;
+                buf[idx] ^= 1u8 << ((next() % 8) as u8);
+            }
+            cases.push((format!("hdr_flip_{i}"), buf));
+        }
+        for (i, &val) in [0xFFFF_FFFFu32, 0x7FFF_FFFFu32, 0x0000_0000u32, 0x8000_0000u32].iter().enumerate() {
+            let mut buf = orig.clone();
+            let mut patched_at = 0usize;
+            if header_span >= 8 {
+                let idx = ((next() as usize) % (header_span - 4)) & !1;
+                patched_at = idx;
+                buf[idx..idx + 4].copy_from_slice(&val.to_le_bytes());
+            }
+            cases.push((format!("hdr_u32_{i}_at_{patched_at}"), buf));
+        }
+        for i in 0..4 {
+            let mut buf = orig.clone();
+            for _ in 0..4 {
+                let idx = (next() as usize) % len;
+                buf[idx] ^= 1u8 << ((next() % 8) as u8);
+            }
+            cases.push((format!("body_flip_{i}"), buf));
+        }
+
+        let target = work.0.join(format!("mutated.{ext}"));
+        for (label, bytes) in cases {
+            fs::write(&target, &bytes).expect("write mutated temp copy");
+            let t0 = Instant::now();
+            let _ = metadata::read_metadata(&target);
+            let t_meta = t0.elapsed();
+            let _ = rawcolor::read_dng_calibration(&target, &mut rawcolor::CameraInfo::default());
+            let t_dng = t0.elapsed() - t_meta;
+            let _ = extract_thumbnail(&target);
+            let t_thumb = t0.elapsed() - t_meta - t_dng;
+            let t_open;
+            let mut t_proc = Duration::ZERO;
+            let t_open_start = Instant::now();
+            if let Ok(mut raw) = RawFile::open(&target) {
+                t_open = t_open_start.elapsed();
+                let t_proc_start = Instant::now();
+                let _ = raw.postprocess(DecodeMode::Camera, true);
+                t_proc = t_proc_start.elapsed();
+            } else {
+                t_open = t_open_start.elapsed();
+            }
+            let elapsed = t0.elapsed();
+            total_cases += 1;
+            if elapsed > Duration::from_secs(2) {
+                eprintln!(
+                    "SLOW {name}:{label} total={elapsed:?} meta={t_meta:?} dng={t_dng:?} thumb={t_thumb:?} open={t_open:?} proc={t_proc:?}"
+                );
+            }
+            if elapsed > worst {
+                worst = elapsed;
+                worst_case = format!("{name}:{label}");
+            }
+            assert!(
+                elapsed < Duration::from_secs(15),
+                "hang on {name}:{label} ({elapsed:?}) meta={t_meta:?} dng={t_dng:?} thumb={t_thumb:?} open={t_open:?} proc={t_proc:?}"
+            );
+        }
+    }
+    eprintln!("fuzzed {total_cases} mutated real RAWs cleanly; worst={worst:?} ({worst_case})");
 }
