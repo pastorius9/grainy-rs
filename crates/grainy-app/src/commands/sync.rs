@@ -110,19 +110,22 @@ impl SyncState {
 
 // ---- fitting to the receiving photo ---------------------------------------------------------------------------------
 
-/// `optics.retarget(settings, info)` on `value`, in place: the lens profile of a copied calibration is fitted to the
-/// receiving photo, or switched off with a note saying why (the oracle never raises here). The app has no lens
-/// database yet, so the photo's camera is looked up in an empty one: exact for photos without camera
-/// information; a camera the oracle's database knows would give its crop factor and compatible lenses.
-fn lens_retarget(value: &mut Map<String, Value>, info: &Value) -> Result<(), String> {
-    static EMPTY: std::sync::OnceLock<Option<grainy_lens::Database>> = std::sync::OnceLock::new();
+/// Retarget through the database loaded by the Lens panel. Preserve the metadata-only
+/// fallback for offline sessions and callers without a database.
+fn loaded_lenses(cx: &AppContext) -> Option<&grainy_lens::Database> {
+    cx.state_ref::<crate::commands::lens::LensState>().and_then(|s| s.database()).map(AsRef::as_ref)
+}
+
+fn lens_retarget(
+    value: &mut Map<String, Value>,
+    info: &Value,
+    database: Option<&grainy_lens::Database>,
+) -> Result<(), String> {
     if !value.get("lensfun").is_some_and(grainy_core::settings::truthy) {
         return Ok(());
     }
-    let database = EMPTY
-        .get_or_init(|| grainy_lens::Database::from_xml("<lensdatabase version=\"2\"></lensdatabase>", "").ok())
-        .as_ref()
-        .ok_or("lens database")?;
+    static EMPTY: std::sync::OnceLock<grainy_lens::Database> = std::sync::OnceLock::new();
+    let database = database.unwrap_or_else(|| EMPTY.get_or_init(grainy_lens::Database::default));
     match database.retarget(&Value::Object(value.clone()), info).map_err(|e| e.to_string())? {
         Value::Object(map) => *value = map,
         _ => return Err("settings".into()),
@@ -186,10 +189,21 @@ pub fn pasted(
     keys: &BTreeSet<String>,
     copy_crop: bool,
 ) -> Result<Settings, String> {
+    pasted_with_lenses(copied, original, info, keys, copy_crop, None)
+}
+
+fn pasted_with_lenses(
+    copied: &Settings,
+    original: &Settings,
+    info: &Value,
+    keys: &BTreeSet<String>,
+    copy_crop: bool,
+    database: Option<&grainy_lens::Database>,
+) -> Result<Settings, String> {
     let mut value = original.0.clone();
     take_over(&mut value, &original.0, &copied.0, keys);
     if keys.contains("lensfun") {
-        lens_retarget(&mut value, info)?;
+        lens_retarget(&mut value, info, database)?;
     }
     if !copy_crop {
         for key in CROP {
@@ -203,10 +217,20 @@ pub fn pasted(
 
 /// Port of one pass of `LibraryManager.sync_selected`: `values` (the open photo) over `target` for `keys`.
 pub fn synced(values: &Settings, target: &Settings, info: &Value, keys: &BTreeSet<String>) -> Result<Settings, String> {
+    synced_with_lenses(values, target, info, keys, None)
+}
+
+fn synced_with_lenses(
+    values: &Settings,
+    target: &Settings,
+    info: &Value,
+    keys: &BTreeSet<String>,
+    database: Option<&grainy_lens::Database>,
+) -> Result<Settings, String> {
     let mut value = target.0.clone();
     take_over(&mut value, &target.0, &values.0, keys);
     if keys.contains("lensfun") {
-        lens_retarget(&mut value, info)?;
+        lens_retarget(&mut value, info, database)?;
     }
     Ok(Settings(value))
 }
@@ -255,6 +279,17 @@ pub fn auto_synced(
     target: &Settings,
     info: &Value,
 ) -> Result<Settings, String> {
+    auto_synced_with_lenses(changes, panels, live, target, info, None)
+}
+
+fn auto_synced_with_lenses(
+    changes: &Map<String, Value>,
+    panels: &[&str],
+    live: &Settings,
+    target: &Settings,
+    info: &Value,
+    database: Option<&grainy_lens::Database>,
+) -> Result<Settings, String> {
     let mut value = target.0.clone();
     for (key, v) in changes {
         value.insert(key.clone(), v.clone());
@@ -262,7 +297,7 @@ pub fn auto_synced(
     let off = carried(&value, &live.0, panels);
     value.insert("panels_off".into(), Value::Array(off));
     if changes.contains_key("lensfun") {
-        lens_retarget(&mut value, info)?;
+        lens_retarget(&mut value, info, database)?;
     }
     Ok(Settings(value))
 }
@@ -324,7 +359,7 @@ pub fn paste(cx: &mut AppContext) {
     for id in &ids {
         let result = cx.doc.stored_settings_of(*id).and_then(|original| {
             let info = cx.doc.photo_info(*id);
-            pasted(&copied, &original, &info, &keys, crop)
+            pasted_with_lenses(&copied, &original, &info, &keys, crop, loaded_lenses(cx))
         });
         let written = result.and_then(|value| cx.doc.edit_photos(&[*id], &[value], "보정 붙여넣기"));
         if let Err(message) = written {
@@ -349,7 +384,7 @@ pub fn sync_selected(cx: &mut AppContext) -> Result<usize, String> {
     let ids: Vec<u64> = selected_ids(cx).into_iter().filter(|id| *id != current).collect();
     for id in &ids {
         let target = cx.doc.stored_settings_of(*id)?;
-        let value = synced(&values, &target, &cx.doc.photo_info(*id), &keys)?;
+        let value = synced_with_lenses(&values, &target, &cx.doc.photo_info(*id), &keys, loaded_lenses(cx))?;
         cx.doc.edit_photos(&[*id], &[value], "보정 동기화")?;
     }
     cx.status = tr_with("{0}장에 선택한 보정 항목을 동기화했습니다.", &[&ids.len().to_string()]);
@@ -406,7 +441,14 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
     let result = (|| {
         for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
             let target = cx.doc.stored_settings_of(target_id)?;
-            let value = auto_synced(&changes, &panels, &commit.settings, &target, &cx.doc.photo_info(target_id))?;
+            let value = auto_synced_with_lenses(
+                &changes,
+                &panels,
+                &commit.settings,
+                &target,
+                &cx.doc.photo_info(target_id),
+                loaded_lenses(cx),
+            )?;
             cx.doc.edit_photos(&[target_id], &[value], "Auto Sync")?;
         }
         Ok(())
@@ -454,7 +496,7 @@ pub fn paste_previous(cx: &mut AppContext) -> Result<Vec<u64>, String> {
     let mut values = Vec::new();
     for id in &targets {
         let own = cx.doc.stored_settings_of(*id)?;
-        values.push(synced(&source, &own, &cx.doc.photo_info(*id), &keys)?);
+        values.push(synced_with_lenses(&source, &own, &cx.doc.photo_info(*id), &keys, loaded_lenses(cx))?);
     }
     let changed = cx.doc.edit_photos_batch(&targets, &values, "이전 사진 보정")?;
     cx.before = false;
@@ -521,4 +563,22 @@ fn detail_sync_carries_denoise_and_process_version_including_legacy_zero() {
     let result = synced(&src, &old, &Value::Null, &keys).unwrap();
     assert_eq!(result.i64("ai_denoise"), 42);
     assert_eq!(synced(&old, &result, &Value::Null, &keys).unwrap().i64("ai_denoise"), 0);
+}
+
+#[test]
+fn sync_uses_target_lens_from_loaded_database() {
+    let xml = r#"<lensdatabase version="2">
+      <camera><maker>Test</maker><model>Body</model><mount>Test</mount><cropfactor>1.5</cropfactor></camera>
+      <lens><maker>Test</maker><model>Prime</model><mount>Test</mount><cropfactor>1.5</cropfactor>
+      <calibration><distortion model="poly3" focal="50" k1="0.02"/></calibration></lens></lensdatabase>"#;
+    let db = grainy_lens::Database::from_xml(xml, "fixture").unwrap();
+    let mut edits = grainy_core::defaults();
+    edits.set("lensfun", serde_json::json!({"name":"Other","crop":1,"maker":"Test"}));
+    edits.set("lensfun_enabled", true);
+    let info = serde_json::json!({"make":"Test","camera":"Body","lens":"Prime","focal_length":50,"aperture":4});
+    let keys = ["lensfun".to_owned(), "lensfun_enabled".to_owned()].into_iter().collect();
+    let value = synced_with_lenses(&edits, &edits, &info, &keys, Some(&db)).unwrap();
+    assert!(value.bool("lensfun_enabled"), "{:?}", value.value("lensfun"));
+    assert_eq!(value.value("lensfun")["name"], "Prime");
+    assert!(!synced(&edits, &edits, &info, &keys).unwrap().bool("lensfun_enabled"));
 }
