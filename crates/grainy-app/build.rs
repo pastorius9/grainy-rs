@@ -10,6 +10,7 @@ fn main() {
             windows_resource::embed("GrainyRS.exe", "Grainy RS photo editor", Some("native/grainy.ico"));
         } else {
             // Preserve the existing icon-only resource on other Windows targets.
+            println!("cargo:rerun-if-changed=native/grainy.rc");
             windows_resource::compile("native/grainy.rc", Some("native"));
         }
         println!("cargo:rerun-if-changed=native/hdr_display.cpp");
