@@ -47,7 +47,7 @@ fn context(path: &Path, gpu: bool, monitor: Option<&Profile>) -> (AppContext, mp
 }
 
 fn shown(cx: &mut AppContext, wake: &mpsc::Receiver<()>) {
-    drop(shown_delta(cx, wake));
+    shown_delta(cx, wake).clear();
 }
 
 fn shown_delta(cx: &mut AppContext, wake: &mpsc::Receiver<()>) -> eframe::egui::TexturesDelta {
