@@ -2,6 +2,15 @@
 
 The notes Grainy RS shows the first time it opens after an update (Korean: ko.md). Each new version adds a `## version — title` section to this file and to ko.md. The GitHub release notes are in docs/releases.
 
+## 0.6.0 — Faster RAW export and photo selection
+
+- **Exporting ten RAWs to JPEG took 14.2 seconds, down from 51.1 seconds in 0.5.4.** That is about 3.6× faster. In an earlier test, Grainy RS was 4.8× faster than 0.5.4 and finished ahead of Lightroom Classic (13.0 vs 19.7 seconds).
+- Importing 40 RAWs and showing their thumbnails took 13 seconds, down from 26. Auto-Advance moves to the next photo as you rate or flag a shot. Use the Filter Bar above the grid to find photos, or collect just the duplicate copies.
+- Hover over a preset to see it on your photo, then adjust its strength. Save a named snapshot from any step in your editing history.
+- Lighten or darken eight colours separately in a black-and-white conversion. Fine-tune shadow tint in RAW calibration, or import a .cube LUT or a compatible Camera Raw profile.
+- Save 8- or 16-bit JPEG XL with adjustable quality or lossless compression. Built-in Lensfun data covers 1,059 cameras and 1,580 lens records.
+- Save a TIFF in your external editor and find it stacked with the original. Exports from the app now match exports made through the AI connection (MCP).
+
 ## 0.5.4 — Stability fixes, including photos that could be deleted
 
 - **Photos could be deleted.** Opening an ordinary photo folder with Open Library Folder could delete numeric-named images (such as `2024.jpg`) in its `previews` and `thumbnails` subfolders as if they were cache files. Grainy RS now cleans up only thumbnails it created.
