@@ -13,12 +13,12 @@ use crate::library::is_image_extension;
 use crate::pathx::{resolve, splitext_ext};
 use crate::{Cancel, Result};
 use grainy_catalog::folders::Platform;
-use grainy_catalog::Catalog;
+use grainy_catalog::{rusqlite, Catalog};
 use grainy_core::settings::truthy;
 use grainy_i18n::tr_with;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Catalogue preference: the feature is on.
 pub const PREFERENCE: &str = "auto_sync_folders";
@@ -187,8 +187,9 @@ pub struct ScanJob {
     pub roots: Vec<String>,
     /// Folders taken out of the catalogue.
     pub removed: Vec<String>,
-    /// Keys already in the catalogue or excluded.
+    /// Excluded keys and the catalogue paths once materialized.
     pub known: HashSet<String>,
+    path_snapshot: Option<Arc<Mutex<rusqlite::Connection>>>,
     /// Files that failed to import, with their `(mtime, size)`.
     pub skipped: HashMap<String, (f64, u64)>,
     /// Cancel flag (set by [`FolderSync::shutdown`]).
@@ -198,12 +199,35 @@ pub struct ScanJob {
 }
 
 impl ScanJob {
+    /// Fill the path set from the read transaction frozen when the window scheduled this job.
+    /// Consuming the job releases its reader before walking potentially slow photo directories.
+    pub fn materialize_paths(mut self) -> Result<Self> {
+        if let Some(snapshot) = self.path_snapshot.take() {
+            let reader = snapshot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            Catalog::visit_paths(&reader, |path| {
+                if self.cancel.is_set() {
+                    return false;
+                }
+                self.known.insert(self.platform.path_key(path));
+                true
+            })?;
+        }
+        Ok(self)
+    }
+
     /// Runs `new_files` with the real clock.
     pub fn run(&self) -> Vec<String> {
         self.run_at(now_epoch())
     }
     /// Runs `new_files` as of `now` (seconds since the epoch).
     pub fn run_at(&self, now: f64) -> Vec<String> {
+        if self.path_snapshot.is_some() {
+            return self.clone().materialize_paths().map_or_else(|_| Vec::new(), |job| job.list(now));
+        }
+        self.list(now)
+    }
+
+    fn list(&self, now: f64) -> Vec<String> {
         let cache = resolve(self.platform, &self.thumbnail_cache);
         let roots: Vec<_> = self
             .roots
@@ -241,6 +265,7 @@ pub struct FolderSync {
     auto: BTreeSet<String>,
     skipped: HashMap<String, (f64, u64)>,
     excluded: BTreeSet<String>,
+    worker_paths: bool,
     start_at: Option<f64>,
     interval_next: Option<f64>,
 }
@@ -264,9 +289,16 @@ impl FolderSync {
             auto: BTreeSet::new(),
             skipped: HashMap::new(),
             excluded,
+            worker_paths: false,
             start_at: Some(created + START_MS as f64 / 1000.0),
             interval_next: Some(created + INTERVAL_MS as f64 / 1000.0),
         })
+    }
+
+    /// Freeze a SQLite read snapshot on each scan and let its worker build the path set.
+    pub fn with_worker_paths(mut self) -> Self {
+        self.worker_paths = true;
+        self
     }
 
     /// Port of `FolderSync.enabled`.
@@ -326,8 +358,20 @@ impl FolderSync {
         self.keep_outputs(catalog)?;
         let roots = catalog.folder_roots()?;
         let removed = catalog.removed_folders()?;
-        let mut known: HashSet<String> = catalog.paths()?.iter().map(|p| self.platform.path_key(p)).collect();
-        known.extend(self.excluded.iter().cloned());
+        let mut known: HashSet<_> = self.excluded.iter().cloned().collect();
+        let path_snapshot = if self.worker_paths {
+            let reader = rusqlite::Connection::open_with_flags(
+                catalog.directory().join("catalog.sqlite"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            reader.busy_timeout(std::time::Duration::from_secs(2))?;
+            // BEGIN alone is deferred. Read one row to establish the snapshot at scan time.
+            reader.execute_batch("BEGIN; SELECT id FROM photos LIMIT 1")?;
+            Some(Arc::new(Mutex::new(reader)))
+        } else {
+            known.extend(catalog.paths()?.iter().map(|p| self.platform.path_key(p)));
+            None
+        };
         self.running = true;
         self.last = (self.clock)();
         Ok(Some(ScanJob {
@@ -336,6 +380,7 @@ impl FolderSync {
             roots,
             removed,
             known,
+            path_snapshot,
             skipped: self.skipped.clone(),
             cancel: self.cancel.clone(),
             revision: self.revision,
@@ -442,20 +487,26 @@ impl FolderSync {
     /// Port of `FolderSync.keep_outputs`: remembers exports across restarts so they are not imported as new
     /// photos later.
     pub fn keep_outputs(&mut self, catalog: &Catalog) -> Result<()> {
-        let known: HashSet<String> = catalog.paths()?.iter().map(|p| self.platform.path_key(p)).collect();
+        let mut pending = outputs();
+        pending.retain(|key| !self.excluded.contains(key));
+        if pending.is_empty() {
+            return Ok(());
+        }
         let sep = if self.platform == Platform::Windows { '\\' } else { '/' };
         let roots: Vec<String> =
             catalog.folder_roots()?.iter().map(|r| format!("{}{sep}", self.platform.path_key(r))).collect();
-        let new: Vec<String> = outputs()
-            .into_iter()
-            .filter(|k| {
-                !self.excluded.contains(k) && !known.contains(k) && roots.iter().any(|r| k.starts_with(r.as_str()))
-            })
-            .collect();
-        if !new.is_empty() {
-            self.excluded.extend(new);
-            catalog.save_preference(EXCLUDED, &json!(self.excluded.iter().collect::<Vec<_>>()))?;
+        pending.retain(|key| roots.iter().any(|root| key.starts_with(root)));
+        if pending.is_empty() {
+            return Ok(());
         }
+        for path in catalog.paths()? {
+            pending.remove(&self.platform.path_key(&path));
+            if pending.is_empty() {
+                return Ok(());
+            }
+        }
+        self.excluded.extend(pending);
+        catalog.save_preference(EXCLUDED, &json!(self.excluded.iter().collect::<Vec<_>>()))?;
         Ok(())
     }
 
@@ -492,6 +543,22 @@ impl FolderSync {
     pub fn revision(&self) -> u64 {
         self.revision
     }
+}
+
+#[test]
+fn worker_scan_keeps_the_catalogue_snapshot_from_scheduling() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(temp.path()).unwrap();
+    let first = temp.path().join("first.raw");
+    let later = temp.path().join("later.raw");
+    let id = catalog.add(first.to_str().unwrap(), None, None, true).unwrap();
+    let mut sync = FolderSync::new(&catalog, || 0.0).unwrap().with_worker_paths();
+    let pending = sync.scan(&catalog, &SyncHost::default()).unwrap().unwrap();
+    catalog.connection().execute("DELETE FROM photos WHERE id=?", [id]).unwrap();
+    catalog.add(later.to_str().unwrap(), None, None, true).unwrap();
+    let ready = pending.materialize_paths().unwrap();
+    assert!(ready.known.contains(&catalog.platform().path_key(first.to_str().unwrap())));
+    assert!(!ready.known.contains(&catalog.platform().path_key(later.to_str().unwrap())));
 }
 
 #[test]

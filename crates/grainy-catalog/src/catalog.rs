@@ -213,7 +213,28 @@ impl Catalog {
     }
     /// Port of `Catalog.paths`.
     pub fn paths(&self) -> Result<Vec<String>> {
-        self.rows("SELECT DISTINCT path FROM photos", [])?.iter().map(|r| Ok(string(&r["path"])?.into())).collect()
+        let mut paths = Vec::new();
+        Self::visit_paths(&self.db, |path| {
+            paths.push(path.to_owned());
+            true
+        })?;
+        Ok(paths)
+    }
+
+    /// Visit distinct paths in SQLite order, stopping when the visitor returns false.
+    /// Use the same lossy UTF-8 text conversion as catalogue JSON readers.
+    pub fn visit_paths(db: &Connection, mut visit: impl FnMut(&str) -> bool) -> Result<()> {
+        let mut statement = db.prepare_cached("SELECT DISTINCT path FROM photos")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(0)? else {
+                return Err(invalid("expected a string"));
+            };
+            if !visit(&String::from_utf8_lossy(bytes)) {
+                break;
+            }
+        }
+        Ok(())
     }
     /// Port of `Catalog.photo`; settings are expanded and normalized, other columns remain raw.
     pub fn photo(&self, id: i64) -> Result<Option<Value>> {
@@ -720,6 +741,20 @@ fn failed_migration_preserves_open_catalog() {
     source.execute_batch("CREATE TABLE photos(x); INSERT INTO photos VALUES(1)").unwrap();
     assert!(c.restore_from(&source).is_err());
     assert_eq!(c.preference("marker", Value::Null).unwrap(), "original");
+}
+
+#[test]
+fn path_visitor_preserves_lossy_text_and_rejects_non_strings() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE photos(path); INSERT INTO photos VALUES(CAST(x'ff' AS TEXT)),(x'00')").unwrap();
+    let mut paths = Vec::new();
+    Catalog::visit_paths(&db, |path| {
+        paths.push(path.to_owned());
+        false
+    })
+    .unwrap();
+    assert_eq!(paths, ["\u{fffd}"]);
+    assert!(Catalog::visit_paths(&db, |_| true).unwrap_err().to_string().contains("expected a string"));
 }
 
 #[test]

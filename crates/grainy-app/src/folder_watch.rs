@@ -90,7 +90,7 @@ fn with_sync<T>(cx: &mut AppContext, work: impl FnOnce(&mut WatchState, &Catalog
         if state.library.as_ref() != Some(&folder) || state.sync.is_none() {
             let clock = state.clock.clone().unwrap_or_else(real_clock);
             state.sync = match FolderSync::new(catalog, move || clock()) {
-                Ok(sync) => Some(sync),
+                Ok(sync) => Some(sync.with_worker_paths()),
                 Err(error) => {
                     log::warn!("the automatic folder import cannot start: {error}");
                     None
@@ -191,7 +191,7 @@ fn start_scan(cx: &mut AppContext, job: ScanJob) {
     cx.spawn_document_job(
         SCAN_KIND,
         "",
-        move |_| Ok(job.run()),
+        move |_| job.materialize_paths().map(|ready| ready.run()).map_err(|error| error.to_string()),
         move |cx: &mut AppContext, result: Result<Vec<String>, String>| {
             let files = match result {
                 Ok(files) => files,
