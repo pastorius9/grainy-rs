@@ -7,6 +7,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+#[derive(Clone)]
 struct Entry {
     path: PathBuf,
     stamp: Value,
@@ -29,43 +30,74 @@ fn content_digest(path: &Path) -> Option<[u8; 32]> {
 /// its immutable pixels while the caller keeps them. Reduced and offline previews use
 /// their existing loaders.
 pub fn load_full_preview(path: &Path, settings: &Settings) -> Result<(Arc<Photo>, Metadata)> {
-    let is_raw = RAW_EXTENSIONS.contains(&extension(path).as_str());
-    let (digest, loaded) =
-        rayon::join(|| is_raw.then(|| content_digest(path)).flatten(), || load_photo(path, None, settings));
-    let loaded = loaded?;
-    let photo = Arc::new(loaded.photo);
-    if let (Some(digest), Some(stamp)) = (digest, loaded.metadata.get("file_fingerprint")) {
-        let entry = Entry {
+    Ok(PreparedFull::load(path, settings)?.publish())
+}
+
+/// An original decoded for a possible zoom. Only a displayed source becomes available to export.
+#[derive(Clone)]
+pub struct PreparedFull {
+    photo: Arc<Photo>,
+    metadata: Metadata,
+    entry: Option<Entry>,
+}
+
+impl PreparedFull {
+    /// Use the foreground loader and record the file identity alongside the immutable pixels.
+    pub fn load(path: &Path, settings: &Settings) -> Result<Self> {
+        let is_raw = RAW_EXTENSIONS.contains(&extension(path).as_str());
+        let (digest, loaded) =
+            rayon::join(|| is_raw.then(|| content_digest(path)).flatten(), || load_photo(path, None, settings));
+        let loaded = loaded?;
+        let photo = Arc::new(loaded.photo);
+        let entry = digest.zip(loaded.metadata.get("file_fingerprint")).map(|(digest, stamp)| Entry {
             path: path.to_owned(),
             stamp: stamp.clone(),
             digest,
             space: settings.str("working_space").to_owned(),
             camera: grainy_raw::rawcolor::enabled(settings),
             photo: Arc::downgrade(&photo),
-        };
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+        });
+        Ok(Self { photo, metadata: loaded.metadata, entry })
     }
-    Ok((photo, loaded.metadata))
+
+    fn publish(self) -> (Arc<Photo>, Metadata) {
+        if let Some(entry) = self.entry {
+            *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+        }
+        (self.photo, self.metadata)
+    }
+
+    /// Promote read-ahead only if the current original still matches, including its content.
+    pub fn take_matching(&self, path: &Path, settings: &Settings) -> Option<(Arc<Photo>, Metadata)> {
+        let entry = self.entry.as_ref()?;
+        (entry.matches(path, settings) && unchanged(path, &entry.stamp, entry.digest)?).then(|| self.clone().publish())
+    }
+}
+
+impl Entry {
+    fn matches(&self, path: &Path, settings: &Settings) -> bool {
+        self.path == path
+            && self.space == settings.str("working_space")
+            && self.camera == grainy_raw::rawcolor::enabled(settings)
+    }
 }
 
 pub(super) fn for_export(path: &Path, settings: &Settings) -> Option<Arc<Photo>> {
     let (photo, stamp, expected_digest) = {
         let guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let entry = guard.as_ref()?;
-        if entry.path != path
-            || entry.space != settings.str("working_space")
-            || entry.camera != grainy_raw::rawcolor::enabled(settings)
-        {
+        if !entry.matches(path, settings) {
             return None;
         }
         (entry.photo.upgrade()?, entry.stamp.clone(), entry.digest)
     };
+    unchanged(path, &stamp, expected_digest)?.then_some(photo)
+}
+
+fn unchanged(path: &Path, stamp: &Value, digest: [u8; 32]) -> Option<bool> {
     let info = std::fs::metadata(path).ok()?;
-    if fingerprint(path, info.len(), info.modified().ok()?).ok()? != stamp {
-        return None;
-    }
     // A replaced original can retain its filename, size and modification timestamp.
-    (content_digest(path)? == expected_digest).then_some(photo)
+    Some(fingerprint(path, info.len(), info.modified().ok()?).ok()? == *stamp && content_digest(path)? == digest)
 }
 
 #[cfg(test)]
@@ -73,6 +105,22 @@ mod tests {
     use super::*;
     use crate::files::{export_photo, ExportRequest};
     use serde_json::json;
+
+    #[test]
+    fn speculative_zoom_rejects_a_replaced_raw_with_the_same_timestamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("zoom.dng");
+        std::fs::copy(grainy_testkit::root().join("golden/rawload/_files/bayer0.dng"), &path).unwrap();
+        let settings = grainy_core::defaults();
+        let pending = PreparedFull::load(&path, &settings).unwrap();
+        assert!(for_export(&path, &settings).is_none());
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        assert!(pending.take_matching(&path, &settings).is_none());
+    }
 
     #[test]
     fn export_reuses_only_live_matching_original_and_renders_current_edits() {

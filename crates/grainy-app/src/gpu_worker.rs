@@ -148,6 +148,10 @@ impl PreviewGpu {
         self.control.enabled() && self.shared.is_some() && (!self.attempted || self.shared_device)
     }
 
+    pub(crate) fn failed(&self) -> bool {
+        self.attempted && self.gpu.is_none()
+    }
+
     fn warm_up(&mut self) {
         if self.attempted || !self.control.enabled() {
             return;

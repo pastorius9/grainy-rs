@@ -60,6 +60,7 @@ pub struct Gpu {
     pub(crate) owner: u64,
     failed: Arc<Mutex<Option<String>>>,
     pipelines: Vec<wgpu::ComputePipeline>,
+    pub(crate) preview_box: Option<usize>,
     layout: wgpu::BindGroupLayout,
     reduce_pipelines: [wgpu::ComputePipeline; 5],
     reduce_layout: wgpu::BindGroupLayout,
@@ -196,6 +197,7 @@ impl Gpu {
             immediate_size: 0,
         });
         let mut pipelines = Vec::new();
+        let mut preview_box = None;
         for (name, code, stages, const_name) in [
             ("tone", include_str!("tone.wgsl"), 1usize, ""),
             ("color", include_str!("color.wgsl"), 1, ""),
@@ -205,7 +207,14 @@ impl Gpu {
             ("local", include_str!("local.wgsl"), 3, "local_stage"),
             ("geometry", include_str!("geometry.wgsl"), 1, ""),
             ("ai_denoise", include_str!("ai_denoise.wgsl"), 1, ""),
+            ("preview_box", include_str!("preview_box.wgsl"), 1, ""),
         ] {
+            if name == "preview_box" {
+                if own_callbacks {
+                    continue;
+                }
+                preview_box = Some(pipelines.len());
+            }
             let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(name),
                 source: wgpu::ShaderSource::Wgsl(format!("{}\n{code}", include_str!("common.wgsl")).into()),
@@ -440,6 +449,7 @@ impl Gpu {
             owner: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             failed,
             pipelines,
+            preview_box,
             layout,
             reduce_pipelines,
             reduce_layout,

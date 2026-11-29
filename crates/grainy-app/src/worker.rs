@@ -6,12 +6,12 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
 use grainy_codecs::ColorManager;
 use grainy_core::Settings;
-use grainy_engine::files::{load_photo, AnalysisSeed, Photo};
+use grainy_engine::files::{load_photo, AnalysisSeed, Photo, PreparedFull};
 use grainy_engine::{develop, develop_cached, Crop, DevelopmentCache, Options, Output};
 use serde_json::{Map, Value};
 
@@ -335,6 +335,12 @@ fn side_replies_keep_the_renderer_busy_until_consumed() {
     assert!(worker.idle());
 }
 
+/// A neighbour's fitted pixels. A foreground request may use a completed exact-size result.
+struct PrefetchedView {
+    long: usize,
+    ready: OnceLock<Arc<Photo>>,
+}
+
 /// A loaded source and what a develop needs to know about it.
 struct Source {
     path: PathBuf,
@@ -346,9 +352,27 @@ struct Source {
     original: (u32, u32),
     /// The source size requested on load. An offline or reduced-resolution file can supply fewer pixels.
     load_limit: usize,
+    /// A completed neighbour resize, tied to this decoded source and exact fitted long side.
+    prefetched_view: Option<Arc<PrefetchedView>>,
 }
 
 impl Source {
+    fn resize_fit(photo: &Photo, long: usize) -> Result<Photo, String> {
+        let _timing = grainy_core::timing::Span::new("preview.reduce_fit");
+        let resize = |image: &grainy_core::Image| grainy_codecs::resize_float(image, long).map_err(|e| e.to_string());
+        Ok(match photo {
+            Photo::Linear(pixels) => Photo::Linear(resize(pixels)?),
+            Photo::Camera(camera) => Photo::Camera(Box::new(
+                grainy_engine::CameraSource::new(resize(camera.pixels())?, camera.raw_info().clone())
+                    .map_err(|e| e.to_string())?,
+            )),
+        })
+    }
+
+    fn would_reduce(&self, long: usize) -> bool {
+        (long as f64) < self.long_side() as f64 * REDUCE_BELOW
+    }
+
     fn long_side(&self) -> usize {
         let (h, w, _) = self.photo.pixels().dim();
         h.max(w)
@@ -426,6 +450,7 @@ fn loaded_source(
         token,
         original,
         load_limit,
+        prefetched_view: None,
     }
 }
 
@@ -435,6 +460,50 @@ struct WholeStats {
     crop: Crop,
     bins: crate::histogram::Bins,
     channels: crate::histogram::Channels,
+}
+
+/// One speculative original. A foreground zoom can join the decode. Changing photos drops
+/// the slot, so queued old work is skipped and an already running unpack releases its result.
+struct ZoomSource {
+    path: PathBuf,
+    settings: Settings,
+    key: LoadSettings,
+    started: AtomicBool,
+    decoded: OnceLock<Option<PreparedFull>>,
+}
+
+impl ZoomSource {
+    fn decode(&self) -> Option<&PreparedFull> {
+        self.decoded
+            .get_or_init(|| {
+                let _span = grainy_core::timing::Span::new("preview.zoom_source");
+                PreparedFull::load(&self.path, &self.settings).ok()
+            })
+            .as_ref()
+    }
+
+    fn start(slot: &Arc<Self>) -> bool {
+        // A RAW unpack cannot be cancelled. Limit all open libraries to one speculative decode.
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+        let pool = POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new().num_threads(3).thread_name(|i| format!("grainy-zoom-{i}")).build().ok()
+        });
+        if let Some(pool) = pool {
+            if BUSY.swap(true, Ordering::AcqRel) {
+                return false;
+            }
+            slot.started.store(true, Ordering::Release);
+            let weak = Arc::downgrade(slot);
+            pool.spawn(move || {
+                if let Some(slot) = weak.upgrade() {
+                    let _ = caught(|| Ok(slot.decode().is_some()));
+                }
+                BUSY.store(false, Ordering::Release);
+            });
+        }
+        true
+    }
 }
 
 impl WholeStats {
@@ -459,6 +528,7 @@ struct PreviewState {
     gpu: Option<crate::gpu_worker::PreviewGpu>,
     /// Whole-frame histogram and clipping channels of the open photo, retained across 1:1 viewport tiles.
     last_stats: Option<WholeStats>,
+    zoom_source: Option<Arc<ZoomSource>>,
 }
 
 /// A fit source is reduced to the view only when that saves at least this share of its long side.
@@ -477,6 +547,7 @@ impl PreviewState {
             tokens: 0,
             gpu: gpu.map(|c| crate::gpu_worker::PreviewGpu::with_shared(c, shared_wgpu)),
             last_stats: None,
+            zoom_source: None,
         }
     }
 
@@ -484,27 +555,28 @@ impl PreviewState {
     /// until the source or the size changes. The develop's spatial operations scale with the source
     /// (`original_size`), so the reduced picture is the full one seen at the screen's size.
     fn reduce(&mut self, at: usize, long: usize, settings: &Settings) -> Result<(), String> {
-        let parent = &self.sources[at];
+        let parent = &mut self.sources[at];
         if self.reduced.as_ref().is_some_and(|(token, size, _)| *token == parent.token && *size == long) {
             return Ok(());
         }
-        let resize = |image: &grainy_core::Image| grainy_codecs::resize_float(image, long).map_err(|e| e.to_string());
-        let photo = match &*parent.photo {
-            Photo::Linear(pixels) => Photo::Linear(resize(pixels)?),
-            Photo::Camera(camera) => Photo::Camera(Box::new(
-                grainy_engine::CameraSource::new(resize(camera.pixels())?, camera.raw_info().clone())
-                    .map_err(|e| e.to_string())?,
-            )),
+        let ready = parent.prefetched_view.take().filter(|hint| hint.long == long);
+        let photo = match ready.and_then(|hint| hint.ready.get().cloned()) {
+            Some(photo) => {
+                let _hit = grainy_core::timing::Span::new("preview.prefetched_fit_hit");
+                photo
+            }
+            None => Arc::new(Source::resize_fit(&parent.photo, long)?),
         };
         self.tokens += 1;
         let source = Source {
             path: parent.path.clone(),
             resolution: parent.resolution,
             load_settings: LoadSettings::new(&parent.path, settings),
-            photo: Arc::new(photo),
+            photo,
             token: self.tokens,
             original: parent.original,
             load_limit: long,
+            prefetched_view: None,
         };
         self.reduced = Some((parent.token, long, source));
         Ok(())
@@ -512,6 +584,9 @@ impl PreviewState {
 
     fn source(&mut self, job: &PreviewJob) -> Result<usize, String> {
         let key = LoadSettings::new(&job.path, &job.settings);
+        if self.zoom_source.as_ref().is_some_and(|slot| slot.path != job.path || slot.key != key) {
+            self.zoom_source = None;
+        }
         if let Some(at) = self
             .sources
             .iter()
@@ -546,6 +621,19 @@ impl PreviewState {
                 Arc::new(loaded.photo),
                 loaded.metadata,
             )
+        } else if job.resolution == Resolution::Full && offline.is_none() {
+            let slot = self.zoom_source.take();
+            let prepared = slot
+                .as_ref()
+                .filter(|slot| slot.started.load(Ordering::Acquire))
+                .and_then(|slot| slot.decode())
+                .and_then(|decoded| decoded.take_matching(&job.path, &job.settings));
+            match prepared {
+                Some((photo, metadata)) => {
+                    loaded_source(&job.path, &job.settings, self.tokens, job.resolution, usize::MAX, photo, metadata)
+                }
+                None => load(&job.path, None, &job.settings, self.tokens, job.resolution, None)?,
+            }
         } else {
             load(&job.path, max, &job.settings, self.tokens, job.resolution, offline)?
         };
@@ -554,6 +642,35 @@ impl PreviewState {
         }
         self.sources.push(source);
         Ok(self.sources.len() - 1)
+    }
+
+    fn prepare_zoom(&mut self, job: &PreviewJob, original: (u32, u32)) -> bool {
+        if let Some(slot) = &self.zoom_source {
+            return job.resolution == Resolution::Fit && !slot.started.load(Ordering::Acquire);
+        }
+        // Bound speculative RGB-float storage. Larger and offline sources still load on demand.
+        let pixels = u64::from(original.0) * u64::from(original.1);
+        if job.resolution != Resolution::Fit
+            || original.0.max(original.1) as usize <= PREVIEW_SIZE
+            || pixels > (512 << 20) / 12
+            || !crate::commands::raw::is_raw_path(&job.path)
+            || self.sources.iter().any(|s| {
+                s.resolution == Resolution::Full
+                    && s.path == job.path
+                    && s.load_settings == LoadSettings::new(&job.path, &job.settings)
+            })
+            || !grainy_library::file_access::present(&job.path)
+        {
+            return false;
+        }
+        self.zoom_source = Some(Arc::new(ZoomSource {
+            path: job.path.clone(),
+            settings: job.settings.clone(),
+            key: LoadSettings::new(&job.path, &job.settings),
+            started: AtomicBool::new(false),
+            decoded: OnceLock::new(),
+        }));
+        true
     }
 
     /// `_prefetch`: loads the fit source of a neighbour into the sources (as the least recently used one, so the
@@ -574,6 +691,28 @@ impl PreviewState {
         }
         self.sources.insert(0, source);
         true
+    }
+
+    /// A selected neighbour can reuse this exact resize after the layout confirms its size.
+    /// The prefetch just inserted it at the front. A different layout or crop uses the usual resize.
+    fn prepare_neighbour_view(&mut self, shown: usize, settings: &Settings) -> Result<(), String> {
+        let source = &mut self.sources[0];
+        let effective = grainy_engine::working_settings(&settings.0);
+        let long = source.fit_source_long(shown, Crop::Cropped, &effective)?;
+        if long <= PREVIEW_SIZE && source.would_reduce(long) {
+            let hint = Arc::new(PrefetchedView { long, ready: OnceLock::new() });
+            let slot = Arc::downgrade(&hint);
+            let original = Arc::downgrade(&source.photo);
+            source.prefetched_view = Some(hint);
+            rayon::spawn(move || {
+                let (Some(slot), Some(original)) = (slot.upgrade(), original.upgrade()) else { return };
+                let _timing = grainy_core::timing::Span::new("preview.prefetch_fit");
+                if let Ok(photo) = caught(|| Source::resize_fit(&original, long)) {
+                    let _ = slot.ready.set(Arc::new(photo));
+                }
+            });
+        }
+        Ok(())
     }
 
     fn render(
@@ -623,7 +762,7 @@ impl PreviewState {
                 offline_for(&job.path, self.library.as_deref(), Some(job.photo as i64)),
             )?;
         }
-        let reduce = fit_long.filter(|&long| (long as f64) < self.sources[at].long_side() as f64 * REDUCE_BELOW);
+        let reduce = fit_long.filter(|&long| self.sources[at].would_reduce(long));
         if let Some(long) = reduce {
             self.reduce(at, long, &job.settings)?;
         }
@@ -825,6 +964,36 @@ fn caught<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 
 #[cfg(test)]
 #[test]
+fn a_neighbours_prepared_fit_matches_only_its_exact_view_size() {
+    let path = Path::new("generated.png");
+    let settings = grainy_core::defaults();
+    let mut state = PreviewState::new(None, None);
+    let original = Arc::new(Photo::Linear(grainy_testkit::input("garden")));
+    let target = Arc::new(Source::resize_fit(&original, 96).unwrap());
+    let hint = Arc::new(PrefetchedView { long: 96, ready: OnceLock::from(target.clone()) });
+    state.sources.push(loaded_source(
+        path,
+        &settings,
+        1,
+        Resolution::Fit,
+        PREVIEW_SIZE,
+        original.clone(),
+        Default::default(),
+    ));
+    state.tokens = 1;
+    state.sources[0].prefetched_view = Some(hint.clone());
+    state.reduce(0, 64, &settings).unwrap();
+    let actual = &state.reduced.as_ref().unwrap().2.photo;
+    let expected = Source::resize_fit(&original, 64).unwrap();
+    assert_eq!(actual.pixels(), expected.pixels());
+
+    state.sources[0].prefetched_view = Some(hint);
+    state.reduce(0, 96, &settings).unwrap();
+    assert!(Arc::ptr_eq(&state.reduced.as_ref().unwrap().2.photo, &target));
+}
+
+#[cfg(test)]
+#[test]
 fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
     let path = PathBuf::from("generated.png");
     let settings = grainy_core::defaults();
@@ -840,6 +1009,7 @@ fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
             token,
             original: (257, 193),
             load_limit: PREVIEW_SIZE,
+            prefetched_view: None,
         });
     }
     let profile = grainy_cms::profile("Display P3").unwrap();
@@ -861,6 +1031,7 @@ fn preview_loop(shared: &Shared) {
     if let Some(waker) = lock(&shared.waker).clone() {
         waker();
     }
+    let mut prepare_at = None;
     loop {
         let job = {
             let mut queues = lock(&shared.queues);
@@ -879,6 +1050,10 @@ fn preview_loop(shared: &Shared) {
                     drop(queues);
                     if caught(|| Ok(state.prefetch(&ahead))).unwrap_or(false) {
                         shared.prefetched.fetch_add(1, Ordering::SeqCst);
+                        let view = *lock(&shared.view);
+                        if let Some(shown) = view.filter(|_| lock(&shared.queues).preview.is_none()) {
+                            let _ = caught(|| state.prepare_neighbour_view(shown, &ahead.settings));
+                        }
                     }
                     {
                         let mut q = lock(&shared.queues);
@@ -890,7 +1065,23 @@ fn preview_loop(shared: &Shared) {
                     queues = lock(&shared.queues);
                     continue;
                 }
-                queues = shared.preview_ready.wait(queues).unwrap_or_else(|e| e.into_inner());
+                if let Some(deadline) = prepare_at {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        prepare_at = None;
+                        if state.zoom_source.as_ref().is_some_and(|slot| !ZoomSource::start(slot)) {
+                            prepare_at = Some(now + Duration::from_millis(250));
+                        }
+                    } else {
+                        queues = shared
+                            .preview_ready
+                            .wait_timeout(queues, deadline - now)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
+                    }
+                } else {
+                    queues = shared.preview_ready.wait(queues).unwrap_or_else(|e| e.into_inner());
+                }
             }
         };
         shared.renders.fetch_add(1, Ordering::SeqCst);
@@ -908,8 +1099,33 @@ fn preview_loop(shared: &Shared) {
                 *seed = None;
             }
         }
+        let mut zoom_candidate = None;
         let reply = match caught(|| state.render(&job, monitor.as_ref(), &soft_proof, hdr_view, view, tile_roi)) {
-            Ok(frame) => {
+            Ok(mut frame) => {
+                if view.is_some() && frame.gpu.is_some() {
+                    zoom_candidate = Some(frame.original);
+                }
+                // A failed shared device leaves the worker on CPU. A viewport request arriving
+                // during the full CPU develop would develop and present this same whole image again.
+                if frame.resolution == Resolution::Full
+                    && frame.gpu.is_none()
+                    && state.gpu.as_ref().is_some_and(|gpu| gpu.failed())
+                    && !crate::basic_preview::eligible(&grainy_engine::working_settings(&job.settings.0))
+                {
+                    let mut queues = lock(&shared.queues);
+                    if let Some(next) = queues.preview.take_if(|next| {
+                        next.photo == job.photo
+                            && next.path == job.path
+                            && next.settings == job.settings
+                            && next.crop == job.crop
+                            && next.resolution == job.resolution
+                            && *lock(&shared.monitor) == monitor
+                            && *lock(&shared.soft_proof) == soft_proof
+                            && *lock(&shared.hdr_view) == hdr_view
+                    }) {
+                        frame.id = next.id;
+                    }
+                }
                 log::info!(
                     "render {}x{} ({:?}) in {:.0} ms, cache hits {} misses {}",
                     frame.preview.width,
@@ -930,6 +1146,9 @@ fn preview_loop(shared: &Shared) {
             *lock(&shared.analysis_seed) = Some(seed);
         }
         shared.answer(reply);
+        if zoom_candidate.is_some_and(|original| state.prepare_zoom(&job, original)) {
+            prepare_at = Some(Instant::now() + Duration::from_millis(750));
+        }
     }
 }
 
