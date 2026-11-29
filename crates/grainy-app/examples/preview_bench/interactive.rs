@@ -304,8 +304,10 @@ fn view_latency(
         .save_preference("display_color", &serde_json::json!({"mode":"manual","path":icc_path.to_string_lossy()}))
         .expect("catalog monitor profile");
     let mut paths = vec![path.to_owned()];
-    if case == "view-switch" {
-        paths.push(std::env::args_os().nth(4).expect("second RAW").into());
+    if let Some(neighbour) = std::env::args_os().nth(4) {
+        paths.push(neighbour.into());
+    } else {
+        assert_ne!(case, "view-switch", "second RAW required for photo switching");
     }
     let folder = scratch.join("photos");
     std::fs::create_dir(&folder).unwrap();
