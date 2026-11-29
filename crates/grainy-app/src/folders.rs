@@ -55,6 +55,14 @@ pub fn busy(cx: &AppContext) -> bool {
         || cx.state_ref::<crate::commands::files::FilesState>().is_some_and(|s| s.maintenance)
 }
 
+/// Interactive window tick: skips periodic folder-location polling while a photo switch or live preview is pending.
+pub(crate) fn poll_frame(cx: &mut AppContext) {
+    if cx.preview_pending() {
+        return;
+    }
+    poll(cx);
+}
+
 /// Once per frame: the 5 second rescan, renamed folders found by the scan, the automatic search for missing
 /// folders, and the offline packets of the listed photos whose originals are missing.
 pub fn poll(cx: &mut AppContext) {

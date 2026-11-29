@@ -135,6 +135,16 @@ fn reconcile(sync: &mut FolderSync, catalog: &Catalog) {
     }
 }
 
+/// Interactive window tick: defers periodic automatic-import SQLite snapshot opens while a photo switch
+/// or live edit preview is waiting to reach the screen.
+pub(crate) fn poll_frame(cx: &mut AppContext) {
+    if cx.preview_pending() {
+        crate::edit_in::poll(cx);
+        return;
+    }
+    poll(cx);
+}
+
 /// Once per frame: the start and interval timers of `FolderSync`, the check when the window becomes active, and
 /// the 20 second timer of the watched folders.
 pub fn poll(cx: &mut AppContext) {

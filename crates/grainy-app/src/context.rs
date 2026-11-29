@@ -563,6 +563,21 @@ impl AppContext {
             && self.answered == self.requests
             && !self.doc.listing_pending()
             && !self.doc.edit().has_journal()
+            && !crate::session_state::has_pending_save(self)
+    }
+
+    /// Whether the open photo is waiting for its preview to be requested, rendered or painted.
+    /// Interactive frame hooks defer synchronous SQLite writes and periodic folder scans
+    /// until the picture reaches the screen.
+    pub(crate) fn preview_pending(&self) -> bool {
+        let current = self.doc.current_id();
+        if current == 0 {
+            return false;
+        }
+        self.answered < self.requests
+            || self.wanted.is_none_or(|w| w.photo != current)
+            || self.doc.edit().dirty()
+            || self.frame_presented
     }
 
     // ---- commands, dialogs ----------------------------------------------------------------------------------
@@ -866,13 +881,13 @@ impl AppContext {
 
     /// Finished jobs, the document's listing, file dialogs, dropped files.
     pub(crate) fn poll_background(&mut self) {
-        crate::session_state::poll(self);
-        crate::folders::poll(self);
+        crate::session_state::poll_frame(self);
+        crate::folders::poll_frame(self);
         crate::commands::settings::poll(self);
         crate::commands::collections::timed_refresh(self);
         crate::display::poll(self);
         crate::hdr::poll(self);
-        crate::folder_watch::poll(self);
+        crate::folder_watch::poll_frame(self);
         for finished in self.jobs.poll() {
             finished(self);
         }
@@ -923,7 +938,9 @@ impl AppContext {
     /// Commit an active gesture and persist the journal before a library switch, update or window close.
     pub(crate) fn commit_document(&mut self) -> Result<(), String> {
         self.doc.edit_mut().commit("보정 변경");
-        self.doc.flush()
+        self.doc.flush()?;
+        crate::session_state::flush(self);
+        Ok(())
     }
 
     /// Resets per-frame presentation tracking at the start of a UI pass.
@@ -991,6 +1008,9 @@ impl AppContext {
                     }
                     self.show_frame(frame);
                     self.frame_presented = true;
+                    if crate::session_state::has_pending_save(self) {
+                        self.egui.request_repaint();
+                    }
                     if self.renderer.prepares_analysis() {
                         crate::commands::auto_source::prepare(self);
                     }
@@ -1000,6 +1020,9 @@ impl AppContext {
                     if photo == self.doc.current_id() && id == self.requests {
                         // The last good frame stays on screen.
                         self.status = tr_with("처리하지 못했습니다: {0}", &[&message]);
+                    }
+                    if crate::session_state::has_pending_save(self) {
+                        self.egui.request_repaint();
                     }
                 }
                 Reply::Thumbnail(thumb) => {
@@ -1431,4 +1454,49 @@ fn deferred_flush_waits_for_in_flight_preview_and_commits_on_next_frame() {
     cx.commit_document().unwrap();
     assert!(!cx.doc.edit().has_journal());
     assert_eq!(cx.doc.stored_settings_of(id).unwrap().f64("exposure"), 1.0);
+}
+
+#[test]
+fn photo_switch_defers_session_preference_save_until_preview_is_shown() {
+    use crate::document::catalog::CatalogDocument;
+    let root = tempfile::tempdir().unwrap();
+    let catalog = grainy_catalog::Catalog::new(root.path()).unwrap();
+    let first = catalog.add(root.path().join("first.png").to_str().unwrap(), None, None, true).unwrap() as u64;
+    let second = catalog.add(root.path().join("second.png").to_str().unwrap(), None, None, true).unwrap() as u64;
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&Default::default(), Box::<crate::render::TestCard>::default(), Box::new(doc));
+    cx.refresh_picture();
+    cx.refresh_picture();
+    cx.begin_frame();
+    cx.poll_background();
+    assert_eq!(cx.doc.preference("folder_panel").unwrap()["current_photo"], serde_json::json!(first));
+
+    // Switching photos defers the synchronous folder_panel write until the new photo is shown.
+    cx.select_photo(1);
+    cx.begin_frame();
+    assert!(cx.preview_pending());
+    cx.poll_background();
+    assert!(crate::session_state::has_pending_save(&cx));
+    assert!(!cx.idle());
+    assert_eq!(cx.doc.preference("folder_panel").unwrap()["current_photo"], serde_json::json!(first));
+
+    // Dispatch and present the new photo's preview; the next frame persists folder_panel.
+    cx.refresh_picture();
+    cx.refresh_picture();
+    assert!(cx.preview_pending(), "frame was just presented on this UI pass");
+    cx.begin_frame();
+    assert!(!cx.preview_pending());
+    cx.poll_background();
+    assert!(!crate::session_state::has_pending_save(&cx));
+    assert_eq!(cx.doc.preference("folder_panel").unwrap()["current_photo"], serde_json::json!(second));
+
+    // Explicit document commit flushes deferred session state even while a switch preview is pending.
+    cx.select_photo(0);
+    cx.begin_frame();
+    cx.poll_background();
+    assert!(crate::session_state::has_pending_save(&cx));
+    cx.commit_document().unwrap();
+    assert!(!crate::session_state::has_pending_save(&cx));
+    assert_eq!(cx.doc.preference("folder_panel").unwrap()["current_photo"], serde_json::json!(first));
 }

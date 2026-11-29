@@ -100,6 +100,8 @@ pub struct ColumnState {
     expanded_preference: bool,
     /// The values last written (or read) of the three preferences.
     saved: [Option<Value>; 3],
+    /// A session preference changed while a preview was pending; cleared once persisted.
+    save_deferred: bool,
     tree_key: Option<(u64, u64)>,
     tree_signature: Vec<(String, Option<String>, i64, i64, bool, bool)>,
     previous: HashSet<String>,
@@ -164,6 +166,29 @@ fn doc_key(cx: &AppContext) -> Option<String> {
 /// Once per frame: restore a newly opened library's session, save what changed, rebuild the folder tree, run
 /// the folder scan, refresh the metadata, prefetch neighbours and keep the list growing during an import.
 pub fn poll(cx: &mut AppContext) {
+    poll_inner(cx, false);
+}
+
+/// Interactive window tick: defers synchronous SQLite session-preference saves and folder scans
+/// while a photo switch or live edit preview is waiting to reach the screen.
+pub(crate) fn poll_frame(cx: &mut AppContext) {
+    poll_inner(cx, true);
+}
+
+/// Persists any deferred session preferences immediately (library switch, window close, exit).
+pub(crate) fn flush(cx: &mut AppContext) {
+    if cx.state_ref::<ColumnState>().is_none_or(|st| st.doc_key.is_none()) || cx.doc.listing_pending() {
+        return;
+    }
+    save(cx);
+}
+
+/// Whether a session preference save was deferred while waiting for a preview.
+pub(crate) fn has_pending_save(cx: &AppContext) -> bool {
+    cx.state_ref::<ColumnState>().is_some_and(|st| st.save_deferred)
+}
+
+fn poll_inner(cx: &mut AppContext, defer_for_preview: bool) {
     let key = doc_key(cx);
     if cx.state::<ColumnState>().doc_key != key {
         restore(cx, key);
@@ -172,12 +197,22 @@ pub fn poll(cx: &mut AppContext) {
         return;
     }
     rebuild_tree(cx);
-    start_scan(cx);
+    let defer = defer_for_preview && cx.preview_pending();
+    if !defer {
+        start_scan(cx);
+    }
     import_growth(cx);
     if cx.doc.listing_pending() {
         return;
     }
-    save(cx);
+    if defer {
+        if needs_save(cx) {
+            cx.state::<ColumnState>().save_deferred = true;
+            cx.egui.request_repaint();
+        }
+    } else {
+        save(cx);
+    }
     after_load(cx);
 }
 
@@ -253,12 +288,31 @@ fn restore(cx: &mut AppContext, key: Option<String>) {
     st.saved = [Some(saved_folder), Some(saved_browser), Some(saved_panels)];
 }
 
+fn needs_save(cx: &AppContext) -> bool {
+    if cx.jobs.running("import") {
+        return false;
+    }
+    let Some(st) = cx.state_ref::<ColumnState>() else { return false };
+    if st.doc_key.is_none() {
+        return false;
+    }
+    let query = cx.doc.query();
+    let current = cx.doc.current_id();
+    let wanted = [
+        folder_panel_value(&query, &st.expanded, current),
+        browser_view_value(&query),
+        develop_panels_value(cx.solo, &cx.expanded),
+    ];
+    wanted.iter().enumerate().any(|(index, value)| st.saved[index].as_ref() != Some(value))
+}
+
 /// Stores `folder_panel`, `browser_view` and `develop_panels` when they differ from what was written last.
 fn save(cx: &mut AppContext) {
     // The import writes through its own connection: the window waits until it is over (the values stay due).
     if cx.jobs.running("import") {
         return;
     }
+    cx.state::<ColumnState>().save_deferred = false;
     let query = cx.doc.query();
     let current = cx.doc.current_id();
     let expanded = cx.state::<ColumnState>().expanded.clone();

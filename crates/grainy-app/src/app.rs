@@ -317,6 +317,7 @@ impl eframe::App for GrainyApp {
         crate::ai::shutdown(&mut self.cx);
         self.cx.doc.edit_mut().commit("보정 변경");
         self.cx.flush();
+        crate::session_state::flush(&mut self.cx);
         crate::folder_watch::shutdown(&mut self.cx);
         crate::window_state::flush(&mut self.cx);
         crate::startup::shutdown(&mut self.cx);
