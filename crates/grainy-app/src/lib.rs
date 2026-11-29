@@ -8,6 +8,8 @@ pub mod adjustments;
 pub mod ai;
 pub mod app;
 mod basic_preview;
+#[allow(unsafe_code)]
+pub(crate) mod caps_lock;
 pub mod commands;
 pub mod context;
 pub mod dialogs;

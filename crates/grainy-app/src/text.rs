@@ -5,7 +5,7 @@
 use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
-pub const ENGLISH: [(&str, &str); 114] = [
+pub const ENGLISH: &[(&str, &str)] = &[
     ("Grainy RS {0}의 달라진 점", "What's new in Grainy RS {0}"),
     ("Grainy RS가 {0} 버전으로 업데이트되었습니다.", "Grainy RS has been updated to version {0}."),
     ("AI에게 시키기 (로그인·모델 선택)…", "Ask AI (Sign In · Model)…"),
@@ -141,6 +141,24 @@ pub const ENGLISH: [(&str, &str); 114] = [
     ("파이썬 Grainy 라이브러리 가져오기", "Import the Python Grainy Library"),
     ("{0}에서 아래 한 줄을 한 번 실행한 뒤 Claude Code를 다시 시작하세요. 확인은 claude mcp list. 예전 grainy 연결(파이썬 Grainy 등)이 있으면 이 연결로 바뀝니다.", "Run the line below once in {0}, then restart Claude Code. Check with claude mcp list. An earlier grainy connection (such as the Python Grainy's) is replaced by this one."),
     ("{0}에서 아래 한 줄을 한 번 실행한 뒤 Codex를 다시 시작하세요. 확인은 codex mcp list. 예전 grainy 연결이 있으면 이 연결로 바뀝니다.", "Run the line below once in {0}, then restart Codex. Check with codex mcp list. An earlier grainy connection is replaced by this one."),
+    ("자동 이동 (Auto-Advance)", "Auto-Advance"),
+    (
+        "자동 이동 켜짐 · 별점·표시·라벨 지정 후 다음 사진으로 이동합니다.",
+        "Auto-Advance on · moves to next photo after rating, flag or label.",
+    ),
+    ("자동 이동 꺼짐", "Auto-Advance off"),
+    ("크게 보기 (루페)", "Loupe view"),
+    ("보정 전·후 나란히 보기", "Before / After side by side"),
+    ("소프트 프루핑 켜기·끄기", "Toggle Soft Proofing"),
+    ("흑백 · 컬러 전환", "Toggle Black & White"),
+    ("현재 보정 → 선택 사진 동기화", "Sync settings to selected photos"),
+    ("새 컬렉션 만들기", "New collection"),
+    ("탐색기·Finder에서 폴더 열기", "Show folder in Explorer / Finder"),
+    (
+        "자동 이동: 별점·표시·라벨 지정 후 다음 사진으로",
+        "Auto-Advance: move to next photo after rating, flag or label",
+    ),
+    ("전체 선택 · 선택 해제", "Select all · Deselect"),
 ];
 
 /// The translation of `source` for the current language: the app's table first, then the oracle's.

@@ -12,6 +12,7 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "view.compare", label: "비교", enabled: always, run: toggle },
     Command { id: "view.compare_photos", label: "선택 사진 비교", enabled: always, run: photos },
     Command { id: "view.compare_before", label: "현재 사진 전·후 비교", enabled: always, run: before },
+    Command { id: "view.before_after", label: "보정 전·후 나란히 보기", enabled: photo_open, run: toggle_before_after },
     Command { id: "view.survey", label: "선택 사진 모아보기", enabled: has_photos, run: survey_selected },
     Command {
         id: "workflow.reference", label: "현재 사진을 참조 사진으로 고정", enabled: photo_open, run: reference
@@ -34,9 +35,23 @@ fn before(cx: &mut AppContext, _: &Invocation) {
     compare::start(cx, Some(CompareMode::Before));
 }
 
-/// 선택 사진 모아보기 (`LibraryManager.compare(12)`).
-fn survey_selected(cx: &mut AppContext, _: &Invocation) {
-    survey::open(cx, survey::LIMIT, false);
+/// Lightroom Before/After side-by-side (`Y`): toggles side-by-side Before/After view.
+fn toggle_before_after(cx: &mut AppContext, _: &Invocation) {
+    let active = cx.state_ref::<compare::Compare>().is_some_and(|c| c.on && c.mode == CompareMode::Before);
+    if active {
+        compare::stop(cx, false);
+    } else {
+        compare::start(cx, Some(CompareMode::Before));
+    }
+}
+
+/// 선택 사진 모아보기 (`LibraryManager.compare(12)`). Pressing the shortcut (`N`) while open closes it.
+fn survey_selected(cx: &mut AppContext, invocation: &Invocation) {
+    if invocation.key.is_some() && cx.dialog_open("survey") {
+        cx.close_dialog("survey");
+    } else {
+        survey::open(cx, survey::LIMIT, false);
+    }
 }
 
 /// Port of `WorkflowTools.reference`: a window keeping the open photo as it is now.

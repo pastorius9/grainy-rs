@@ -4,11 +4,11 @@
 //! table); items without one are later work packages and log their name.
 
 use eframe::egui::{self, Ui};
-use grainy_i18n::shortcuts::key_hint;
 use grainy_i18n::Platform;
 
 use crate::commands::{self, Invocation};
 use crate::context::AppContext;
+use crate::shortcuts::key_hint;
 use crate::text::tr;
 
 /// One menu entry: (Korean title, command id or "" for a later work package).
@@ -50,6 +50,7 @@ const LIBRARY: &[Entry] = &[
 ];
 
 const LIBRARY_AFTER_LABELS: &[Entry] = &[
+    ("자동 이동 (Auto-Advance)", "cull.auto_advance"),
     ("전체 EXIF 메타데이터 새로 읽기", "metadata.refresh"),
     ("RAW 가져오기 기본 보정", "raw.defaults"),
     ("계층형 키워드 트리", "metadata.keyword_tree"),
@@ -152,7 +153,9 @@ fn entry(ui: &mut Ui, title: &str, key: &str, enabled: bool, checked: Option<boo
 /// The item of a command: its key, its enabled state; runs it when chosen.
 fn command(ui: &mut Ui, cx: &mut AppContext, title: &str, id: &str, invocation: Invocation) {
     let key = commands::keys(id).first().copied().unwrap_or("");
-    let checked = commands::sync::checked(cx, id).or_else(|| commands::stacks::checked(cx, id));
+    let checked = commands::sync::checked(cx, id)
+        .or_else(|| commands::stacks::checked(cx, id))
+        .or_else(|| commands::labels::checked(cx, id));
     if entry(ui, title, key, commands::enabled(cx, id), checked) {
         cx.run_with(id, &invocation);
     }

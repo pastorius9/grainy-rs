@@ -669,6 +669,11 @@ impl AppContext {
     }
 
     /// Applies a soft-proofing configuration change and refreshes the preview.
+    /// Current soft-proofing state.
+    pub fn soft_proof(&self) -> &crate::render::SoftProof {
+        &self.soft_proof
+    }
+
     pub(crate) fn set_soft_proof(&mut self, proof: crate::render::SoftProof) {
         self.base_wanted = None;
         self.soft_proof = proof.clone();

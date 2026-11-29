@@ -168,9 +168,13 @@ pub fn run(cx: &mut AppContext, id: &str, invocation: &Invocation) -> bool {
     true
 }
 
-/// The keys of command `id` in the shortcut table (the first is the one menus show).
+/// The keys of command `id` in the shortcut tables (the first is the one menus show).
 pub fn keys(id: &str) -> &'static [&'static str] {
-    grainy_i18n::shortcuts::TABLE.iter().find(|row| row.command == id).map_or(&[], |row| row.keys)
+    grainy_i18n::shortcuts::TABLE
+        .iter()
+        .chain(crate::shortcuts::EXTRA.iter())
+        .find(|row| row.command == id)
+        .map_or(&[], |row| row.keys)
 }
 
 #[cfg(test)]
