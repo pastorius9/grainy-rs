@@ -1112,7 +1112,19 @@ pub fn xmp_metadata(metadata: &Metadata, keywords: &str, exif: Option<&[u8]>) ->
     }
     out += "><rdf:RDF><rdf:Description";
     for (k, v) in attrs {
-        out += &format!(" {k}=\"{}\"", escape(&v, true));
+        // EXIF tag 33432 can store two ASCII fields separated by a NUL. Preserve
+        // the original exporter's delimiter when copying a camera's copyright.
+        let value = match v.split_once('\0') {
+            Some((photographer, editor))
+                if k == "tiff:Copyright"
+                    && !metadata.contains_key("copyright")
+                    && photographer.bytes().chain(editor.bytes()).all(|b| b.is_ascii_graphic() || b == b' ') =>
+            {
+                format!("{}\0{}", escape(photographer, true), escape(editor, true))
+            }
+            _ => escape(&v, true),
+        };
+        out += &format!(" {k}=\"{value}\"");
     }
     if children.is_empty() {
         out += " />";
@@ -1302,6 +1314,19 @@ mod tests {
         let mut tiff = b"MM\0*\0\0\0\x08".to_vec();
         tiff.extend(piexif_ifd(&ifd, 8, true, &[]).unwrap());
         tiff
+    }
+
+    #[test]
+    fn export_preserves_the_exif_copyright_separator_only_for_camera_metadata() {
+        let tiff = minimal_tiff_ifd(33432, "photo & rights\0editor");
+        let packet = xmp_metadata(&Metadata::new(), "", Some(&tiff)).unwrap();
+        let packet = String::from_utf8(packet).unwrap();
+        assert!(packet.contains("tiff:Copyright=\"photo &amp; rights\0editor\""));
+
+        let mut edits = Metadata::new();
+        edits.insert("copyright".into(), serde_json::json!("user\0text"));
+        let packet = xmp_metadata(&edits, "", Some(&tiff)).unwrap();
+        assert!(!packet.contains(&0));
     }
 
     #[test]
