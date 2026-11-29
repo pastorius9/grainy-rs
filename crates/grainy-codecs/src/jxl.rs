@@ -1,5 +1,5 @@
 //! Static libjxl encoder. The C shim owns the encoder and runner for one frame.
-use crate::{codec, invalid, ExportOptions, Result};
+use crate::{codec, ExportOptions, Result};
 use grainy_core::Image;
 use std::ffi::c_void;
 
@@ -47,23 +47,19 @@ pub(crate) fn encode(
         exif.map(|value| [&[0; 4][..], value.strip_prefix(b"Exif\0\0").unwrap_or(value)].concat()).unwrap_or_default();
     let xmp = xmp.unwrap_or_default();
     let distance = if options.jxl_lossless { 0. } else { crate::jxl_distance(options.quality)? as f32 };
-    let p8;
-    let p16;
-    let (pixels, len, bits) = if options.jxl_8bit {
-        p8 = if options.dither { crate::quantize8_dithered(image)? } else { crate::quantize8(image)? };
-        let slice = p8.as_slice().ok_or_else(|| invalid("noncontiguous JXL pixels"))?;
-        (slice.as_ptr().cast(), std::mem::size_of_val(slice), 8)
+    let (pixels, bits) = if options.jxl_8bit {
+        let pixels =
+            if options.dither { crate::pixels::jpeg_dithered8(image) } else { crate::pixels::jpeg_rgb8(image) };
+        (pixels, 8)
     } else {
-        p16 = crate::quantize16(image)?;
-        let slice = p16.as_slice().ok_or_else(|| invalid("noncontiguous JXL pixels"))?;
-        (slice.as_ptr().cast(), std::mem::size_of_val(slice), 16)
+        (crate::pixels::direct_quantize16_ne_bytes(image), 16)
     };
     let mut out = Vec::new();
     // All pointers borrow live, correctly sized buffers for this synchronous call.
     let status = unsafe {
         grainy_jxl_encode(
-            pixels,
-            len,
+            pixels.as_ptr().cast(),
+            pixels.len(),
             width,
             height,
             bits,

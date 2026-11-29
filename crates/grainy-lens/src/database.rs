@@ -518,3 +518,31 @@ impl Database {
         self.records.iter().filter(|r| self.record_compatible(r, c)).collect()
     }
 }
+
+#[cfg(test)]
+mod bundled_database_tests {
+    use super::*;
+
+    #[test]
+    fn hardened_parser_loads_the_entire_bundle_and_indexes_every_camera_variant() {
+        let embedded = Database::builtin().unwrap();
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/lensfun");
+        let from_files = Database::from_folder(folder).unwrap();
+        assert_eq!(Database::builtin_file_count(), 56);
+        assert_eq!(embedded.cameras().len(), 1059);
+        assert_eq!(embedded.lens_records().len(), 1580);
+        assert_eq!(embedded.cameras(), from_files.cameras());
+        assert_eq!(embedded.lens_records(), from_files.lens_records());
+        for (i, camera) in embedded.cameras().iter().enumerate() {
+            let key = (crate::profile::camera_maker(&camera.maker), crate::model_key(&camera.model, &camera.maker));
+            let variants = &embedded.camera_index[&key];
+            assert!(variants.contains(&i), "missing {} {} {}", camera.maker, camera.model, camera.variant);
+            let matched = embedded.match_metadata(&serde_json::json!({"make":camera.maker,"camera":camera.model}));
+            if variants.len() == 1 {
+                assert_eq!(matched.camera, Some(camera));
+            } else {
+                assert!(matched.camera.is_none(), "ambiguous camera variant");
+            }
+        }
+    }
+}

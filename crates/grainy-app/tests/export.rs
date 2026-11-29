@@ -848,3 +848,14 @@ fn jxl_presets_and_previous_settings_round_trip() {
         assert!(migrated.jxl_lossless && !migrated.jxl_8bit);
     }
 }
+
+#[test]
+fn legacy_jxl_preset_without_quality_keeps_sixteen_bit_lossless_output() {
+    let mut old = previous_export();
+    old["format"] = serde_json::json!("JPEG XL");
+    old.as_object_mut().unwrap().remove("quality");
+    let validated = grainy_library::quick_export::validate_previous(&old, false).unwrap();
+    let options = grainy_app::export::ExportOptions::from_saved(&validated).service();
+    assert!(options.jxl_lossless);
+    assert!(!options.jxl_8bit);
+}

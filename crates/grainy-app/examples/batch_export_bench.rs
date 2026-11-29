@@ -7,6 +7,7 @@
 //!   --mode gui|gui-cpu|mcp|serial-cpu|serial-gpu   (default: gui)
 //!   --format <name>                                (default: JPEG)
 //!   --quality <u32>                                (default: 90)
+//!   --lossless                                      (JPEG XL, 16-bit)
 //!   --longest <u32>                                (default: 0)
 //!   --color-space <name>                           (default: sRGB)
 //!   --no-metadata                                  (default: keep metadata)
@@ -36,6 +37,7 @@ struct Config {
     mode: String,
     format: String,
     quality: u32,
+    lossless: bool,
     longest: u32,
     color_space: String,
     keep_metadata: bool,
@@ -58,6 +60,7 @@ fn parse_args() -> Result<Config, Box<dyn Error>> {
         mode: "gui".into(),
         format: "JPEG".into(),
         quality: 90,
+        lossless: false,
         longest: 0,
         color_space: "sRGB".into(),
         keep_metadata: true,
@@ -92,6 +95,7 @@ fn parse_args() -> Result<Config, Box<dyn Error>> {
                 cfg.color_space = args.get(i).ok_or("--color-space needs a value")?.clone();
             }
             "--no-metadata" => cfg.keep_metadata = false,
+            "--lossless" => cfg.lossless = true,
             "--no-dither" => cfg.dither = false,
             "--runs" => {
                 i += 1;
@@ -305,6 +309,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             folder: cfg.out_dir.to_string_lossy().into_owned(),
             format: format_idx,
             quality: cfg.quality,
+            jxl_lossless: cfg.lossless,
+            jxl_8bit: false,
             longest: cfg.longest,
             color_space: color_idx,
             keep_metadata: cfg.keep_metadata,

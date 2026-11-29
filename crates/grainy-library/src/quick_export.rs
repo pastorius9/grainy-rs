@@ -77,7 +77,12 @@ pub fn validate_previous(value: &Value, hdr_feature: bool) -> Option<Map<String,
     let object = value.as_object()?;
     let mut result = Map::new();
     for key in ["folder", "format", "quality", "longest", "color_space", "keep_metadata", "naming"] {
-        result.insert(key.into(), object.get(key)?.clone());
+        let field = match object.get(key) {
+            Some(v) => v.clone(),
+            None if key == "quality" && value["format"] == "JPEG XL" => 95.into(),
+            None => return None,
+        };
+        result.insert(key.into(), field);
     }
     if !result["folder"].as_str().is_some_and(|s| !s.is_empty()) {
         return None;
