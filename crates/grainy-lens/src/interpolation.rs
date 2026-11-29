@@ -45,7 +45,14 @@ fn focal(entries: &[Calibration], value: f32, distortion: bool) -> Option<Calibr
             .filter(|c| c.model == a.model)
             .map_or(2. * p1 - p2, |c| term(c));
         let p3 = items.get(right + 1).filter(|c| c.model == a.model).map_or(2. * p2 - p1, |c| term(c));
-        out.terms[k] = cubic([p0, p1, p2, p3], t) / if weighted { value } else { 1. };
+        out.terms[k] = if weighted {
+            if value == 0. {
+                return None;
+            }
+            cubic([p0, p1, p2, p3], t) / value
+        } else {
+            cubic([p0, p1, p2, p3], t)
+        };
     }
     Some(out)
 }
@@ -80,21 +87,30 @@ impl Lens {
         let mut closest = f32::INFINITY;
         let mut sums = vec![0f64; result.terms.len()];
         for c in &self.vignetting {
+            if !c.aperture.is_finite() || c.aperture <= 0. || !c.distance.is_finite() || c.distance <= 0. {
+                continue;
+            }
             let df = (focal - c.focal) / range;
             let da = 4. / aperture - 4. / c.aperture;
             let dd = 0.1 / distance - 0.1 / c.distance;
             let d = (df * df + da * da + dd * dd).sqrt();
+            if !d.is_finite() {
+                continue;
+            }
             closest = closest.min(d);
             if d < 0.0001 {
                 return Some(c.clone());
             }
             let weight = f64::from(d).powf(-3.5);
+            if !weight.is_finite() {
+                continue;
+            }
             total += weight;
             for (s, t) in sums.iter_mut().zip(&c.terms) {
                 *s += weight * f64::from(*t);
             }
         }
-        if closest > 1. || total == 0. {
+        if closest > 1. || total == 0. || !total.is_finite() {
             return None;
         }
         for (t, s) in result.terms.iter_mut().zip(sums) {

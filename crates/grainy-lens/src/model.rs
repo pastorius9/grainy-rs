@@ -33,7 +33,7 @@ impl ProfileModel {
             || r.width > i32::MAX as usize
             || r.height > i32::MAX as usize
             || y.checked_add(rows).is_none_or(|end| end > r.height)
-            || r.width.checked_mul(rows).and_then(|n| n.checked_mul(6 * 4)).is_none_or(|n| n > isize::MAX as usize)
+            || r.width.checked_mul(rows).and_then(|n| n.checked_mul(6 * 4)).is_none_or(|n| n > 512 * 1024 * 1024)
             || ![r.crop, r.focal, r.aperture, r.distance, r.scale].iter().all(|v| v.is_finite())
             || r.crop <= 0.
             || r.focal <= 0.
@@ -166,6 +166,9 @@ impl Prepared {
         let norm = 2. * f64::from(((aspect * aspect + 1.) / diag2) as f32).sqrt() * crop;
         let cx = r.width.saturating_sub(1).max(1) as f64 * 0.5 * norm;
         let cy = r.height.saturating_sub(1).max(1) as f64 * 0.5 * norm;
+        if !norm.is_finite() || norm <= 0. || !cx.is_finite() || !cy.is_finite() {
+            return Err(invalid("non-finite lens normalization"));
+        }
         let distortion = if r.flags.distortion { lens.interpolate_distortion(r.focal as f32) } else { None };
         let tca = if r.flags.tca { lens.interpolate_tca(r.focal as f32) } else { None };
         let vig = if r.flags.vignetting {
@@ -350,7 +353,7 @@ impl LensModel for ProfileModel {
                     let yy = y * p.vignorm;
                     let r2 = xx * xx + yy * yy;
                     let f = 1. + r2 * (v.terms[0] + r2 * (v.terms[1] + r2 * v.terms[2]));
-                    gains.push(1. / f);
+                    gains.push(if f.is_finite() && f > 1e-6 { 1. / f } else { 1. });
                     x += p.norm as f32;
                 }
                 y += p.norm as f32;
