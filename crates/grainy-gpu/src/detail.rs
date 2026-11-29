@@ -13,6 +13,7 @@ pub(crate) const KEYS: &[&str] = &[
     "texture",
     "defringe",
     "monochrome",
+    "bw_mix",
     "clarity",
     "sharpen",
     "sharpen_radius",
@@ -54,6 +55,8 @@ fn constants(s: &Settings, w: usize, h: usize, scale: f64, tile: Option<TileCont
         return Ok(None);
     }
     let mut p = vec![0.0; 32];
+    let bands: [f32; 8] = std::array::from_fn(|i| s.value("bw_mix")[i].as_f64().unwrap_or(0.) as f32);
+    p.extend(bands);
     p[0] = w as f32;
     p[1] = h as f32;
     let flags = u32::from(s.bool("texture"))
@@ -62,7 +65,8 @@ fn constants(s: &Settings, w: usize, h: usize, scale: f64, tile: Option<TileCont
         | (u32::from(s.bool("sharpen_mask")) << 3)
         | (u32::from(s.bool("defringe")) << 4)
         | (u32::from(s.f64("detail_version") >= 2.0) << 6)
-        | (u32::from(v4) << 7);
+        | (u32::from(v4) << 7)
+        | (u32::from(bands.iter().any(|&v| v != 0.)) << 8);
     p[3] = flags as f32;
     p[4] = s.f32("texture");
     p[5] = s.f32("clarity");

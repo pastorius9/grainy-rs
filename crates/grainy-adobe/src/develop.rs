@@ -632,6 +632,17 @@ pub fn convert(
             run.used.insert(old.to_owned());
         }
     }
+    run.apply("ShadowTint", |s, v| scalar(s, "shadows_tint", v, -100., 100.))?;
+    for (index, color) in COLORS.iter().enumerate() {
+        run.apply(&format!("GrayMixer{color}"), |s, v| {
+            let amount = number(v, -100., 100.)?;
+            if amount != 0. || s.contains_key("bw_mix") {
+                s.entry("bw_mix").or_insert_with(|| serde_json::json!([0, 0, 0, 0, 0, 0, 0, 0]));
+                set_item(s, "bw_mix", &[index], float(amount))?;
+            }
+            Ok(())
+        })?;
+    }
     run.apply("ConvertToGrayscale", |s, v| {
         s.insert("monochrome".into(), Value::Bool(boolean(v)?));
         Ok(())

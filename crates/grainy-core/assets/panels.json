@@ -16,7 +16,7 @@
   "raw_neutral",
   "embedded_gain_map",
   "dcp_amount",
- "creative_profile",
+  "creative_profile",
   "profile_amount",
   "dcp_profile",
   "dcp_huesat",
@@ -74,6 +74,7 @@
    "drt_white"
   ],
   "calibration": [
+   "shadows_tint",
    "calibration",
    "camera_matrix"
   ],
@@ -132,6 +133,7 @@
    "masks"
   ],
   "mixer": [
+   "bw_mix",
    "mixer_mode",
    "hsl",
    "point_colors"

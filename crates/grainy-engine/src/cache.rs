@@ -79,9 +79,10 @@ pub const TONE_KEYS: [&str; 23] = [
     "drt_white",
 ];
 /// Settings of the colour stage (`engine.COLOR_KEYS`).
-pub const COLOR_KEYS: [&str; 18] = [
+pub const COLOR_KEYS: [&str; 19] = [
     "creative_profile",
     "profile_amount",
+    "shadows_tint",
     "saturation",
     "vibrance",
     "mixer_mode",
@@ -100,7 +101,7 @@ pub const COLOR_KEYS: [&str; 18] = [
     "monochrome",
 ];
 /// Settings of the detail stage (`engine.DETAIL_KEYS`).
-pub const DETAIL_KEYS: [&str; 22] = [
+pub const DETAIL_KEYS: [&str; 23] = [
     "ai_denoise",
     "noise_luma",
     "noise_color",
@@ -109,6 +110,7 @@ pub const DETAIL_KEYS: [&str; 22] = [
     "texture",
     "defringe",
     "monochrome",
+    "bw_mix",
     "clarity",
     "sharpen",
     "sharpen_radius",

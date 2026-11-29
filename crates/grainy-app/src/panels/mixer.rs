@@ -61,6 +61,13 @@ fn point_spec(i: usize) -> Spec {
 
 fn body(ui: &mut Ui, cx: &mut AppContext) {
     let width = ui.available_width();
+    if cx.settings().bool("monochrome") {
+        let spec = list_spec("bw_mix", -100., 100.);
+        for (i, label) in COLOURS.iter().enumerate() {
+            cx.list_slider(ui, &spec, label, i, None);
+        }
+        return;
+    }
     targeted::sync(cx);
     point_color::sync(cx);
 

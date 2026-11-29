@@ -20,6 +20,8 @@ pub const NS_LR: &str = "http://ns.adobe.com/lightroom/1.0/";
 /// `library.NS['luma']`.
 pub const NS_LUMA: &str = "https://luma.local/ns/1.0/";
 
+const NS_CRS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
+
 /// The prefixes `ET.register_namespace` knows after `library.py` registered its own (module import order).
 const NAMESPACE_MAP: &[(&str, &str)] = &[
     ("http://www.w3.org/XML/1998/namespace", "xml"),
@@ -33,6 +35,7 @@ const NAMESPACE_MAP: &[(&str, &str)] = &[
     (NS_DC, "dc"),
     (NS_LR, "lr"),
     (NS_LUMA, "luma"),
+    (NS_CRS, "crs"),
 ];
 
 /// An `xml.etree.ElementTree.Element`: the tag and attribute names are in Clark form (`{uri}local`).
@@ -325,6 +328,18 @@ pub fn write_sidecar(photo: &Value, path: &Path) -> Result<()> {
     desc.set(&q(NS_XMP, "Rating"), py_str(object("rating")?));
     desc.set(&q(NS_XMP, "Label"), photo.get("label").map(py_str).unwrap_or_default());
     desc.set(&settings_key, grainy_catalog::json::dumps(object("settings")?, false, false, false));
+    let develop = object("settings")?;
+    if let Some(bands) = develop.get("bw_mix").and_then(Value::as_array).filter(|a| a.len() == 8) {
+        let enabled = develop["monochrome"].as_bool().unwrap_or(false);
+        desc.set(&q(NS_CRS, "ConvertToGrayscale"), if enabled { "True" } else { "False" });
+        for (name, band) in ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"].iter().zip(bands)
+        {
+            desc.set(&q(NS_CRS, &format!("GrayMixer{name}")), py_str(band));
+        }
+    }
+    if let Some(tint) = develop.get("shadows_tint") {
+        desc.set(&q(NS_CRS, "ShadowTint"), py_str(tint));
+    }
     let empty = json!({});
     desc.set(
         &q(NS_LUMA, "Metadata"),

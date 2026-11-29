@@ -114,6 +114,17 @@ pub fn parse_changes(set_values: Option<&Value>, add_values: Option<&Value>) -> 
     let mut changes = Changes::default();
     for (operation, values) in [("set", set_map), ("add", add_map)] {
         for (key, value) in values {
+            if key == "bw_mix" {
+                let valid = value.as_array().is_some_and(|a| {
+                    a.len() == 8 && a.iter().all(|v| v.as_f64().is_some_and(|x| (-100.0..=100.0).contains(&x)))
+                });
+                if operation != "set" || !valid {
+                    return Err(service("bw_mix requires eight channel values from -100 to 100"));
+                }
+                changes.values.insert(key.clone(), value.clone());
+                changes.operations.insert(key.clone(), operation.into());
+                continue;
+            }
             if key == "creative_profile" {
                 if operation != "set" {
                     return Err(service("creative_profile can only be set"));
@@ -260,7 +271,7 @@ pub fn edited(settings: &Value, changes: &Changes, info: &Value, ident: i64) -> 
                 result.insert(key.clone(), Value::Bool(truthy(value)));
             }
             "film_look" => {}
-            "curve" | "rgb_curves" | "creative_profile" => {
+            "curve" | "rgb_curves" | "creative_profile" | "bw_mix" => {
                 result.insert(key.clone(), value.clone());
             }
             "rotation" => {

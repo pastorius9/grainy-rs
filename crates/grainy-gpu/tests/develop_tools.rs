@@ -25,3 +25,28 @@ fn cube_amount_matches_reference_at_each_endpoint_and_between_nodes() {
         }
     }
 }
+
+#[test]
+fn monochrome_bands_and_shadow_tint_match_gpu() {
+    let Some(gpu) = Gpu::with_adapter(AdapterKind::Hardware).unwrap() else { return };
+    let image = Image::from_shape_fn((9, 15, 3), |(y, x, c)| ((y * 17 + x * 11 + c * 23) % 101) as f32 / 100.);
+    let mut s = defaults();
+    s.set("monochrome", true);
+    let neutral = grainy_detail::develop_detail(&image, &s, 1.).unwrap();
+    for band in 0..8 {
+        let mut weights = [0; 8];
+        weights[band] = 65;
+        s.set("bw_mix", json!(weights));
+        let cpu = grainy_detail::develop_detail(&image, &s, 1.).unwrap();
+        let actual = gpu.detail(&image, &s, 1.).unwrap().expect("GPU detail");
+        grainy_testkit::assert_close(&actual, &cpu, 1e-6, "monochrome mix");
+    }
+    s.set("bw_mix", json!([0, 0, 0, 0, 0, 0, 0, 0]));
+    assert_eq!(neutral, grainy_detail::develop_detail(&image, &s, 1.).unwrap());
+    for amount in [-100., 0., 75.] {
+        s.set("shadows_tint", amount);
+        let cpu = grainy_colorgrade::develop_color(&image, &s).unwrap();
+        let actual = gpu.color(&image, &s).unwrap().expect("GPU tint");
+        grainy_testkit::assert_close(&actual, &cpu, 1e-6, "shadow tint");
+    }
+}

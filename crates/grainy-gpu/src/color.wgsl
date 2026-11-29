@@ -101,8 +101,14 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         a=vec3(srgb(max(filt.r,0.0)),srgb(max(filt.g,0.0)),srgb(max(filt.b,0.0)));
     }
+    let tint_index = 73u + 16u * u32(p[3]);
+    if (flags & 8192u) != 0u {
+        let y = clamp(luma(a),0.0,1.0);
+        let delta = p[tint_index]*y*(1.0-y)*(1.0-y);
+        a += vec3(delta,-delta*0.3982,delta);
+    }
     if (flags & 4096u) != 0u {
-        let j = 73u + 16u * u32(p[3]);
+        let j = tint_index+1u;
         let offset = u32(p[j]);
         let n = u32(p[j+1u]);
         let low = vec3(p[j+3u],p[j+4u],p[j+5u]);

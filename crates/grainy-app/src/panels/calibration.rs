@@ -212,6 +212,15 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         raw_profile(ui, cx, width);
     }
     crate::dialogs::creative::browser(cx, ui);
+    let mut tint = cx.settings().f64("shadows_tint");
+    let response = ui.add(eframe::egui::Slider::new(&mut tint, -100.0..=100.).text(tr("그림자 색조")));
+    if response.changed() {
+        cx.doc.edit_mut().set("shadows_tint", tint);
+        cx.before = false;
+    }
+    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+        cx.doc.edit_mut().commit("그림자 색조");
+    }
     for (i, title) in ["빨강 원색 보정", "초록 원색 보정", "파랑 원색 보정"].iter().enumerate() {
         widgets::muted(ui, &tr(title));
         for (j, name) in ["색상", "채도"].iter().enumerate() {

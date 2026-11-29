@@ -1,4 +1,6 @@
 {
+ "bw_mix": [0, 0, 0, 0, 0, 0, 0, 0],
+ "shadows_tint": 0,
  "embedded_gain_map": false,
  "dcp_amount": 100.0,
  "creative_profile": null,

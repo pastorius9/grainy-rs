@@ -6,6 +6,24 @@ fn from_aux(i:u32)->vec3<f32>{return vec3(aux[i],aux[i+1u],aux[i+2u]);}
 fn from_e0(i:u32)->vec3<f32>{return vec3(extra0[i],extra0[i+1u],extra0[i+2u]);}
 fn from_e1(i:u32)->vec3<f32>{return vec3(extra1[i],extra1[i+1u],extra1[i+2u]);}
 fn from_e2(i:u32)->vec3<f32>{return vec3(extra2[i],extra2[i+1u],extra2[i+2u]);}
+fn mixed_gray(a:vec3<f32>, flags:u32)->f32 {
+    let y=luma(a);
+    let top=max(a.r,max(a.g,a.b));
+    let d=top-min(a.r,min(a.g,a.b));
+    if (flags&256u)==0u || d<=0.0 { return y; }
+    var sector=(a.g-a.b)/d;
+    if top!=a.r {
+        sector=select((a.r-a.g)/d+4.0,(a.b-a.r)/d+2.0,top==a.g);
+    }
+    var h=sector*60.0;
+    if h<0.0 {h+=360.0;}
+    let edges=array<f32,9>(0.0,30.0,60.0,120.0,180.0,240.0,270.0,300.0,360.0);
+    var i=0u;
+    while i<7u && h>=edges[i+1u] {i+=1u;}
+    let t=(h-edges[i])/(edges[i+1u]-edges[i]);
+    let offset=mix(p[32u+i],p[32u+(i+1u)%8u],t)*d*0.005;
+    return clamp(y+offset,0.0,max(1.0,top));
+}
 fn gray(x:i32,y:i32)->f32{return luma(at(x,y));}
 fn channel_max(x:i32,y:i32)->f32{let a=at(x,y);return max(max(a.r,a.g),a.b);}
 fn linear(x:f32)->f32{if x<=0.04045{return x/12.92;}return pow((x+0.055)/1.055,2.4);}
@@ -135,7 +153,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
                     a+=(a-from_aux(index))*p[4]/100.0;
                 }
             }
-            if (flags&16u)==0u{a=clip(a);if (flags&2u)!=0u{a=vec3(luma(a));}}
+            if (flags&16u)==0u{a=clip(a);if (flags&2u)!=0u{a=vec3(mixed_gray(a,flags));}}
         }
         case 3u:{a+=(a-from_aux(index))*p[5]/140.0;}
         case 4u:{
@@ -180,7 +198,7 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
             let purple=(a.r+a.b)/2.0-a.g;
             let lap=(channel_max(x-1,y)+channel_max(x+1,y)+channel_max(x,y-1)+channel_max(x,y+1))-4.0*channel_max(x,y);
             let edge=abs(lap)*p[17];let weight=clamp(purple*6.0,0.0,1.0)*clamp(edge*3.0,0.0,1.0)*p[16]/100.0;
-            let mean=(a.r+a.g+a.b)/3.0;a=clip(a*(1.0-weight)+mean*weight);if (flags&2u)!=0u{a=vec3(luma(a));}
+            let mean=(a.r+a.g+a.b)/3.0;a=clip(a*(1.0-weight)+mean*weight);if (flags&2u)!=0u{a=vec3(mixed_gray(a,flags));}
         }
         case 15u:{
             // PV4 guided dehaze coefficients: source = [mean_i, mean_p, corr_ip], aux.x = corr_ii

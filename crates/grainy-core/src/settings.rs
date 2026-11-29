@@ -84,12 +84,18 @@ pub fn panels() -> &'static Panels {
 pub struct Settings(pub Map<String, Value>);
 
 /// Optional settings use the defaults table for reads but take no space in a legacy edit.
-pub const OPTIONAL_KEYS: &[&str] = &["creative_profile", "profile_amount", "dcp_amount", "embedded_gain_map"];
+pub const OPTIONAL_KEYS: &[&str] =
+    &["bw_mix", "shadows_tint", "creative_profile", "profile_amount", "dcp_amount", "embedded_gain_map"];
 
 pub fn copy_keys_with_extensions(keys: &std::collections::BTreeSet<String>) -> std::collections::BTreeSet<String> {
     let mut selected = keys.clone();
     if keys.contains("dcp_profile") {
         selected.extend(["creative_profile", "profile_amount", "dcp_amount", "embedded_gain_map"].map(str::to_owned));
+    }
+    for (owner, extra) in [("monochrome", "bw_mix"), ("calibration", "shadows_tint")] {
+        if selected.contains(owner) {
+            selected.insert(extra.to_owned());
+        }
     }
     selected
 }

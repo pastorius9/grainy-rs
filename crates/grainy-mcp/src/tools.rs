@@ -279,6 +279,10 @@ pub(crate) fn develop_definitions() -> &'static [Value] {
             properties["set"]["properties"][key] = json!({"type":"number","minimum":0,"maximum":200});
             properties["add"]["properties"][key] = json!({"type":"number"});
         }
+        properties["set"]["properties"]["bw_mix"] =
+            json!({"type":"array","items":{"type":"number","minimum":-100,"maximum":100},"minItems":8,"maxItems":8});
+        properties["set"]["properties"]["shadows_tint"] = json!({"type":"number","minimum":-100,"maximum":100});
+        properties["add"]["properties"]["shadows_tint"] = json!({"type":"number"});
         properties["set"]["properties"]["embedded_gain_map"] = json!({"type":"boolean"});
         properties["set"]["properties"]["creative_profile"] = json!({"type":["null","object"], "properties":{
             "name":{"type":"string"}, "cube":{"type":"string"}, "wide_cube":{"type":"string"}

@@ -44,6 +44,7 @@ pub(crate) const TONE_KEYS: &[&str] = &[
 pub(crate) const COLOR_KEYS: &[&str] = &[
     "creative_profile",
     "profile_amount",
+    "shadows_tint",
     "saturation",
     "vibrance",
     "mixer_mode",
@@ -372,6 +373,11 @@ pub(crate) fn color(s: &Settings, w: usize, h: usize) -> Result<Option<Built>> {
     }
     if count > 0 {
         flags |= 256;
+    }
+    let tint = s.f32("shadows_tint") * 0.01;
+    p.push(tint);
+    if tint != 0. {
+        flags |= 8192;
     }
     if let Some((lut, amount)) = grainy_colorgrade::lut::active(s).map_err(|e| Error::Input(e.to_string()))? {
         flags |= 4096;
