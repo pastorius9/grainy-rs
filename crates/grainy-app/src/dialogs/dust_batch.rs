@@ -877,11 +877,11 @@ impl DustBatch {
                         (Some(f), Some("folder")) if !f.is_empty() => {
                             Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
                         }
-                        _ => "선택한 사진".into(),
+                        _ => tr("선택한 사진"),
                     };
                     (title, date)
                 }
-                _ => ("저장한 검토".into(), String::new()),
+                _ => (tr("저장한 검토"), String::new()),
             };
             let count = |key: &str| s[key].as_i64().unwrap_or(0).to_string();
             let text = tr_with(
@@ -1908,9 +1908,9 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
     };
     ui.add(bar.desired_height(6.0));
     plain(ui, &summary);
-    plain(ui, &status);
+    plain(ui, &crate::text::tr_dynamic(&status));
     ui.horizontal(|ui| {
-        plain(ui, &save_note);
+        plain(ui, &crate::text::tr_dynamic(&save_note));
         if save_error && Button::new(&tr("검토 저장 다시 시도")).enabled(save_enabled).show(ui).clicked() {
             shared.borrow_mut().persist(cx, &[], true);
         }

@@ -415,10 +415,10 @@ impl Dialog for LensDialog {
                 ),
             );
             ui.add_space(8.0);
-            widgets::label(ui, &self.choice.status, t::TEXT, t::FONT_SIZE);
+            widgets::label(ui, &crate::text::tr_dynamic(&self.choice.status), t::TEXT, t::FONT_SIZE);
             if let Some(notice) = notice.as_ref() {
                 ui.add_space(6.0);
-                widgets::label(ui, notice, t::MUTED, t::FONT_SIZE);
+                widgets::label(ui, &crate::text::tr_dynamic(notice), t::MUTED, t::FONT_SIZE);
             }
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
