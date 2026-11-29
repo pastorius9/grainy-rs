@@ -259,7 +259,7 @@ fn form_ui(ui: &mut Ui, form: &mut Form, presets: &[String]) -> (Option<bool>, O
     });
     row(ui, &tr("현상 프리셋"), |ui| {
         let mut names = vec![tr("없음")];
-        names.extend(presets.iter().cloned());
+        names.extend(presets.iter().map(|p| tr(p)));
         let current = presets.iter().position(|p| *p == form.preset).map_or(0, |i| i + 1);
         if let Some(i) =
             crate::panels::controls::choice(ui, "import_copy_preset", &tr("현상 프리셋"), &names, current, FIELD_WIDTH)

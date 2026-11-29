@@ -3,13 +3,14 @@
 //! luma/widgets.py). The panels themselves are the registered [`Panel`]s.
 
 use eframe::egui::{
-    self, Color32, CornerRadius, Frame, Margin, Panel as EguiPanel, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, Color32, CornerRadius, Frame, Margin, Panel as EguiPanel, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui,
+    Vec2, WidgetInfo,
 };
-use grainy_i18n::{tr, tr_with};
 
 use super::controls::hint;
 use super::{Panel, Tool, PANELS, TOOLS, TOOL_STRIP};
 use crate::context::AppContext;
+use crate::text::{tr, tr_with};
 use crate::theme as t;
 use crate::widgets::{self, Button};
 
@@ -212,6 +213,8 @@ fn histogram(ui: &mut Ui, cx: &mut AppContext) {
             None if index == 0 => tr("검정 클리핑"),
             None => tr("흰색 클리핑"),
         };
+        let accessible = name.clone();
+        response.widget_info(move || WidgetInfo::selected(Role::Button, true, active, accessible.clone()));
         if response.on_hover_text(name).clicked() {
             if index == 0 {
                 cx.clip_shadows = !cx.clip_shadows;
@@ -242,7 +245,10 @@ fn tool_strip(ui: &mut Ui, cx: &mut AppContext) {
             painter.rect_filled(line, CornerRadius::ZERO, t::ACCENT);
         }
         let color = if checked { t::TOOL_CHECKED } else { t::TOOL_TEXT };
-        painter.text(rect.center(), egui::Align2::CENTER_CENTER, tr(title), t::font(t::FONT_SIZE), color);
+        let tab_label = tr(title);
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, &tab_label, t::font(t::FONT_SIZE), color);
+        let accessible = tab_label.clone();
+        response.widget_info(move || WidgetInfo::selected(Role::Tab, true, checked, accessible.clone()));
         // Healing and masks: their dot in the strip, since their panel shows only while the tool is open.
         if let Some(panel) = tool.panel().filter(|p| super::has_switch(p)) {
             if super::edited(cx.settings(), panel) {
@@ -251,12 +257,10 @@ fn tool_strip(ui: &mut Ui, cx: &mut AppContext) {
             }
         }
         let response = match tool {
-            Tool::Healing => response.on_hover_text(format!("{} ({})", tr(title), hint("Q"))),
-            Tool::Masks => response.on_hover_text(tr_with!(
+            Tool::Healing => response.on_hover_text(format!("{tab_label} ({})", hint("Q"))),
+            Tool::Masks => response.on_hover_text(tr_with(
                 "마스크 · 새 마스크: 브러시 {0} · 선형 {1} · 방사형 {2}",
-                hint("K"),
-                hint("M"),
-                hint("Shift+M")
+                &[&hint("K"), &hint("M"), &hint("Shift+M")],
             )),
             _ => response,
         };
@@ -278,11 +282,17 @@ fn panel(ui: &mut Ui, cx: &mut AppContext, key: &'static str, title: &str, panel
     let galley = widgets::galley(ui, title_text.clone(), t::bold(t::FONT_SIZE), t::PANEL_HEADER_TEXT);
     let height = (galley.size().y + 6.0).max(24.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let header_label = title_text.clone();
+    response.widget_info(move || WidgetInfo::selected(Role::Button, true, expanded, header_label.clone()));
     let switch_rect =
         Rect::from_min_size(Pos2::new(rect.right() - 9.0 - 22.0, rect.center().y - 6.0), Vec2::new(22.0, 12.0));
     let switch_response = switch.then(|| {
-        ui.interact(switch_rect.expand(3.0), egui::Id::unique(("panel_switch", key)), Sense::click())
-            .on_hover_text(tr("이 패널의 보정을 켜고 끕니다. 꺼도 값은 그대로 남습니다."))
+        let resp = ui
+            .interact(switch_rect.expand(3.0), egui::Id::unique(("panel_switch", key)), Sense::click())
+            .on_hover_text(tr("이 패널의 보정을 켜고 끕니다. 꺼도 값은 그대로 남습니다."));
+        let switch_label = tr_with("{0} 패널 켜기·끄기", &[&title_text]);
+        resp.widget_info(move || WidgetInfo::selected(Role::Switch, true, on, switch_label.clone()));
+        resp
     });
     let switch_hover = switch_response.as_ref().is_some_and(|r| r.hovered());
     let painter = ui.painter();

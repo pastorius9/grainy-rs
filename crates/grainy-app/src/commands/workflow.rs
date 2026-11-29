@@ -451,13 +451,13 @@ fn start_auto(cx: &mut AppContext, auto: Auto, records: Vec<Value>) {
                     commit_pending(cx);
                     apply_or_fail(cx, &records, values, auto.label);
                 }
-                Ok(_) => failed(cx, &format!("일괄 {name}을 취소했습니다. 변경한 사진은 없습니다.")),
+                Ok(_) => failed(cx, &tr_with("일괄 {0}을 취소했습니다. 변경한 사진은 없습니다.", &[&tr(name)])),
                 Err(_) => failed(cx, "일부 사진을 읽거나 계산할 수 없습니다. 변경한 사진은 없습니다."),
             }
         },
     );
     let title = if name == "자동톤" { tr("일괄 자동톤") } else { tr(name) };
-    open_progress(cx, job, title, format!("사진별 {name}을 계산하는 중…"), &shared);
+    open_progress(cx, job, title, tr_with("사진별 {0}을 계산하는 중…", &[&tr(name)]), &shared);
 }
 
 /// Port of `auto_tone`: the develop panel's auto tone for every selected photo.

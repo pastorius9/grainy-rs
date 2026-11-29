@@ -919,7 +919,7 @@ pub fn body(ui: &mut Ui, cx: &mut AppContext) {
     let count = point_values(cx).len();
     let items: Vec<String> = (0..count).map(|i| tr_with("부분 선택 색상 {0}", &[&(i + 1).to_string()])).collect();
     let selected = usize::try_from(state(cx).point_index).unwrap_or(usize::MAX);
-    if let Some(chosen) = controls::choice(ui, "local_points", &tr("부분 선택 색상 {0}"), &items, selected, width)
+    if let Some(chosen) = controls::choice(ui, "local_points", &tr("부분 선택 색상"), &items, selected, width)
     {
         state(cx).point_index = chosen as isize;
     }

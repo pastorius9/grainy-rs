@@ -77,40 +77,8 @@ pub const COMMANDS: &[Command] = &[
 
 // ---- texts --------------------------------------------------------------------------------------------------
 
-/// English for the oracle's texts its `en.json` lacks (shown untranslated by the Python Grainy).
-const ENGLISH: &[(&str, &str)] = &[
-    (
-        "원본 파일은 휴지통으로 이동하며 같은 원본의 가상 사본도 제거됩니다.",
-        "The original files go to the Recycle Bin, and virtual copies of the same originals are removed too.",
-    ),
-    (
-        "프로파일 중복과 빈 공간을 정리합니다.\n원본 사진은 그대로 유지합니다. 취소 후에도 다시 시작할 수 있습니다.",
-        "Duplicate profiles and empty space are cleaned up.\nOriginal photos stay as they are. You can start again after cancelling.",
-    ),
-    ("진행 중인 사진 처리 작업이 끝난 뒤 최적화를 시작하세요.", "Start the optimization after the running photo jobs finish."),
-    ("왼쪽에서 누락된 폴더를 선택하세요.", "Choose the missing folder on the left."),
-    ("왼쪽에서 이동할 사진 폴더를 선택하세요.", "Choose the photo folder to move on the left."),
-    ("파일 이름에 경로나 특수문자를 넣을 수 없습니다.", "File names cannot contain paths or special characters."),
-    ("가져오기·내보내기 완료 후 복원하세요.", "Restore after the import or export has finished."),
-    ("그룹 {0} · {1}개", "Group {0} · {1} files"),
-    ("갱신 완료", "Updated"),
-    ("최신", "Up to date"),
-    ("제거됨", "Removed"),
-    ("변경됨 · 다시 확인", "Changed · check again"),
-    ("정리한 기록: {0}개 · 보관한 프로파일: {1}개", "Records cleaned: {0} · profiles kept: {1}"),
-    ("카탈로그: {0} → {1} MiB (백업 제외)", "Catalog: {0} → {1} MiB (backups excluded)"),
-    ("무결성: {0}", "Integrity: {0}"),
-    ("자동 백업: {0}", "Automatic backup: {0}"),
-    ("확인이 필요한 기록:", "Records to check:"),
-];
-
-/// `tr` with this package's English table.
+/// Translates file-management UI strings via the unified [`crate::text::tr`] table.
 pub fn tr_files(source: &str) -> String {
-    if grainy_i18n::language() == grainy_i18n::Language::English {
-        if let Some((_, english)) = ENGLISH.iter().find(|(k, _)| *k == source) {
-            return (*english).to_owned();
-        }
-    }
     tr(source)
 }
 

@@ -5,14 +5,14 @@
 
 use std::collections::BTreeSet;
 
-use eframe::egui::{self, CornerRadius, Frame, Margin, Panel, Pos2, Rect, Sense, Ui, Vec2};
+use eframe::egui::{self, CornerRadius, Frame, Margin, Panel, Pos2, Rect, Role, Sense, Ui, Vec2, WidgetInfo};
 use grainy_catalog::folders::Platform;
-use grainy_i18n::{tr, tr_with};
 
 use crate::commands::{self, Invocation};
 use crate::context::{AppContext, Mode, FILTERS};
 use crate::document::Query;
 use crate::session_state::{ColumnState, TreeNode};
+use crate::text::{tr, tr_with};
 use crate::theme as t;
 use crate::widgets::{self, Button, Kind};
 
@@ -40,7 +40,7 @@ impl AppContext {
     fn library_upper(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
         widgets::section(ui, "LIBRARY");
-        widgets::muted(ui, &tr_with!("{0}장의 사진", self.doc.total()));
+        widgets::muted(ui, &tr_with("{0}장의 사진", &[&self.doc.total().to_string()]));
         let width = ui.available_width();
         let query = self.doc.query();
         for (mode, label) in FILTERS {
@@ -140,18 +140,22 @@ impl AppContext {
         );
         let name = format!("{}{}", if node.missing { "? " } else { "" }, node.name);
         widgets::paint_left(ui, name_rect, &name, t::font(t::FONT_SIZE), color);
+        let accessible = name.clone();
+        response.widget_info(move || WidgetInfo::selected(Role::TreeItem, true, selected, accessible.clone()));
         let note = if node.missing {
             tr("\n폴더를 찾을 수 없습니다. 우클릭하여 새 위치를 지정하세요.")
         } else {
             tr_with("\n등록된 사진 {0}장 · 새 사진은 폴더 동기화로 가져오세요.", &[&node.total.to_string()])
         };
-        // The oracle's count tooltip is an untranslated f-string.
         ui.interact(
             count_rect.expand2(Vec2::new(4.0, 4.0)),
             egui::Id::unique(("folder_count", node.key.clone())),
             Sense::hover(),
         )
-        .on_hover_text(format!("이 폴더 {}장 · 하위 폴더 포함 {}장", node.direct, node.total));
+        .on_hover_text(tr_with(
+            "이 폴더 {0}장 · 하위 폴더 포함 {1}장",
+            &[&node.direct.to_string(), &node.total.to_string()],
+        ));
         let response = response.on_hover_text(format!("{}{}", node.path, note));
         response.context_menu(|ui| self.folder_menu(ui, Some(&node.path)));
         let on_arrow = row.arrow && response.interact_pointer_pos().is_some_and(|p| arrow.contains(p));
@@ -263,8 +267,9 @@ impl AppContext {
             |ui, visible| {
                 for index in visible {
                     let entry = &entries[index];
-                    let label = if entry.settings.is_some() { entry.label.clone() } else { tr(&entry.label) };
-                    let hit = ui.selectable_label(false, label).on_hover_text(&entry.created);
+                    let label = crate::text::tr_dynamic(&entry.label);
+                    let hit = ui.selectable_label(false, &label).on_hover_text(&entry.created);
+                    hit.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
                     if hit.double_clicked() {
                         restore = entry.settings.clone();
                     }

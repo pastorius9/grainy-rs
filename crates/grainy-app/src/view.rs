@@ -46,6 +46,7 @@ impl AppContext {
                 .show_separator_line(false)
                 .resizable(false)
                 .show(ui, |ui| self.library_toolbar(ui));
+            crate::filter_bar::show(ui, self);
         }
         egui::CentralPanel::no_frame().show(ui, |ui| match self.mode {
             Mode::Develop => crate::views::compare::photo_area(self, ui, tools),
@@ -453,6 +454,7 @@ impl AppContext {
                 for index in first.min(count)..end {
                     let bounds = rect(index);
                     let response = ui.interact(bounds, egui::Id::unique(("filmstrip_cell", index)), Sense::click());
+                    self.thumbnail_widget_info(&response, index);
                     let cell = bounds.shrink2(Vec2::new(3.0, 0.0));
                     self.thumbnail(ui, cell, index, response.hovered(), (7.0, 36.0));
                     response.context_menu(|ui| self.photo_context_menu(ui, index));
@@ -648,6 +650,7 @@ impl AppContext {
                     Vec2::new(8.0 + (index % columns) as f32 * step.x, 8.0 + (index / columns) as f32 * step.y);
                 let cell = Rect::from_min_size(area.min + offset, GRID_CELL);
                 let response = ui.interact(cell, egui::Id::unique(("grid_cell", index)), Sense::click());
+                self.thumbnail_widget_info(&response, index);
                 self.thumbnail(ui, cell, index, response.hovered(), (7.0, 36.0));
                 response.context_menu(|ui| self.photo_context_menu(ui, index));
                 if response.double_clicked() {
@@ -659,6 +662,14 @@ impl AppContext {
                 }
             }
         });
+    }
+
+    fn thumbnail_widget_info(&self, response: &egui::Response, index: usize) {
+        if let Some(photo) = self.doc.photos().get(index) {
+            let selected = self.doc.is_selected(photo.id);
+            let name = photo.name.clone();
+            response.widget_info(move || egui::WidgetInfo::selected(egui::Role::Button, true, selected, name.clone()));
+        }
     }
 }
 

@@ -96,26 +96,29 @@ impl Dialog for MessageBox {
         let response =
             egui::Modal::new(egui::Id::unique(("message_box", self.id))).frame(super::frame()).show(ctx, |ui| {
                 ui.set_width(460.0);
-                ui.label(egui::RichText::new(&self.title).font(t::bold(14.0)).color(t::BRAND));
+                let title = crate::text::tr_dynamic(&self.title);
+                ui.label(egui::RichText::new(title).font(t::bold(14.0)).color(t::BRAND));
                 ui.add_space(10.0);
                 ui.horizontal_top(|ui| {
                     paint_icon(ui, self.icon);
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         let width = ui.available_width();
-                        let text = widgets::wrapped(ui, self.text.clone(), t::bold(13.0), t::TEXT, width);
+                        let body = crate::text::tr_dynamic(&self.text);
+                        let text = widgets::wrapped(ui, body, t::bold(13.0), t::TEXT, width);
                         let (rect, _) = ui.allocate_exact_size(text.size(), egui::Sense::hover());
                         ui.painter().galley(rect.min, text, t::TEXT);
                         if !self.informative.is_empty() {
                             ui.add_space(8.0);
+                            let info = crate::text::tr_dynamic(&self.informative);
                             if self.id == "about" {
                                 let (body, notice) =
-                                    self.informative.rsplit_once("\n\n").unwrap_or((&self.informative, ""));
+                                    info.rsplit_once("\n\n").unwrap_or((&info, ""));
                                 widgets::label(ui, body, t::TEXT, t::FONT_SIZE);
                                 ui.add_space(8.0);
                                 ui.hyperlink_to(notice, "https://lensfun.github.io/");
                             } else {
-                                widgets::label(ui, &self.informative, t::TEXT, t::FONT_SIZE);
+                                widgets::label(ui, &info, t::TEXT, t::FONT_SIZE);
                             }
                         }
                     });

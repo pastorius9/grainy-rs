@@ -4,12 +4,12 @@
 //! table); items without one are later work packages and log their name.
 
 use eframe::egui::{self, Ui};
-use grainy_i18n::shortcuts::key_hint;
 use grainy_i18n::Platform;
 
 use crate::commands::{self, Invocation};
 use crate::context::AppContext;
-use crate::text::tr;
+use crate::shortcuts::key_hint;
+use crate::text::{tr, tr_with};
 
 /// One menu entry: (Korean title, command id or "" for a later work package).
 type Entry = (&'static str, &'static str);
@@ -30,6 +30,7 @@ const FILES: &[Entry] = &[
     ("카탈로그 검사", "file.integrity"),
     ("선택 사진 미리보기 다시 만들기", "file.rebuild_previews"),
     ("누락 폴더 다시 연결", "file.relink_folder"),
+    (crate::system_open::SHOW_FOLDER_IN_FILE_MANAGER, "photo.show_folder"),
 ];
 
 const LIBRARY: &[Entry] = &[
@@ -50,6 +51,7 @@ const LIBRARY: &[Entry] = &[
 ];
 
 const LIBRARY_AFTER_LABELS: &[Entry] = &[
+    ("자동 이동 (Auto-Advance)", "cull.auto_advance"),
     ("전체 EXIF 메타데이터 새로 읽기", "metadata.refresh"),
     ("RAW 가져오기 기본 보정", "raw.defaults"),
     ("계층형 키워드 트리", "metadata.keyword_tree"),
@@ -152,7 +154,9 @@ fn entry(ui: &mut Ui, title: &str, key: &str, enabled: bool, checked: Option<boo
 /// The item of a command: its key, its enabled state; runs it when chosen.
 fn command(ui: &mut Ui, cx: &mut AppContext, title: &str, id: &str, invocation: Invocation) {
     let key = commands::keys(id).first().copied().unwrap_or("");
-    let checked = commands::sync::checked(cx, id).or_else(|| commands::stacks::checked(cx, id));
+    let checked = commands::sync::checked(cx, id)
+        .or_else(|| commands::stacks::checked(cx, id))
+        .or_else(|| commands::labels::checked(cx, id));
     if entry(ui, title, key, commands::enabled(cx, id), checked) {
         cx.run_with(id, &invocation);
     }
@@ -193,7 +197,11 @@ impl AppContext {
             ui.menu_button(tr(TITLES[4]), |ui| entries(ui, self, COLLECTIONS));
             ui.menu_button(tr(TITLES[5]), |ui| entries(ui, self, SYNC));
             ui.menu_button(tr(TITLES[6]), |ui| entries(ui, self, EXTRAS));
-            ui.menu_button(tr(TITLES[7]), |ui| entries(ui, self, WORKFLOW));
+            ui.menu_button(tr(TITLES[7]), |ui| {
+                entries(ui, self, WORKFLOW);
+                ui.separator();
+                ui.menu_button(tr("외부 편집기로 편집"), |ui| crate::edit_in::draw_submenu(ui, self));
+            });
             ui.menu_button(tr(TITLES[8]), |ui| self.settings_menu(ui));
         });
     }
@@ -289,6 +297,18 @@ impl AppContext {
             command(ui, self, "업데이트 확인…", "settings.update_check", Invocation::default());
         }
         command(ui, self, "AI 연결 (MCP)…", "ai.connection", Invocation::default());
+        command(ui, self, "외부 편집기 설정…", "edit_in.settings", Invocation::default());
+        let scale = commands::settings::ui_scale(self);
+        let scale_pct = (scale * 100.0).round() as u32;
+        ui.menu_button(tr_with("화면 배율 ({0}%)", &[&scale_pct.to_string()]), |ui| {
+            for pct in commands::settings::UI_SCALE_PRESETS {
+                let factor = pct as f32 / 100.0;
+                let label = if pct == 100 { format!("{pct}% ({})", tr("기본값")) } else { format!("{pct}%") };
+                if entry(ui, &label, "", true, Some(scale_pct == pct)) {
+                    self.run_with("settings.ui_scale", &Invocation::value(f64::from(factor)));
+                }
+            }
+        });
         ui.separator();
         command(ui, self, "이번 버전의 달라진 점…", "settings.whats_new", Invocation::default());
         command(ui, self, "Grainy 정보…", "settings.about", Invocation::default());

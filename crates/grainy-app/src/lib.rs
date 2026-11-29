@@ -8,12 +8,16 @@ pub mod adjustments;
 pub mod ai;
 pub mod app;
 mod basic_preview;
+#[allow(unsafe_code)]
+pub(crate) mod caps_lock;
 pub mod commands;
 pub mod context;
 pub mod dialogs;
 pub mod display;
 pub mod document;
+pub mod edit_in;
 pub mod export;
+pub mod filter_bar;
 pub mod folder_watch;
 pub mod folders;
 pub mod fonts;

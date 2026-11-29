@@ -608,7 +608,7 @@ pub fn move_component(cx: &mut AppContext, delta: isize) {
 pub fn duplicate_layer(cx: &mut AppContext) {
     let Some(mut copy) = current_layer(cx) else { return };
     commit(cx, "보정 변경");
-    let name = layers::layer_name(&copy) + " 사본";
+    let name = layers::layer_name(&copy) + &tr(" 사본");
     copy.insert("name".into(), Value::from(name));
     let mut list = masks(cx);
     let s = state(cx);

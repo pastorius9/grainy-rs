@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 
 use super::Dialog;
 use crate::context::AppContext;
-use crate::text::tr;
+use crate::text::{tr, tr_with};
 use crate::theme as t;
 use crate::widgets::{self, Button, Kind};
 
@@ -66,7 +66,7 @@ pub fn korean_error(error: &grainy_raw::Error, info: &Value) -> String {
         "DCP camera mismatch" => "현재 카메라와 다른 DCP입니다.",
         _ => return text,
     };
-    korean.to_owned()
+    tr(korean)
 }
 
 /// The box's state (`RawDefaultsDialog`'s attributes and widgets' values).
@@ -127,7 +127,7 @@ impl RawDefaults {
             }
         }
         let mut sources = vec![(tr("현재 사진의 보정"), None)];
-        sources.extend(presets.iter().map(|name| (tr("프리셋 · ") + name, Some(name.clone()))));
+        sources.extend(presets.iter().map(|name| (tr("프리셋 · ") + &tr(name), Some(name.clone()))));
         let source = if photo.is_none() { 1.min(sources.len() - 1) } else { 0 };
         let groups =
             GROUPS.iter().map(|(title, _)| ["RAW 프로파일", "화이트 밸런스", "디테일"].contains(title)).collect();
@@ -157,15 +157,15 @@ impl RawDefaults {
                 let groups: Vec<String> = r
                     .get("groups")
                     .and_then(Value::as_array)
-                    .map(|g| g.iter().map(crate::commands::metadata::python_str).collect())
+                    .map(|g| g.iter().map(|item| tr(&crate::commands::metadata::python_str(item))).collect())
                     .unwrap_or_default();
                 let iso = r.get("iso").and_then(Value::as_array).filter(|a| !a.is_empty());
                 format!(
                     "{}{}  /  {}{}",
-                    if enabled { "사용 · " } else { "해제 · " },
+                    if enabled { tr("사용 · ") } else { tr("해제 · ") },
                     crate::commands::metadata::python_str(&r["name"]),
                     groups.join(", "),
-                    iso.map(|a| format!(" · ISO {}개 기준", a.len())).unwrap_or_default()
+                    iso.map(|a| tr_with(" · ISO {0}개 기준", &[&a.len().to_string()])).unwrap_or_default()
                 )
             })
             .collect()
@@ -225,7 +225,7 @@ impl RawDefaults {
         let scope = self.scopes.get(self.scope).map_or("master", |s| s.1);
         let made = (|| -> Result<Value, String> {
             if self.iso && self.photo_ids.len() > 64 {
-                return Err("ISO 기준 사진은 2–64장으로 선택하세요.".to_owned());
+                return Err(tr("ISO 기준 사진은 2–64장으로 선택하세요."));
             }
             let photos: Vec<Value> =
                 if self.iso { self.photo_ids.iter().filter_map(|id| host.photo(*id)).collect() } else { Vec::new() };
@@ -238,7 +238,7 @@ impl RawDefaults {
                 && scope == "serial"
                 && photos.iter().any(|p| raw_defaults::serial(&p["info"]) != raw_defaults::serial(&info))
             {
-                return Err("바디별 ISO 기본값에는 같은 일련번호의 사진만 선택하세요.".to_owned());
+                return Err(tr("바디별 ISO 기본값에는 같은 일련번호의 사진만 선택하세요."));
             }
             let groups: Vec<String> =
                 GROUPS.iter().zip(&self.groups).filter(|(_, on)| **on).map(|((g, _), _)| (*g).to_owned()).collect();

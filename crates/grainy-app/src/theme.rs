@@ -187,4 +187,5 @@ pub fn apply(ctx: &egui::Context) {
             visuals.expansion = 0.0;
         }
     });
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
 }

@@ -10,6 +10,8 @@ use crate::dialogs::shortcuts::ShortcutList;
 pub const COMMANDS: &[Command] = &[
     Command { id: "view.develop", label: "현상", enabled: always, run: develop },
     Command { id: "view.library", label: "라이브러리", enabled: always, run: library },
+    Command { id: "view.loupe", label: "크게 보기 (루페)", enabled: always, run: loupe },
+    Command { id: "view.soft_proof", label: "소프트 프루핑 켜기·끄기", enabled: soft_proof_available, run: soft_proof },
     Command { id: "view.sides", label: "양옆 패널 숨기기·보이기", enabled: always, run: sides },
     Command { id: "view.bars", label: "모든 패널 숨기기·보이기", enabled: always, run: bars },
     Command { id: "view.full_screen", label: "전체 화면", enabled: always, run: full_screen },
@@ -30,6 +32,27 @@ fn develop(cx: &mut AppContext, _: &Invocation) {
 
 fn library(cx: &mut AppContext, _: &Invocation) {
     cx.set_mode(Mode::Library);
+}
+
+/// Lightroom Loupe (`E`): close side-by-side compare if open, fit the photo, and show single-photo view.
+fn loupe(cx: &mut AppContext, _: &Invocation) {
+    crate::views::compare::stop(cx, false);
+    cx.set_zoom(Zoom::Fit);
+    cx.set_mode(Mode::Develop);
+}
+
+fn soft_proof_available(cx: &AppContext) -> bool {
+    cx.proof_available()
+}
+
+/// Lightroom Soft Proofing (`S`): toggles soft proofing using the last selected target (or sRGB).
+fn soft_proof(cx: &mut AppContext, _: &Invocation) {
+    let mut proof = cx.soft_proof.clone();
+    proof.enabled = !proof.enabled;
+    if proof.enabled && proof.target.is_empty() {
+        proof.target = "sRGB".to_owned();
+    }
+    cx.set_soft_proof(proof);
 }
 
 /// Port of `ScreenModes.toggle_sides`.

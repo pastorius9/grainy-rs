@@ -600,7 +600,7 @@ impl ProfileBrowser {
     /// `refresh`'s `failed`.
     pub fn failed(&mut self, error: &str) {
         self.scanning = false;
-        self.status = error.to_owned();
+        self.status = crate::text::tr_dynamic(error);
     }
 
     /// The text of a list row.
@@ -648,7 +648,7 @@ impl ProfileBrowser {
         self.touched = true;
         if let Some(row) = self.selected() {
             let camera = if row.camera.is_empty() { tr("공용") } else { row.camera.clone() };
-            let last = if row.error.is_empty() { &row.path } else { &row.error };
+            let last = if row.error.is_empty() { row.path.clone() } else { crate::text::tr_dynamic(&row.error) };
             self.detail = format!("{} · {camera}\n{}\n{last}", row.name, row.copyright);
         }
     }
@@ -899,7 +899,11 @@ impl Dialog for ProfileDialog {
                             let text = self.browser.item_text(row);
                             let response = ui
                                 .selectable_label(self.browser.current == Some(index), text)
-                                .on_hover_text(if row.error.is_empty() { &row.path } else { &row.error });
+                                .on_hover_text(if row.error.is_empty() {
+                                    row.path.clone()
+                                } else {
+                                    crate::text::tr_dynamic(&row.error)
+                                });
                             if response.clicked() {
                                 clicked = Some(index);
                             }

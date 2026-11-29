@@ -16,6 +16,7 @@ pub mod display;
 pub mod duplicates;
 pub mod dust;
 pub mod dust_batch;
+pub mod edit_in;
 pub mod export;
 pub mod export_history;
 pub mod feedback;

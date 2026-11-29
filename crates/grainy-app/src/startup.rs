@@ -16,7 +16,6 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
-use grainy_i18n::Language;
 use grainy_library::file_access::{self, Guide, GuideStep};
 use grainy_platform::{safe_start, user_paths::System, APP_VERSION};
 
@@ -25,21 +24,8 @@ use crate::context::AppContext;
 use crate::dialogs::about::MessageBox;
 use crate::dialogs::{cloud_backup, update};
 
-/// Korean source → English of the strings this package adds (the oracle's own are in `grainy_i18n`).
-const ENGLISH: [(&str, &str); 4] = [
-    ("카탈로그를 찾지 못했습니다.", "The catalog was not found."),
-    ("업데이트할 수 있는 설치본이 아닙니다.", "This is not an installation that can update itself."),
-    ("이 빌드에서는 네트워크 기능을 쓸 수 없습니다.", "Network access is not available in this build."),
-    ("이 빌드에서는 업데이트를 내려받을 수 없습니다.", "Updates cannot be downloaded in this build."),
-];
-
-/// [`crate::text::tr`] with this package's table first.
+/// Translates start-up strings via the unified [`crate::text::tr`] table.
 pub fn tr(source: &str) -> String {
-    if grainy_i18n::language() == Language::English {
-        if let Some((_, english)) = ENGLISH.iter().find(|(k, _)| *k == source) {
-            return (*english).to_owned();
-        }
-    }
     crate::text::tr(source)
 }
 

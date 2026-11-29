@@ -189,7 +189,7 @@ impl ComponentForm {
             for (i, point) in [points.first().copied(), points.last().copied()].into_iter().enumerate() {
                 let point = point.unwrap_or(DEFAULT_POINTS[i]);
                 for (axis, value) in [("x", point[0]), ("y", point[1])] {
-                    let title = format!("{} {} (%)", if i == 0 { "시작" } else { "끝" }, axis.to_uppercase());
+                    let title = format!("{} {} (%)", if i == 0 { tr("시작") } else { tr("끝") }, axis.to_uppercase());
                     add(&mut form, &format!("{axis}{i}"), &title, value * 100.0, -200.0, 300.0, 1);
                 }
             }

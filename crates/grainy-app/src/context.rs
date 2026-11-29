@@ -670,6 +670,11 @@ impl AppContext {
     }
 
     /// Applies a soft-proofing configuration change and refreshes the preview.
+    /// Current soft-proofing state.
+    pub fn soft_proof(&self) -> &crate::render::SoftProof {
+        &self.soft_proof
+    }
+
     pub(crate) fn set_soft_proof(&mut self, proof: crate::render::SoftProof) {
         self.base_wanted = None;
         self.soft_proof = proof.clone();
@@ -840,6 +845,17 @@ impl AppContext {
     /// Whether an export is running.
     pub fn exporting(&self) -> bool {
         self.jobs.running("export")
+    }
+
+    /// Drops cached thumbnail and preview state for `id` so modified files on disk reload on the next frame.
+    pub(crate) fn invalidate_photo_display(&mut self, id: u64) {
+        self.thumbs.remove(&id);
+        self.thumbs_asked.remove(&id);
+        if self.doc.current_id() == id {
+            self.wanted = None;
+            self.base_wanted = None;
+        }
+        self.egui.request_repaint();
     }
 
     // ---- every frame -----------------------------------------------------------------------------------------

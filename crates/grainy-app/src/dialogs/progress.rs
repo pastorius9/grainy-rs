@@ -82,9 +82,11 @@ impl Dialog for ProgressBox {
         let mut cancel = false;
         let response = egui::Modal::new(egui::Id::unique("workflow_progress")).frame(super::frame()).show(ctx, |ui| {
             ui.set_width(380.0);
-            ui.label(egui::RichText::new(&self.title).font(t::bold(14.0)).color(t::BRAND));
+            let title = crate::text::tr_dynamic(&self.title);
+            let body = crate::text::tr_dynamic(&self.text);
+            ui.label(egui::RichText::new(title).font(t::bold(14.0)).color(t::BRAND));
             ui.add_space(8.0);
-            widgets::label(ui, &self.text, t::TEXT, t::FONT_SIZE);
+            widgets::label(ui, &body, t::TEXT, t::FONT_SIZE);
             ui.add_space(8.0);
             let fraction = if state.total == 0 { 0.0 } else { state.done as f32 / state.total as f32 };
             let text = if state.total == 0 { String::new() } else { format!("{}/{}", state.done, state.total) };
