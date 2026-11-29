@@ -283,7 +283,7 @@ impl LensChoice {
         let lens = match grainy_lens::profile_lens(&record) {
             Ok(lens) => lens,
             Err(error) => {
-                self.status = error.to_string();
+                self.status = crate::text::tr_dynamic(&error.to_string());
                 return;
             }
         };
@@ -313,7 +313,7 @@ impl LensChoice {
                 true
             }
             Err(message) => {
-                self.status = message;
+                self.status = crate::text::tr_dynamic(&message);
                 false
             }
         }
@@ -321,10 +321,10 @@ impl LensChoice {
 
     fn make(&self) -> Result<Value, String> {
         let Some(record) = self.lens_data().filter(|_| self.lens_text == self.lenses[self.lens].text) else {
-            return Err("검색 결과에서 실제 렌즈 항목을 선택해 주세요.".to_owned());
+            return Err(tr("검색 결과에서 실제 렌즈 항목을 선택해 주세요."));
         };
         if self.camera_text != self.cameras[self.camera].0 {
-            return Err("검색 결과에서 카메라를 선택하거나 직접 입력 항목을 선택해 주세요.".to_owned());
+            return Err(tr("검색 결과에서 카메라를 선택하거나 직접 입력 항목을 선택해 주세요."));
         }
         let orientation = match self.metadata.get("source_orientation") {
             Some(v) if truthy(v) => match v {

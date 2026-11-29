@@ -66,9 +66,9 @@ fn rows(state: &PresetState) -> Vec<Row> {
     });
     if open {
         for (name, preset) in all {
-            let tip = preset
-                .get(presets::KEY)
-                .map(|record| record.get("report").and_then(|r| r.as_str()).unwrap_or("Adobe 프리셋").to_owned());
+            let tip = preset.get(presets::KEY).map(|record| {
+                crate::text::tr_dynamic(record.get("report").and_then(|r| r.as_str()).unwrap_or("Adobe 프리셋"))
+            });
             rows.push(Row::Preset { name, tip, depth: 1 });
         }
     }
@@ -105,9 +105,9 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
                     ui.painter().rect_filled(rect, CornerRadius::ZERO, t::LIST_HOVER);
                 }
                 let (depth, label, folder_open) = match row {
-                    Row::Folder { key, title, depth } => (*depth, title.as_str(), Some(state.open.contains(key))),
-                    Row::Film { label, depth, .. } => (*depth, label.as_str(), None),
-                    Row::Preset { name, depth, .. } => (*depth, name.as_str(), None),
+                    Row::Folder { key, title, depth } => (*depth, title.clone(), Some(state.open.contains(key))),
+                    Row::Film { label, depth, .. } => (*depth, label.clone(), None),
+                    Row::Preset { name, depth, .. } => (*depth, tr(name), None),
                 };
                 let left = 4.0 + depth as f32 * 14.0;
                 if let Some(open) = folder_open {
@@ -115,7 +115,7 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
                 }
                 let text = Rect::from_min_max(egui::pos2(rect.left() + left + 14.0, rect.top()), rect.max);
                 let color = if selected { t::BRAND } else { t::VALUE };
-                widgets::paint_left(ui, text, label, t::font(t::FONT_SIZE), color);
+                widgets::paint_left(ui, text, &label, t::font(t::FONT_SIZE), color);
                 let tip = match row {
                     Row::Film { tip, .. } => Some(tip.as_str()),
                     Row::Preset { tip, .. } => tip.as_deref(),

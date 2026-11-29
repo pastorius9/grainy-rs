@@ -145,13 +145,15 @@ impl AppContext {
         } else {
             tr_with("\n등록된 사진 {0}장 · 새 사진은 폴더 동기화로 가져오세요.", &[&node.total.to_string()])
         };
-        // The oracle's count tooltip is an untranslated f-string.
         ui.interact(
             count_rect.expand2(Vec2::new(4.0, 4.0)),
             egui::Id::unique(("folder_count", node.key.clone())),
             Sense::hover(),
         )
-        .on_hover_text(format!("이 폴더 {}장 · 하위 폴더 포함 {}장", node.direct, node.total));
+        .on_hover_text(tr_with(
+            "이 폴더 {0}장 · 하위 폴더 포함 {1}장",
+            &[&node.direct.to_string(), &node.total.to_string()],
+        ));
         let response = response.on_hover_text(format!("{}{}", node.path, note));
         response.context_menu(|ui| self.folder_menu(ui, Some(&node.path)));
         let on_arrow = row.arrow && response.interact_pointer_pos().is_some_and(|p| arrow.contains(p));
@@ -255,7 +257,7 @@ impl AppContext {
             if hit.hovered() {
                 ui.painter().rect_filled(row, CornerRadius::ZERO, t::LIST_HOVER);
             }
-            let label = if entry.settings.is_some() { entry.label.clone() } else { tr(&entry.label) };
+            let label = crate::text::tr_dynamic(&entry.label);
             widgets::paint_left(ui, row.shrink2(Vec2::new(5.0, 0.0)), &label, t::font(t::FONT_SIZE), t::VALUE);
             let hit = if entry.created.is_empty() { hit } else { hit.on_hover_text(&entry.created) };
             if hit.double_clicked() {

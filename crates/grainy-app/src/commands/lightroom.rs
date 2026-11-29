@@ -58,66 +58,9 @@ fn has_catalog(cx: &AppContext) -> bool {
 
 // ---- texts --------------------------------------------------------------------------------------------------
 
-/// English for the oracle's texts its `en.json` lacks (the Python Grainy shows them in Korean).
-const ENGLISH: &[(&str, &str)] = &[
-    (
-        "사진과 분류를 가져옵니다. 기존 Luma 사진은 별도 사본으로 보존합니다.\n지원하는 스마트 규칙을 연결하고, 보정값·이력 변환 여부를 다음 화면에서 선택합니다.",
-        "Photos and their labels are imported. Photos already in the library are kept, and changed ones come in as separate copies.\nSupported smart rules are linked; whether edits and history are converted is chosen on the next screen.",
-    ),
-    (
-        "사진과 가상 사본 {0}개를 확인했습니다.\n\n별점·선택 표시·색 라벨·계층 키워드·IPTC·컬렉션과 폴더 스택을 가져옵니다.\n기존 Luma 보정과 분류를 덮어쓰지 않으며, 변경된 Lightroom 기록은 새 사본으로 가져옵니다.\n\n지원하는 스마트 컬렉션은 사진의 현재 분류·메타데이터로 검색합니다. 지원하지 않는 조건이 포함되면 전체 규칙을 보관하고 일반 컬렉션으로 가져옵니다.\n\n아래 선택을 켜면 지원하는 보정값·이력·스냅샷도 변환합니다. Luma와 Adobe의 현상 방식이 달라 같은 모습은 보장되지 않습니다. 변환하지 못한 항목은 결과에 표시하고 원문을 보관합니다.\n\n누락된 원본은 참조 경로로 등록됩니다. 가져오기를 진행할까요?",
-        "Found {0} photos and virtual copies.\n\nRatings, picks, colour labels, keyword hierarchies, IPTC, collections and folder stacks are imported.\nEdits and labels already in the library are not overwritten; Lightroom records that changed come in as new copies.\n\nSupported smart collections search the photos' current labels and metadata. When a rule has conditions that are not supported, the whole rule is kept and the collection comes in as a regular one.\n\nTurn on the option below to convert supported edits, history and snapshots as well. Grainy and Adobe develop photos differently, so the same look is not guaranteed. What cannot be converted is listed in the result and kept as it was.\n\nMissing originals are registered by their paths. Start the import?",
-    ),
-    ("안전 백업 만드는 중", "Making a safety backup"),
-    ("Lightroom 기록 읽는 중", "Reading the Lightroom records"),
-    ("사진 분류 가져오는 중", "Importing the photos and their labels"),
-    ("컬렉션과 스택 정리 중", "Arranging collections and stacks"),
-    ("진행 중인 사진 처리 작업이 끝난 뒤 가져오기를 시작하세요.", "Start the import after the running photo jobs finish."),
-    ("가져오기를 취소했습니다. 이번에 추가한 기록은 모두 되돌렸습니다.", "The import was cancelled. Every record it added was rolled back."),
-    ("추가 {0}장 · 이미 가져온 사진 {1}장 · 제외 {2}장", "Added {0} · already imported {1} · left out {2}"),
-    ("추가한 컬렉션 {0}개 · 동적 스마트 컬렉션 {1}개", "Collections added {0} · dynamic smart collections {1}"),
-    ("기존 Luma 사진의 보정과 분류는 유지했습니다.", "Edits and labels of the photos already in the library were kept."),
-    ("사진 원본과 Lightroom 카탈로그는 수정하지 않았습니다.", "The original photos and the Lightroom catalog were not changed."),
-    ("보정 변환 {0}장 · 이력 {1}개 · 스냅샷 {2}개", "Edits converted {0} · history steps {1} · snapshots {2}"),
-    (
-        "보정값은 Luma의 현상 방식으로 적용하므로 Adobe 결과와 색·명암·효과 강도가 다를 수 있습니다.",
-        "The edits are applied with Grainy's own processing, so colours, tones and effect strengths can differ from Adobe's.",
-    ),
-    ("확인이 필요한 항목:", "Items to check:"),
-    ("미변환 보정: {0}", "Edit not converted: {0}"),
-    ("스마트 규칙 보관 이유: {0}", "Smart rules kept because: {0}"),
-    ("• {0}: {1}개", "• {0}: {1}"),
-    ("안전 백업: {0}", "Safety backup: {0}"),
-    ("Adobe 현상값 보관 (Luma 보정으로 변환하지 않음)", "Adobe develop settings kept (not converted to edits)"),
-    ("Adobe 보정 이력 보관 (실행 취소 이력으로 변환하지 않음)", "Adobe edit history kept (not converted to undo history)"),
-    ("Adobe 스냅샷 보관 (Luma 스냅샷으로 변환하지 않음)", "Adobe snapshots kept (not converted to snapshots)"),
-    ("컬렉션별 스택 정보 보관 (전역 스택으로 변환하지 않음)", "Per-collection stacks kept (not converted to stacks)"),
-    ("키워드 동의어 보관 (검색 키워드로 변환하지 않음)", "Keyword synonyms kept (not converted to search keywords)"),
-    ("스마트 컬렉션의 규칙 보관 (동적 검색은 적용하지 않음)", "Smart collection rules kept (no live search)"),
-    ("순환 키워드 계층 표시 제외", "Keywords in a circular hierarchy left out"),
-    ("구분 문자가 포함된 키워드 표시 제외", "Keywords containing a separator left out"),
-    ("부모를 찾지 못한 키워드", "Keywords whose parent was not found"),
-    ("경로 또는 파일 형식 미지원 사진 제외", "Photos with an unsupported path or format left out"),
-    ("원본 연결을 확인할 수 없는 가상 사본 제외", "Virtual copies whose original cannot be confirmed left out"),
-    ("순환 컬렉션 계층을 최상위에 배치", "Collections in a circular hierarchy placed at the top"),
-    ("가져올 수 없는 컬렉션 사진 참조", "Collection entries of photos that could not be imported"),
-    ("기존 Luma 사진이 포함된 스택 유지", "Stacks with photos already in the library kept as they were"),
-    ("연결이 없는 스택 참조 제외", "Stack entries without a stack left out"),
-    ("읽을 수 없는 보정 상태 (원문만 보관)", "Edit states that cannot be read (kept as they were)"),
-    ("변환 가능한 보정 항목이 없는 상태 (원문만 보관)", "Edit states with nothing to convert (kept as they were)"),
-    (
-        "현재 보정 상태가 여러 개인 사진 (현재 보정은 원문만 보관)",
-        "Photos with more than one current edit state (the current edits kept as they were)",
-    ),
-];
-
-/// `tr` with this package's English for the texts the oracle's `en.json` lacks.
+/// Translates Lightroom-import UI strings via the unified [`crate::text::tr`] table.
 pub fn tr_lightroom(source: &str) -> String {
-    let translated = tr(source);
-    if translated != source || grainy_i18n::language() != grainy_i18n::Language::English {
-        return translated;
-    }
-    ENGLISH.iter().find(|(k, _)| *k == source).map_or(translated, |(_, english)| (*english).to_owned())
+    tr(source)
 }
 
 fn tr_with(source: &str, values: &[&str]) -> String {

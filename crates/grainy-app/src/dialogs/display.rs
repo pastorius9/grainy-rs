@@ -122,6 +122,11 @@ impl DisplayDialog {
     pub fn status(&self, cx: &mut AppContext) -> String {
         self.notice.clone().unwrap_or_else(|| cx.state::<DisplayState>().status_text())
     }
+
+    /// Translated status label rendered in the dialog UI (preserving [`Self::status`] for oracle tests).
+    pub fn status_for_ui(&self, cx: &mut AppContext) -> String {
+        crate::text::tr_dynamic(&self.status(cx))
+    }
 }
 
 /// 파일 선택 (`browse`): the answer is handed to the open box.
@@ -141,7 +146,7 @@ impl Dialog for DisplayDialog {
     fn show(&mut self, ctx: &egui::Context, cx: &mut AppContext) -> bool {
         self.follow(cx);
         let system = cx.state::<DisplayState>().system_name();
-        let status = self.status(cx);
+        let status = self.status_for_ui(cx);
         let mut open = true;
         let mut action = None;
         let mut browse = false;

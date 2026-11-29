@@ -47,9 +47,11 @@ impl Dialog for Notice {
         let mut closed = false;
         let response = egui::Modal::new(egui::Id::unique(("notice", self.id))).frame(super::frame()).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.label(egui::RichText::new(&self.title).font(t::bold(14.0)).color(t::BRAND));
+            let title = crate::text::tr_dynamic(&self.title);
+            let body = crate::text::tr_dynamic(&self.text);
+            ui.label(egui::RichText::new(title).font(t::bold(14.0)).color(t::BRAND));
             ui.add_space(6.0);
-            widgets::label(ui, &self.text, t::TEXT, t::FONT_SIZE);
+            widgets::label(ui, &body, t::TEXT, t::FONT_SIZE);
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if Button::new(&tr("확인")).kind(Kind::Primary).show(ui).clicked() {

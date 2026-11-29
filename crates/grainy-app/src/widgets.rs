@@ -10,9 +10,8 @@ use eframe::egui::{
     self, text::LayoutJob, Align2, Color32, CornerRadius, FontId, Galley, Id, Pos2, Rect, Response, Sense, Shape,
     Stroke, StrokeKind, TextFormat, Ui, Vec2,
 };
-use grainy_i18n::tr;
-
 use crate::adjustments::Spec;
+use crate::text::tr;
 use crate::theme as t;
 
 /// Lays out one line of text.

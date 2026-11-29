@@ -22,7 +22,6 @@ use std::sync::{Arc, OnceLock};
 
 use grainy_core::settings::truthy;
 use grainy_core::Settings;
-use grainy_i18n::Language;
 use grainy_lens::Database;
 use serde_json::{json, Map, Value};
 
@@ -48,22 +47,8 @@ pub const LENS_KEYS: [&str; 7] =
 /// The environment variable that names the lensfun folder.
 pub const FOLDER_VARIABLE: &str = "GRAINY_RS_LENSFUN";
 
-/// The strings this feature adds to the oracle's (Korean source → English).
-const ENGLISH: [(&str, &str); 2] = [
-    ("렌즈 데이터베이스를 읽는 중…", "Reading the lens database…"),
-    (
-        "렌즈 데이터베이스(lensfun)를 찾지 못했습니다. 폴더: {0}",
-        "The lens database (lensfun) was not found. Folder: {0}",
-    ),
-];
-
-/// [`crate::text::tr`] with this feature's own strings first.
+/// Translates lens UI strings via the unified [`crate::text::tr`] table.
 pub fn tr(source: &str) -> String {
-    if grainy_i18n::language() == Language::English {
-        if let Some((_, english)) = ENGLISH.iter().find(|(k, _)| *k == source) {
-            return (*english).to_owned();
-        }
-    }
     crate::text::tr(source)
 }
 

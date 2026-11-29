@@ -88,16 +88,16 @@ pub fn py_g(v: f64) -> String {
 /// The text of `Options.validate`'s `ValueError` (the oracle shows it in the status line).
 pub fn validate(options: &grainy_dust::Options) -> Result<(), String> {
     if !(1..=100).contains(&options.sensitivity) {
-        return Err("민감도는 1–100 사이여야 합니다.".into());
+        return Err(tr("민감도는 1–100 사이여야 합니다."));
     }
     if !(2 <= options.minimum && options.minimum <= options.maximum && options.maximum <= 160) {
-        return Err("먼지 크기는 2–160 px 범위에서 최소 ≤ 최대여야 합니다.".into());
+        return Err(tr("먼지 크기는 2–160 px 범위에서 최소 ≤ 최대여야 합니다."));
     }
     if !["both", "dark", "bright"].contains(&options.polarity.as_str()) {
-        return Err("먼지 종류를 선택하세요.".into());
+        return Err(tr("먼지 종류를 선택하세요."));
     }
     if !(2..=40).contains(&options.scratch_width) {
-        return Err("흠집 최대 굵기는 2–40 px 사이여야 합니다.".into());
+        return Err(tr("흠집 최대 굵기는 2–40 px 사이여야 합니다."));
     }
     Ok(())
 }
@@ -548,26 +548,26 @@ impl DustReview {
         let manual = truthy(spot.get("manual"));
         let polarity = spot.get("polarity").and_then(Value::as_str).unwrap_or("");
         let kind = spot.get("detail_kind").and_then(Value::as_str);
-        let mut title = (if manual {
+        let mut title = tr(if manual {
             "수동 표시"
         } else if polarity == "dark" {
             "검은 점"
         } else {
             "흰 먼지"
-        })
-        .to_owned();
+        });
         if kind == Some("soft") {
-            title = format!("옅은 점 · {title}");
+            title = tr_with("옅은 점 · {0}", &[&title]);
         }
         if kind == Some("scratch") {
             title = if manual {
-                "수동 흠집".into()
+                tr("수동 흠집")
             } else {
-                format!("긴 흠집 · {}", if polarity == "dark" { "어두운 선" } else { "밝은 선" })
+                let line = tr(if polarity == "dark" { "어두운 선" } else { "밝은 선" });
+                tr_with("긴 흠집 · {0}", &[&line])
             };
         }
         if truthy(spot.get("review")) {
-            title = format!("추가 확인 · {title}");
+            title = tr_with("추가 확인 · {0}", &[&title]);
         }
         format!("{}. {title} · {} px", index + 1, py_g(number(spot, "diameter")))
     }
@@ -665,14 +665,17 @@ impl DustReview {
         let Some(result) = &self.result else { return };
         let mut tail = String::new();
         if truthy(result.get("truncated")) {
-            tail.push_str(&format!(" · 자동 후보는 최대 {}개까지 확인할 수 있습니다.", thousands(MAX_CANDIDATES)));
+            tail.push_str(&tr_with(
+                " · 자동 후보는 최대 {0}개까지 확인할 수 있습니다.",
+                &[&thousands(MAX_CANDIDATES)],
+            ));
         }
         let o = &self.detect_options;
         if truthy(o.get("suppress_grain")) && truthy(o.get("soft")) && truthy(o.get("detailed")) {
-            tail.push_str(" · 입자 억제 켜짐: 옅은 먼지가 빠질 수 있습니다.");
+            tail.push_str(&tr(" · 입자 억제 켜짐: 옅은 먼지가 빠질 수 있습니다."));
         }
         if truthy(o.get("scratches")) && truthy(o.get("reduce_patterns")) {
-            tail.push_str(" · 무늬 억제 켜짐: 배경과 붙은 흠집이 빠질 수 있습니다.");
+            tail.push_str(&tr(" · 무늬 억제 켜짐: 배경과 붙은 흠집이 빠질 수 있습니다."));
         }
         let extra = self.spots.iter().filter(|s| truthy(s.get("review"))).count();
         let manual = self.spots.iter().filter(|s| truthy(s.get("manual"))).count();
@@ -1029,7 +1032,7 @@ pub fn scan(shared: &Shared, cx: &mut AppContext) {
             };
             let now = grainy_catalog::preview::signature(&path);
             if !now.is_some_and(|s| grainy_core::settings::equivalent(&s, &fingerprint)) {
-                return Err("분석 중 원본 파일이 바뀌었습니다. 사진을 다시 열어 주세요.".into());
+                return Err(tr("분석 중 원본 파일이 바뀌었습니다. 사진을 다시 열어 주세요."));
             }
             Ok((prepared, result, options_json(&options)))
         };

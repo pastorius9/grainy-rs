@@ -6,12 +6,12 @@
 //! enabling are in [`crate::commands::lens`].
 
 use eframe::egui::{self, Ui};
-use grainy_i18n::tr;
 
 use super::Panel;
 use crate::adjustments::Place;
 use crate::commands::lens as lens_commands;
 use crate::context::AppContext;
+use crate::text::{tr, tr_dynamic};
 use crate::widgets::{self, Button};
 
 /// The lens panel.
@@ -60,7 +60,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     for (key, text) in SWITCHES {
         switch(ui, cx, key, text);
     }
-    let auto = lens_commands::auto_label(cx.settings());
+    let auto = tr_dynamic(&lens_commands::auto_label(cx.settings()));
     widgets::muted(ui, &auto);
     let mut open = cx.foldouts.contains("lens_manual");
     widgets::foldout(ui, &tr("수동 렌즈 교정"), &mut open);

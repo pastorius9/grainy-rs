@@ -161,8 +161,6 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("전체 선택 · 선택 해제", "Select all · Deselect"),
     ("텍스트", "Text"),
     ("속성", "Attribute"),
-    ("메타데이터", "Metadata"),
-    ("없음", "None"),
     ("필터 바 켜기·끄기", "Toggle Filter Bar"),
     ("검색창으로 이동", "Find / Focus Filter Text"),
     ("필터 켜짐", "Filters on"),
@@ -206,10 +204,8 @@ pub const ENGLISH: &[(&str, &str)] = &[
         "Exports a TIFF copy beside the original and automatically imports and stacks it when saved.",
     ),
     ("편집기 추가", "Add Editor"),
-    ("위로 이동", "Move Up"),
     ("(새 편집기)", "(New Editor)"),
     ("{0} (기본)", "{0} (Primary)"),
-    ("이름", "Name"),
     ("프로그램 경로", "Application Path"),
     ("찾아보기…", "Browse…"),
     ("응용 프로그램", "Applications"),
@@ -227,7 +223,296 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ),
     ("외부 편집본을 가져왔습니다: {0}", "Imported external edit: {0}"),
     ("외부 편집본 변경을 반영했습니다: {0}", "Updated preview from external edit: {0}"),
+    // ---- Consolidated from commands/files.rs ----
+    (
+        "원본 파일은 휴지통으로 이동하며 같은 원본의 가상 사본도 제거됩니다.",
+        "The original files go to the Recycle Bin, and virtual copies of the same originals are removed too.",
+    ),
+    (
+        "프로파일 중복과 빈 공간을 정리합니다.\n원본 사진은 그대로 유지합니다. 취소 후에도 다시 시작할 수 있습니다.",
+        "Duplicate profiles and empty space are cleaned up.\nOriginal photos stay as they are. You can start again after cancelling.",
+    ),
+    (
+        "진행 중인 사진 처리 작업이 끝난 뒤 최적화를 시작하세요.",
+        "Start the optimization after the running photo jobs finish.",
+    ),
+    ("왼쪽에서 누락된 폴더를 선택하세요.", "Choose the missing folder on the left."),
+    ("왼쪽에서 이동할 사진 폴더를 선택하세요.", "Choose the photo folder to move on the left."),
+    ("파일 이름에 경로나 특수문자를 넣을 수 없습니다.", "File names cannot contain paths or special characters."),
+    ("가져오기·내보내기 완료 후 복원하세요.", "Restore after the import or export has finished."),
+    ("그룹 {0} · {1}개", "Group {0} · {1} files"),
+    ("갱신 완료", "Updated"),
+    ("최신", "Up to date"),
+    ("제거됨", "Removed"),
+    ("변경됨 · 다시 확인", "Changed · check again"),
+    ("정리한 기록: {0}개 · 보관한 프로파일: {1}개", "Records cleaned: {0} · profiles kept: {1}"),
+    ("카탈로그: {0} → {1} MiB (백업 제외)", "Catalog: {0} → {1} MiB (backups excluded)"),
+    ("무결성: {0}", "Integrity: {0}"),
+    ("자동 백업: {0}", "Automatic backup: {0}"),
+    ("확인이 필요한 기록:", "Records to check:"),
+    // ---- Consolidated from commands/lens.rs ----
+    ("렌즈 데이터베이스를 읽는 중…", "Reading the lens database…"),
+    (
+        "렌즈 데이터베이스(lensfun)를 찾지 못했습니다. 폴더: {0}",
+        "The lens database (lensfun) was not found. Folder: {0}",
+    ),
+    // ---- Consolidated from commands/lightroom.rs ----
+    (
+        "사진과 분류를 가져옵니다. 기존 Luma 사진은 별도 사본으로 보존합니다.\n지원하는 스마트 규칙을 연결하고, 보정값·이력 변환 여부를 다음 화면에서 선택합니다.",
+        "Photos and their labels are imported. Photos already in the library are kept, and changed ones come in as separate copies.\nSupported smart rules are linked; whether edits and history are converted is chosen on the next screen.",
+    ),
+    (
+        "사진과 가상 사본 {0}개를 확인했습니다.\n\n별점·선택 표시·색 라벨·계층 키워드·IPTC·컬렉션과 폴더 스택을 가져옵니다.\n기존 Luma 보정과 분류를 덮어쓰지 않으며, 변경된 Lightroom 기록은 새 사본으로 가져옵니다.\n\n지원하는 스마트 컬렉션은 사진의 현재 분류·메타데이터로 검색합니다. 지원하지 않는 조건이 포함되면 전체 규칙을 보관하고 일반 컬렉션으로 가져옵니다.\n\n아래 선택을 켜면 지원하는 보정값·이력·스냅샷도 변환합니다. Luma와 Adobe의 현상 방식이 달라 같은 모습은 보장되지 않습니다. 변환하지 못한 항목은 결과에 표시하고 원문을 보관합니다.\n\n누락된 원본은 참조 경로로 등록됩니다. 가져오기를 진행할까요?",
+        "Found {0} photos and virtual copies.\n\nRatings, picks, colour labels, keyword hierarchies, IPTC, collections and folder stacks are imported.\nEdits and labels already in the library are not overwritten; Lightroom records that changed come in as new copies.\n\nSupported smart collections search the photos' current labels and metadata. When a rule has conditions that are not supported, the whole rule is kept and the collection comes in as a regular one.\n\nTurn on the option below to convert supported edits, history and snapshots as well. Grainy and Adobe develop photos differently, so the same look is not guaranteed. What cannot be converted is listed in the result and kept as it was.\n\nMissing originals are registered by their paths. Start the import?",
+    ),
+    ("안전 백업 만드는 중", "Making a safety backup"),
+    ("Lightroom 기록 읽는 중", "Reading the Lightroom records"),
+    ("사진 분류 가져오는 중", "Importing the photos and their labels"),
+    ("컬렉션과 스택 정리 중", "Arranging collections and stacks"),
+    (
+        "진행 중인 사진 처리 작업이 끝난 뒤 가져오기를 시작하세요.",
+        "Start the import after the running photo jobs finish.",
+    ),
+    (
+        "가져오기를 취소했습니다. 이번에 추가한 기록은 모두 되돌렸습니다.",
+        "The import was cancelled. Every record it added was rolled back.",
+    ),
+    ("추가 {0}장 · 이미 가져온 사진 {1}장 · 제외 {2}장", "Added {0} · already imported {1} · left out {2}"),
+    ("추가한 컬렉션 {0}개 · 동적 스마트 컬렉션 {1}개", "Collections added {0} · dynamic smart collections {1}"),
+    ("기존 Luma 사진의 보정과 분류는 유지했습니다.", "Edits and labels of the photos already in the library were kept."),
+    ("사진 원본과 Lightroom 카탈로그는 수정하지 않았습니다.", "The original photos and the Lightroom catalog were not changed."),
+    ("보정 변환 {0}장 · 이력 {1}개 · 스냅샷 {2}개", "Edits converted {0} · history steps {1} · snapshots {2}"),
+    (
+        "보정값은 Luma의 현상 방식으로 적용하므로 Adobe 결과와 색·명암·효과 강도가 다를 수 있습니다.",
+        "The edits are applied with Grainy's own processing, so colours, tones and effect strengths can differ from Adobe's.",
+    ),
+    ("확인이 필요한 항목:", "Items to check:"),
+    ("미변환 보정: {0}", "Edit not converted: {0}"),
+    ("스마트 규칙 보관 이유: {0}", "Smart rules kept because: {0}"),
+    ("• {0}: {1}개", "• {0}: {1}"),
+    ("안전 백업: {0}", "Safety backup: {0}"),
+    ("Adobe 현상값 보관 (Luma 보정으로 변환하지 않음)", "Adobe develop settings kept (not converted to edits)"),
+    ("Adobe 보정 이력 보관 (실행 취소 이력으로 변환하지 않음)", "Adobe edit history kept (not converted to undo history)"),
+    ("Adobe 스냅샷 보관 (Luma 스냅샷으로 변환하지 않음)", "Adobe snapshots kept (not converted to snapshots)"),
+    ("컬렉션별 스택 정보 보관 (전역 스택으로 변환하지 않음)", "Per-collection stacks kept (not converted to stacks)"),
+    ("키워드 동의어 보관 (검색 키워드로 변환하지 않음)", "Keyword synonyms kept (not converted to search keywords)"),
+    ("스마트 컬렉션의 규칙 보관 (동적 검색은 적용하지 않음)", "Smart collection rules kept (no live search)"),
+    ("순환 키워드 계층 표시 제외", "Keywords in a circular hierarchy left out"),
+    ("구분 문자가 포함된 키워드 표시 제외", "Keywords containing a separator left out"),
+    ("부모를 찾지 못한 키워드", "Keywords whose parent was not found"),
+    ("경로 또는 파일 형식 미지원 사진 제외", "Photos with an unsupported path or format left out"),
+    ("원본 연결을 확인할 수 없는 가상 사본 제외", "Virtual copies whose original cannot be confirmed left out"),
+    ("순환 컬렉션 계층을 최상위에 배치", "Collections in a circular hierarchy placed at the top"),
+    ("가져올 수 없는 컬렉션 사진 참조", "Collection entries of photos that could not be imported"),
+    ("기존 Luma 사진이 포함된 스택 유지", "Stacks with photos already in the library kept as they were"),
+    ("연결이 없는 스택 참조 제외", "Stack entries without a stack left out"),
+    ("읽을 수 없는 보정 상태 (원문만 보관)", "Edit states that cannot be read (kept as they were)"),
+    ("변환 가능한 보정 항목이 없는 상태 (원문만 보관)", "Edit states with nothing to convert (kept as they were)"),
+    (
+        "현재 보정 상태가 여러 개인 사진 (현재 보정은 원문만 보관)",
+        "Photos with more than one current edit state (the current edits kept as they were)",
+    ),
+    // ---- Consolidated from startup.rs ----
+    ("카탈로그를 찾지 못했습니다.", "The catalog was not found."),
+    ("업데이트할 수 있는 설치본이 아닙니다.", "This is not an installation that can update itself."),
+    ("이 빌드에서는 네트워크 기능을 쓸 수 없습니다.", "Network access is not available in this build."),
+    ("이 빌드에서는 업데이트를 내려받을 수 없습니다.", "Updates cannot be downloaded in this build."),
+    // ---- Previously untranslated grainy-app UI, history, dialog & error strings ----
+    ("라이브러리 폴더 열기", "Open Library Folder"),
+    ("이 폴더 {0}장 · 하위 폴더 포함 {1}장", "{0} in this folder · {1} including subfolders"),
+    ("원본의 색", "Original color"),
+    ("Adobe 프리셋", "Adobe preset"),
+    ("부분 선택 색상", "Local point color"),
+    ("일괄 {0}을 취소했습니다. 변경한 사진은 없습니다.", "Cancelled batch {0}. No photos were changed."),
+    ("사진별 {0}을 계산하는 중…", "Computing {0} per photo…"),
+    ("일반 컬렉션을 먼저 만들어 주세요.", "Create a regular collection first."),
+    ("휴지통으로 옮기지 못했습니다: {0}", "Could not move to Trash: {0}"),
+    ("Luma 렌즈 프로파일이 아닙니다.", "Not a Grainy lens profile."),
+    ("프로파일 보정값이 범위를 벗어났습니다.", "Profile correction values are out of range."),
+    ("이름 없는 상태", "Untitled state"),
+    (" · 일부 항목 변환", " · partially converted"),
+    (
+        "저장된 데이터의 크기 또는 문자 형식을 확인할 수 없습니다.",
+        "Could not verify the size or encoding of the stored data.",
+    ),
+    ("이름 없는 컬렉션", "Untitled collection"),
+    ("스마트 규칙 원문이 없거나 여러 개입니다.", "Smart rule source is missing or ambiguous."),
+    (" · 스마트 규칙 보관", " · smart rule preserved"),
+    ("Luma 카탈로그 자신은 가져올 수 없습니다.", "Cannot import Grainy's own catalog."),
+    ("이 Lightroom 카탈로그 구조는 지원하지 않습니다: {0}", "This Lightroom catalog structure is not supported: {0}"),
+    (" · Lightroom 사본", " · Lightroom copy"),
+    ("변환 가능한 프리셋 보정이 없습니다.", "No convertible preset adjustments found."),
+    ("대상 렌즈가 달라 프로파일을 적용하지 않았습니다. ", "Skipped lens profile because the target lens differs. "),
+    (
+        "Luma 보정값이 들어 있는 프리셋이 아닙니다. Adobe 현상값은 직접 호환되지 않습니다.",
+        "This preset does not contain Grainy adjustments. Adobe develop settings are not directly compatible.",
+    ),
+    ("3×3 유한 행렬이 필요합니다.", "A finite 3×3 matrix is required."),
+    ("민감도는 1–100 사이여야 합니다.", "Sensitivity must be between 1 and 100."),
+    ("먼지 크기는 2–160 px 범위에서 최소 ≤ 최대여야 합니다.", "Dust size must be 2–160 px with minimum ≤ maximum."),
+    ("먼지 종류를 선택하세요.", "Please choose a dust polarity."),
+    ("흠집 최대 굵기는 2–40 px 사이여야 합니다.", "Maximum scratch width must be between 2 and 40 px."),
+    (
+        "분석 중 원본 파일이 바뀌었습니다. 사진을 다시 열어 주세요.",
+        "The original file changed during analysis. Please reopen the photo.",
+    ),
+    ("옅은 점 · {0}", "Soft spot · {0}"),
+    ("긴 흠집 · {0}", "Long scratch · {0}"),
+    ("추가 확인 · {0}", "Needs review · {0}"),
+    (" · 자동 후보는 최대 {0}개까지 확인할 수 있습니다.", " · Up to {0} automatic candidates can be shown."),
+    ("{0} · 일부 표시", "{0} · partial"),
+    ("{0} {1}장", "{0} {1}"),
+    ("검토를 불러오지 못했습니다: {0}", "Could not load review: {0}"),
+    ("분석 중 원본이 바뀌었습니다. 다시 검출해 주세요.", "The original changed during analysis. Please detect again."),
+    ("카탈로그에서 사진을 찾을 수 없습니다.", "Photo not found in catalog."),
+    ("먼지 감지는 사진에서 사용할 수 있습니다.", "Dust detection is available for photos only."),
+    (
+        "원본 파일이 없거나 바뀌었습니다. 해당 사진을 다시 검출해 주세요.",
+        "Original file is missing or changed. Please detect that photo again.",
+    ),
+    ("라이브러리에서만 할 수 있습니다.", "This action is only available in a library."),
+    ("먼지 검토 저장 트랜잭션이 없습니다.", "No active dust review save transaction."),
+    ("다른 저장 작업이 진행 중입니다.", "Another save operation is already in progress."),
+    ("저장된 먼지 좌표가 올바르지 않습니다.", "Saved dust coordinates are invalid."),
+    ("저장된 먼지 선택이 올바르지 않습니다.", "Saved dust selection is invalid."),
+    ("저장된 검토 상태가 올바르지 않습니다.", "Saved review state is invalid."),
+    ("저장된 사진 정보가 올바르지 않습니다.", "Saved photo information is invalid."),
+    ("저장된 먼지 후보가 올바르지 않습니다.", "Saved dust candidates are invalid."),
+    ("저장된 제거 선택이 올바르지 않습니다.", "Saved removal selection is invalid."),
+    ("저장된 검토 목록이 올바르지 않습니다.", "Saved review list is invalid."),
+    ("저장된 후보 선택이 올바르지 않습니다.", "Saved candidate selection is invalid."),
+    ("저장된 후보 선택이 중복됐습니다.", "Saved candidate selection contains duplicates."),
+    ("검토한 후보와 제거 선택이 일치하지 않습니다.", "Reviewed candidates do not match the removal selection."),
+    ("저장된 복구 방식이 올바르지 않습니다.", "Saved repair method is invalid."),
+    ("이 사진의 검토 내용이 저장 한도를 넘었습니다.", "The review data for this photo exceeds the storage limit."),
+    ("저장된 검토 파일이 손상됐습니다.", "Saved review file is corrupted."),
+    (
+        "다른 창에서 검토 작업이 바뀌었습니다. 저장한 작업을 다시 열어 주세요.",
+        "The review session was modified in another window. Please reopen the saved session.",
+    ),
+    ("저장된 검토 목록이 바뀌었습니다. 다시 열어 주세요.", "The saved review list has changed. Please reopen it."),
+    ("이 버전에서 읽을 수 없는 검토 작업입니다.", "This review session cannot be read by this version."),
+    ("저장된 작업 대상이 올바르지 않습니다.", "Saved job target is invalid."),
+    ("저장된 폴더가 올바르지 않습니다.", "Saved folder is invalid."),
+    ("저장된 사진 목록이 올바르지 않습니다.", "Saved photo list is invalid."),
+    ("저장된 작업 대상이 일치하지 않습니다.", "Saved job target does not match."),
+    ("저장된 검토 목록 순서가 올바르지 않습니다.", "Saved review list order is invalid."),
+    ("검토 정보가 일치하지 않습니다.", "Review information does not match."),
+    (
+        "저장된 검토 내용이 손상됐습니다. 이 사진을 다시 검출해 주세요.",
+        "Saved review data is corrupted. Please detect this photo again.",
+    ),
+    (
+        "다른 창에서 검토 작업이 바뀌었습니다. 목록을 다시 열어 주세요.",
+        "The review session was modified in another window. Please reopen the list.",
+    ),
+    ("검색 결과에서 실제 렌즈 항목을 선택해 주세요.", "Please select a lens entry from the search results."),
+    (
+        "검색 결과에서 카메라를 선택하거나 직접 입력 항목을 선택해 주세요.",
+        "Please select a camera from the search results or choose manual entry.",
+    ),
+    ("DCP가 4MB를 초과합니다.", "DCP file exceeds 4 MB."),
+    ("프로파일이 변경되었습니다. 목록을 다시 검색하세요.", "Profile has changed. Please rescan the list."),
+    ("현재 카메라와 다른 프로파일입니다.", "This profile is for a different camera."),
+    ("프로파일을 읽을 수 없습니다. {0}", "Could not read profile. {0}"),
+    ("목록을 다시 검색하세요.", "Please rescan the list."),
+    (" · ISO {0}개 기준", " · {0} ISO anchors"),
+    ("ISO 기준 사진은 2–64장으로 선택하세요.", "Select between 2 and 64 photos as ISO anchors."),
+    (
+        "바디별 ISO 기본값에는 같은 일련번호의 사진만 선택하세요.",
+        "Select photos with the same camera serial number for body-specific ISO defaults.",
+    ),
+    ("서로 다른 ISO의 RAW 사진을 두 장 이상 선택하세요.", "Select at least two RAW photos with different ISOs."),
+    ("같은 카메라 모델의 사진을 선택하세요.", "Select photos from the same camera model."),
+    ("ISO를 읽을 수 있는 RAW 사진만 선택하세요.", "Select only RAW photos with readable ISO metadata."),
+    ("ISO 보정값이 유효하지 않습니다.", "ISO adjustment values are invalid."),
+    (
+        "같은 ISO에 서로 다른 보정값이 있습니다. 기준 사진을 한 장씩 선택하세요.",
+        "Conflicting adjustments at the same ISO. Select one reference photo per ISO.",
+    ),
+    ("서로 다른 ISO가 두 개 이상 필요합니다.", "At least two distinct ISO values are required."),
+    ("기본값 적용 대상이 잘못되었습니다.", "Invalid default rule scope."),
+    ("카메라 모델을 읽을 수 없습니다.", "Could not read camera model."),
+    ("이 RAW에서 바디 일련번호를 읽을 수 없습니다.", "Could not read body serial number from this RAW file."),
+    ("저장할 보정 항목을 선택하세요.", "Select at least one adjustment group to save."),
+    ("현재 카메라와 다른 DCP입니다.", "This DCP is for a different camera."),
+    ("모니터: {0}", "Monitor: {0}"),
+    ("적용 프로파일: {0}", "Active profile: {0}"),
+    ("지원하지 않는 화면 색상 모드입니다.", "Unsupported display colour mode."),
+    ("앱의 화면 색상 보정이 꺼져 있습니다.", "Display colour management is turned off."),
+    ("직접 선택한 화면 프로파일입니다.", "Custom display profile selected."),
+    (
+        "현재 화면은 sRGB로 표시합니다. 파일을 다시 선택하거나 자동 모드를 사용하세요.",
+        "Displaying in sRGB for now. Choose the file again or switch to Automatic mode.",
+    ),
+    ("RGB ICC 프로파일을 선택하세요.", "Please select an RGB ICC profile."),
+    ("화면용 RGB ICC 프로파일을 선택하세요.", "Please select a display RGB ICC profile."),
+    ("ICC 색상 변환 결과가 올바르지 않습니다.", "ICC colour conversion result is invalid."),
+    ("16MB 이하의 모니터 ICC 프로파일을 선택하세요.", "Please select a monitor ICC profile of 16 MB or less."),
+    ("화면 색상 모드를 확인하세요.", "Please check the display colour mode."),
+    ("ICC 프로파일 파일을 선택하세요.", "Please select an ICC profile file."),
+    ("일괄 보정 대상이 올바르지 않습니다.", "Invalid batch edit target."),
+    ("가상 사본은 라이브러리에서만 만들 수 있습니다.", "Virtual copies can only be created in a library."),
+    ("스택과 스냅샷은 라이브러리에서만 쓸 수 있습니다.", "Stacks and snapshots are only available in a library."),
+    (" 사본", " Copy"),
+    ("취소했습니다.", "Cancelled."),
+    ("사진 안쪽의 색을 골라 주세요.", "Please pick a colour inside the photo."),
+    ("선택한 마스크의 영역 안쪽을 클릭해 주세요.", "Please click inside the selected mask area."),
+    (
+        "마스크를 켜고 선택 영역 안쪽의 색을 골라 주세요.",
+        "Enable the mask and pick a colour inside the selected area.",
+    ),
+    ("선택 표시 후 다음 사진", "Pick and advance to next photo"),
+    ("제외 표시 후 다음 사진", "Reject and advance to next photo"),
+    ("표시 해제 후 다음 사진", "Unflag and advance to next photo"),
+    ("별점 0–5 후 다음 사진", "Rate 0–5 stars and advance to next photo"),
+    ("색 라벨 후 다음 사진", "Set colour label and advance to next photo"),
+    // ---- History commit labels not in grainy-i18n ----
+    ("보정 변경", "Edit change"),
+    ("먼지 일괄 제거", "Batch dust removal"),
+    ("흑백 / 컬러 전환", "Toggle B&W / Color"),
+    ("사진 회전", "Rotate photo"),
+    ("사진 반전", "Flip photo"),
+    ("크롭·수평 초기화", "Reset crop & straighten"),
+    ("RAW 기본 현상", "RAW default develop"),
+    // ---- Lower-crate UI & error strings not in grainy-i18n ----
+    ("카메라를 선택해 주세요.", "Please select a camera."),
+    ("사진에 렌즈 이름이 없습니다. 사용한 렌즈를 선택해 주세요.", "No lens name in metadata. Please select the lens used."),
+    ("센서 크기·초점 거리·조리개·촬영 거리를 확인해 주세요.", "Check sensor size, focal length, aperture and distance."),
+    ("렌즈 후보를 확인해 주세요.", "Please check the matching lens candidates."),
+    ("렌즈 보정 데이터가 올바르지 않습니다.", "Lens correction data is invalid."),
+    ("렌즈 프로파일 하나가 필요합니다.", "A single lens profile is required."),
+    ("렌즈 보정 데이터를 읽지 못했습니다.", "Could not read lens correction data."),
+    ("초점 거리가 선택한 렌즈 범위를 벗어났습니다.", "Focal length is outside the selected lens range."),
+    ("사진 방향 정보가 올바르지 않습니다.", "Photo orientation metadata is invalid."),
+    ("이 촬영 조건에서 사용할 보정 데이터가 없습니다.", "No correction data available for these shooting conditions."),
+    ("초점 거리 정보가 없습니다. 촬영 조건을 입력해 주세요.", "No focal length metadata. Please enter shooting details."),
+    ("대상 카메라와 렌즈의 호환 정보를 확인해 주세요.", "Check compatibility between the target camera and lens."),
+    ("대상 카메라의 센서 크기를 확인해 주세요.", "Check the sensor size of the target camera."),
+    ("초점 거리 정보가 없어 복사한 촬영 조건을 사용합니다.", "No focal length metadata; using copied shooting conditions."),
+    ("조리개 정보 없음: 주변광량 보정 제외", "No aperture info: vignetting correction skipped"),
+    ("내장 ICC 프로파일을 작업 색공간으로 변환하지 못했습니다.", "Could not convert embedded ICC profile to working space."),
+    ("동영상 파일은 지원하지 않습니다.", "Video files are not supported."),
+    ("원본 파일에는 덮어쓸 수 없습니다.", "Cannot overwrite the original file."),
+    ("HDR AVIF를 저장하려면 사진의 HDR 모드를 켜 주세요.", "Enable HDR mode on the photo to export HDR AVIF."),
+    ("HDR TIFF를 저장하려면 사진의 HDR 모드를 켜 주세요.", "Enable HDR mode on the photo to export HDR TIFF."),
+    ("Windows 모니터 이름을 확인할 수 없습니다.", "Could not identify Windows monitor name."),
+    ("모니터 정보를 읽을 수 없습니다.", "Could not read monitor information."),
+    ("Windows 색상 프로파일을 읽을 수 없습니다.", "Could not read Windows colour profile."),
+    ("모니터 프로파일 경로가 너무 깁니다.", "Monitor profile path is too long."),
+    (
+        "Windows 색상 프로파일이 변경 중입니다. 다시 확인해 주세요.",
+        "Windows colour profile is changing. Please check again.",
+    ),
+    ("모니터 프로파일이 너무 큽니다.", "Monitor profile file is too large."),
+    ("다른 카메라용 DCP는 제외했습니다.", "Skipped DCP profile for a different camera."),
+    ("ISO가 없어 저장된 기본 보정값을 사용했습니다.", "No ISO metadata; used saved default adjustments."),
 ];
+
+/// Returns `true` if `text` contains any Korean Hangul syllable or Jamo character.
+pub fn contains_hangul(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{AC00}'..='\u{D7A3}' | '\u{3131}'..='\u{318E}' | '\u{1100}'..='\u{11FF}'))
+}
 
 /// The translation of `source` for the current language: the app's table first, then the oracle's.
 pub fn tr(source: &str) -> String {
@@ -245,9 +530,107 @@ pub fn tr_with(source: &str, values: &[&str]) -> String {
     grainy_i18n::format(&text, values).unwrap_or(text)
 }
 
+/// Translates dynamic user-visible strings (history rows, monitor status lines, lens descriptions,
+/// and lower-crate error messages) in English mode while leaving Korean mode untouched.
+pub fn tr_dynamic(text: &str) -> String {
+    if grainy_i18n::language() != Language::English || !contains_hangul(text) {
+        return text.to_owned();
+    }
+    let exact = tr(text);
+    if !contains_hangul(&exact) {
+        return exact;
+    }
+    if text.contains('\n') {
+        return text.split('\n').map(tr_dynamic_line).collect::<Vec<_>>().join("\n");
+    }
+    tr_dynamic_line(text)
+}
+
+fn tr_dynamic_line(line: &str) -> String {
+    if !contains_hangul(line) {
+        return line.to_owned();
+    }
+    let exact = tr(line);
+    if !contains_hangul(&exact) {
+        return exact;
+    }
+    if let Some(rest) = line.strip_suffix(" 이전") {
+        return format!("Before {}", tr_dynamic_line(rest));
+    }
+    if let Some(rest) = line.strip_prefix("Lightroom 상태 · ") {
+        return format!("Lightroom state · {}", tr_dynamic_line(rest));
+    }
+    if let Some(rest) = line.strip_prefix("AI 작업 전 · ") {
+        return format!("Before AI edit · {}", tr_dynamic_line(rest));
+    }
+    if let Some(inner) = line.strip_prefix("먼지 ").and_then(|s| s.strip_suffix("개 제거")) {
+        return format!("Remove {inner} dust spot(s)");
+    }
+    if let Some(screen) = line.strip_prefix("모니터: ") {
+        return format!("Monitor: {}", tr_dynamic_line(screen));
+    }
+    if let Some(profile) = line.strip_prefix("적용 프로파일: ") {
+        return format!("Active profile: {}", tr_dynamic_line(profile));
+    }
+    if let Some(os) = line.strip_suffix("가 현재 모니터에 제공한 프로파일입니다.") {
+        return format!("Profile provided by {os} for the current monitor.");
+    }
+    if let Some(os) = line.strip_suffix(" 기본 색상(sRGB)을 사용합니다.") {
+        return format!("Using {os} default colour (sRGB).");
+    }
+    if let Some(path) = line.strip_prefix("원본이 없습니다: ") {
+        return format!("Original file missing: {path}");
+    }
+    if let Some(path) = line.strip_prefix("대상 파일이 이미 있습니다: ") {
+        return format!("Destination file already exists: {path}");
+    }
+    if let Some(err) = line.strip_prefix("휴지통으로 옮기지 못했습니다: ") {
+        return format!("Could not move to Trash: {}", tr_dynamic_line(err));
+    }
+    if let Some(err) = line.strip_prefix("프로파일을 읽을 수 없습니다. ") {
+        return format!("Could not read profile. {}", tr_dynamic_line(err));
+    }
+    if let Some(err) = line.strip_prefix("검토를 불러오지 못했습니다: ") {
+        return format!("Could not load review: {}", tr_dynamic_line(err));
+    }
+    if let Some(table) = line.strip_prefix("이 Lightroom 카탈로그 구조는 지원하지 않습니다: ") {
+        return format!("This Lightroom catalog structure is not supported: {table}");
+    }
+    if let Some(err) = line.strip_prefix("오류: ") {
+        return format!("Error: {}", tr_dynamic_line(err));
+    }
+    if let Some(reason) = line.strip_prefix("대상 렌즈가 달라 프로파일을 적용하지 않았습니다. ") {
+        return format!("Skipped lens profile because the target lens differs. {}", tr_dynamic_line(reason));
+    }
+    if let Some(name) = line.strip_prefix("RAW 기본값: ") {
+        return format!("RAW defaults: {}", tr_dynamic_line(name));
+    }
+    if let Some(iso) = line.strip_prefix("ISO ").and_then(|s| s.strip_suffix(" 디테일·검정 보정")) {
+        return format!("ISO {iso} detail & blacks");
+    }
+    if let Some((prefix, crop)) = line.split_once(" · 센서 배율 ") {
+        return format!("{prefix} · Crop factor {crop}");
+    }
+    if let Some(rest) = line.strip_prefix("처리하지 못했습니다: ") {
+        return format!("Could not process: {}", tr_dynamic_line(rest));
+    }
+    if let Some(rest) = line.strip_prefix("Could not process: ") {
+        return format!("Could not process: {}", tr_dynamic_line(rest));
+    }
+    if line.contains(" · ") {
+        let translated: Vec<String> = line.split(" · ").map(tr_dynamic_line).collect();
+        let joined = translated.join(" · ");
+        if joined != line {
+            return joined;
+        }
+    }
+    exact
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn every_entry_formats_in_both_languages() {
@@ -258,5 +641,37 @@ mod tests {
             let refs: Vec<&str> = values.iter().map(String::as_str).collect();
             assert!(grainy_i18n::format(ko, &refs).is_ok() && grainy_i18n::format(en, &refs).is_ok(), "{ko}");
         }
+    }
+
+    #[test]
+    fn no_duplicate_keys_and_no_hangul_in_english_values() {
+        let mut seen = HashSet::new();
+        let oracle = grainy_i18n::english_table();
+        for (ko, en) in ENGLISH {
+            assert!(seen.insert(*ko), "duplicate key in text::ENGLISH: {ko}");
+            assert!(!contains_hangul(en), "English translation contains Hangul: {ko} -> {en}");
+            if !matches!(*ko, "그림자" | "사진") {
+                assert!(!oracle.contains_key(*ko), "text::ENGLISH should not shadow grainy-i18n key: {ko}");
+            }
+        }
+    }
+
+    #[test]
+    fn tr_dynamic_translates_history_and_display_in_english() {
+        let prev = grainy_i18n::language();
+        grainy_i18n::set_language(Language::English);
+        for sample in [
+            "보정 변경 이전",
+            "Lightroom 상태 · 이름 없는 상태",
+            "먼지 4개 제거 이전",
+            "모니터: 기본 화면\n적용 프로파일: sRGB\nWindows 기본 색상(sRGB)을 사용합니다.",
+            "50mm · f/2.8 · 센서 배율 1.0",
+            "왜곡 · 색수차 · 주변광량",
+            "카메라를 선택해 주세요.",
+        ] {
+            let out = tr_dynamic(sample);
+            assert!(!contains_hangul(&out), "still contains Hangul: {sample} -> {out}");
+        }
+        grainy_i18n::set_language(prev);
     }
 }

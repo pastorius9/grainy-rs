@@ -280,7 +280,8 @@ fn status_bar(ui: &mut Ui, cx: &mut AppContext) {
     ui.horizontal(|ui| {
         ui.set_min_height(31.0);
         let text = cx.jobs.status().unwrap_or_else(|| cx.status.clone());
-        crate::widgets::label(ui, &text, t::STATUS_TEXT, 11.0);
+        let shown = crate::text::tr_dynamic(&text);
+        crate::widgets::label(ui, &shown, t::STATUS_TEXT, 11.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             crate::display::status_button(ui, cx);
             cx.import_cancel_button(ui);

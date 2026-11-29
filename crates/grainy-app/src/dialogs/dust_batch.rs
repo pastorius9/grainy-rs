@@ -671,12 +671,12 @@ impl DustBatch {
         let path = entry["record"]["path"].as_str().unwrap_or_default();
         let name = Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let state = entry["state"].as_str().unwrap_or("");
-        let title = STATES.iter().find(|(k, _)| *k == state).map_or("", |(_, t)| *t);
+        let title = tr(STATES.iter().find(|(k, _)| *k == state).map_or("", |(_, t)| *t));
         let result = &entry["result"];
         let found = if result.is_object() {
             let total = thousands(result["total"].as_u64().unwrap_or(0) as usize);
             if result["truncated"].as_bool().unwrap_or(false) {
-                format!("{total} · 일부 표시")
+                tr_with("{0} · 일부 표시", &[&total])
             } else {
                 total
             }
@@ -688,7 +688,8 @@ impl DustBatch {
         } else {
             entry["operation"]["spots"].as_array().map_or(0, Vec::len).to_string()
         };
-        [name, title.into(), found, chosen, path.into(), entry["error"].as_str().unwrap_or("").into()]
+        let error = crate::text::tr_dynamic(entry["error"].as_str().unwrap_or(""));
+        [name, title, found, chosen, path.into(), error]
     }
 
     /// The colour of row `index`'s state.
@@ -737,10 +738,10 @@ impl DustBatch {
         let parts: Vec<String> = STATES
             .iter()
             .filter(|(k, _)| self.count(k) > 0)
-            .map(|(k, title)| format!("{title} {}장", thousands(self.count(k))))
+            .map(|(k, title)| tr_with("{0} {1}장", &[&tr(title), &thousands(self.count(k))]))
             .collect();
         if parts.is_empty() {
-            "대상 사진이 없습니다.".into()
+            tr("대상 사진이 없습니다.")
         } else {
             parts.join(" · ")
         }
@@ -1156,7 +1157,9 @@ pub fn load_work(shared: &Shared, cx: &mut AppContext, ident: &str) {
             match result {
                 Ok(Some(loaded)) if !b.cancel.load(Ordering::Relaxed) => b.show_work(cx, ident, loaded),
                 Ok(_) => b.load_stopped(cx, tr("불러오기를 중단했습니다. 기존 작업은 유지됩니다.")),
-                Err(error) => b.load_stopped(cx, format!("검토를 불러오지 못했습니다: {error}")),
+                Err(error) => {
+                    b.load_stopped(cx, tr_with("검토를 불러오지 못했습니다: {0}", &[&crate::text::tr_dynamic(&error)]))
+                }
             }
         },
     );
