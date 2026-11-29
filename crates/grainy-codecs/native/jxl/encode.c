@@ -21,8 +21,15 @@ int grainy_jxl_encode(const void *pixels, size_t len, uint32_t width, uint32_t h
     info.ysize = height;
     info.bits_per_sample = bits;
     info.uses_original_profile = distance == 0;
-    if (JxlEncoderSetBasicInfo(enc, &info) != JXL_ENC_SUCCESS ||
-        JxlEncoderSetICCProfile(enc, icc, icc_len) != JXL_ENC_SUCCESS) goto done;
+    if (JxlEncoderSetBasicInfo(enc, &info) != JXL_ENC_SUCCESS) goto done;
+    if (icc_len) {
+        if (JxlEncoderSetICCProfile(enc, icc, icc_len) != JXL_ENC_SUCCESS) goto done;
+    } else {
+        JxlColorEncoding color;
+        JxlColorEncodingSetToSRGB(&color, JXL_FALSE);
+        color.rendering_intent = JXL_RENDERING_INTENT_RELATIVE;
+        if (JxlEncoderSetColorEncoding(enc, &color) != JXL_ENC_SUCCESS) goto done;
+    }
     if (exif_len || xmp_len) {
         if (JxlEncoderUseBoxes(enc) != JXL_ENC_SUCCESS) goto done;
         if (exif_len && JxlEncoderAddBox(enc, "Exif", exif, exif_len, JXL_FALSE) != JXL_ENC_SUCCESS) goto done;

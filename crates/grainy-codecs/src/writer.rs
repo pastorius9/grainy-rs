@@ -60,6 +60,9 @@ pub struct ExportOptions {
     pub jxl_lossless: bool,
     /// Use eight-bit samples for JPEG XL (sixteen by default).
     pub jxl_8bit: bool,
+    /// Use the standard sRGB declaration from the original 16-bit lossless exporter.
+    /// Leave false when the caller supplies a specific ICC profile to embed.
+    pub jxl_standard_srgb: bool,
 }
 impl Default for ExportOptions {
     fn default() -> Self {
@@ -77,6 +80,7 @@ impl Default for ExportOptions {
             hdr_enabled: false,
             jxl_lossless: false,
             jxl_8bit: false,
+            jxl_standard_srgb: false,
         }
     }
 }
@@ -425,7 +429,9 @@ pub fn export_image(
     } else {
         &options.color_space
     };
-    let icc = if options.format == ExportFormat::AvifHdr {
+    let icc = if options.format == ExportFormat::AvifHdr
+        || (options.format == ExportFormat::JpegXl && options.jxl_standard_srgb)
+    {
         Vec::new()
     } else {
         cms.profile_bytes(&Profile::Named(name.into()))?

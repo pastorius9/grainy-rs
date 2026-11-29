@@ -54,6 +54,9 @@ pub(crate) fn encode(
     } else {
         (crate::pixels::direct_quantize16_ne_bytes(image), 16)
     };
+    if icc.is_empty() && !options.jxl_standard_srgb {
+        return Err(codec("missing JPEG XL colour profile"));
+    }
     let mut out = Vec::new();
     // All pointers borrow live, correctly sized buffers for this synchronous call.
     let status = unsafe {

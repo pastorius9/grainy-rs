@@ -662,6 +662,7 @@ where
         hdr_enabled: s.bool("hdr"),
         jxl_lossless: request.jxl_lossless,
         jxl_8bit: request.jxl_8bit,
+        jxl_standard_srgb: request.jxl_lossless && !request.jxl_8bit,
     };
     Ok(grainy_codecs::export_image(&developed, source_path, output_path, &options, &cms)?)
 }

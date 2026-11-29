@@ -558,3 +558,23 @@ fn jxl_quality_depth_and_metadata_round_trip() {
         }
     }
 }
+
+#[test]
+fn legacy_lossless_jxl_declares_standard_srgb() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("legacy.jxl");
+    let options = ExportOptions {
+        format: ExportFormat::JpegXl,
+        jxl_lossless: true,
+        jxl_standard_srgb: true,
+        ..Default::default()
+    };
+    let image = Image::from_elem((8, 8, 3), 0.5);
+    export_image(&image, root().join("metadata_jpg/input.jpg"), &path, &options, &Cms::default()).unwrap();
+    let decoded = jxl_oxide::JxlImage::builder().open(&path).unwrap();
+    assert!(decoded.original_icc().is_none());
+    assert!(decoded.image_header().metadata.colour_encoding.is_srgb());
+    let encoding = &decoded.image_header().metadata.colour_encoding;
+    assert!(matches!(encoding, jxl_oxide::color::ColourEncoding::Enum(fields)
+        if fields.rendering_intent == jxl_oxide::RenderingIntent::Relative));
+}
