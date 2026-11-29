@@ -1,5 +1,5 @@
 //! Offline, windowless library benchmark. Run the release example with the ten-RAW sample folder
-//! and optionally "photos", "import", "menu-import", "import-lanes" or "grid", followed by the number of runs (default 3).
+//! and optionally "photos", "photos-cold", "verify-auto", "import", "menu-import", "import-lanes" or "grid", followed by the number of runs (default 3).
 //! The "packet-reads" mode compares nine warm reads of the same 40 validated packets per strategy.
 //! Input files are only copied. All catalogues and settings
 //! are disposable. The MCP calls use the application's host and job queue without an HTTP server.
@@ -144,6 +144,21 @@ fn thumbnails(files: &[PathBuf], cache: Option<&Path>) -> String {
     format!("{:x}", digest.finalize())
 }
 
+fn private_import_folder(source: &Path, dest: &Path) {
+    for entry in fs::read_dir(source).unwrap() {
+        let group = entry.unwrap();
+        let target = dest.join(group.file_name());
+        fs::create_dir_all(&target).unwrap();
+        for file in fs::read_dir(group.path()).unwrap() {
+            let file = file.unwrap();
+            let path = target.join(file.file_name());
+            if fs::hard_link(file.path(), &path).is_err() {
+                fs::copy(file.path(), path).unwrap();
+            }
+        }
+    }
+}
+
 fn menu_import(root: &Path, photo_dir: &Path, r: &mut Results) -> String {
     let dir = root.join("menu-library");
     let mut cx = app(document(&dir));
@@ -166,7 +181,22 @@ fn menu_import(root: &Path, photo_dir: &Path, r: &mut Results) -> String {
 }
 
 fn photo_run(root: &Path, inputs: &[PathBuf], photo_dir: &Path, r: &mut Results, mode: &str) {
-    let menu_hash = menu_import(root, photo_dir, r);
+    if mode == "photos-cold" {
+        let seed = Catalog::new(root.join("auto-settings")).unwrap();
+        let mut rows = Vec::new();
+        let mut ids = Vec::new();
+        for path in inputs {
+            let (_, info, settings) = grainy_app::document::catalog::import::preview(path, &[]).unwrap();
+            let id = seed.add(path.to_str().unwrap(), settings.as_ref(), Some(&info), false).unwrap();
+            ids.push(id);
+            rows.push(seed.photo(id).unwrap().unwrap());
+        }
+        run_autos(root, &rows, &ids, r, mode);
+        return;
+    }
+    let menu_sources = root.join("menu-sources");
+    private_import_folder(photo_dir, &menu_sources);
+    let menu_hash = menu_import(root, &menu_sources, r);
     if mode == "packet-reads" {
         packet_reads::measure(&root.join("menu-library"), r);
         return;
@@ -174,6 +204,11 @@ fn photo_run(root: &Path, inputs: &[PathBuf], photo_dir: &Path, r: &mut Results,
     if mode == "menu-import" {
         return;
     }
+    let mcp_sources = root.join("mcp-sources");
+    private_import_folder(photo_dir, &mcp_sources);
+    let inputs: Vec<_> = inputs.iter().map(|p| mcp_sources.join(p.strip_prefix(photo_dir).unwrap())).collect();
+    let inputs = inputs.as_slice();
+    let photo_dir = mcp_sources.as_path();
     let dir = root.join("library");
     let mut cx = app(document(&dir));
     let start = Instant::now();
@@ -197,6 +232,12 @@ fn photo_run(root: &Path, inputs: &[PathBuf], photo_dir: &Path, r: &mut Results,
         return;
     }
 
+    if mode == "verify-auto" {
+        let developed = thumbnails(inputs, Some(&dir));
+        println!(
+            "ten imported-default texture hash {developed}; ten neutral/embedded-eligible texture hash {embedded}"
+        );
+    }
     let db = Catalog::open_live_reader(&dir).unwrap();
     let ids: Vec<i64> = (1..=10).collect();
     let rows: Vec<_> = ids.iter().map(|&id| db.photo(id).unwrap().unwrap()).collect();
@@ -219,15 +260,56 @@ fn photo_run(root: &Path, inputs: &[PathBuf], photo_dir: &Path, r: &mut Results,
         let image = blocks.iter().find(|v| v["type"] == "image").unwrap();
         println!("sha256 {metric} {:x}", Sha256::digest(image["data"].as_str().unwrap()));
     }
+    run_autos(root, &rows, &ids, r, mode);
+}
+
+fn run_autos(root: &Path, rows: &[Value], ids: &[i64], r: &mut Results, mode: &str) {
+    let sources: Vec<PathBuf> = rows.iter().map(|row| row["path"].as_str().unwrap().into()).collect();
+    if mode == "verify-auto" {
+        for (row, path) in rows.iter().zip(&sources) {
+            let settings = grainy_core::Settings(row["settings"].as_object().unwrap().clone());
+            let expected = grainy_engine::files::load_photo(path, Some(720), &settings).unwrap().photo;
+            let actual = grainy_engine::files::library::auto_source(path, &settings).unwrap();
+            assert_eq!(actual.pixels().dim(), expected.pixels().dim());
+            assert!(actual.pixels().iter().zip(expected.pixels()).all(|(a, b)| a.to_bits() == b.to_bits()));
+            use grainy_engine::files::Photo;
+            match (actual, expected) {
+                (Photo::Camera(a), Photo::Camera(b)) => {
+                    assert_eq!(
+                        serde_json::to_value(a.raw_info()).unwrap(),
+                        serde_json::to_value(b.raw_info()).unwrap()
+                    );
+                }
+                (Photo::Linear(_), Photo::Linear(_)) => (),
+                _ => panic!("analysis source kind differs"),
+            }
+        }
+        println!("verified 10 original 720px RAW sources, including calibration and every float bit");
+    }
     for (tool, metric) in
         [("auto_tone", "mcp-tone-10"), ("workflow.auto_color", "app-color-10"), ("workflow.auto_tone", "app-tone-10")]
     {
         // A new catalogue per action keeps all ten RAWs at their genuine import settings.
+        let mut sources = sources.clone();
+        if mode == "photos-cold" {
+            // Each timed command receives originals that no cached action has opened.
+            let cold = root.join(format!("cold-{metric}"));
+            fs::create_dir(&cold).unwrap();
+            for path in &mut sources {
+                let copy = cold.join(path.file_name().unwrap());
+                fs::copy(&*path, &copy).unwrap();
+                *path = copy;
+            }
+        }
         let target = root.join(metric);
         let cat = Catalog::new(&target).unwrap();
-        for row in &rows {
+        for (row, path) in rows.iter().zip(&sources) {
             let settings = grainy_core::Settings(row["settings"].as_object().unwrap().clone());
-            cat.add(row["path"].as_str().unwrap(), Some(&settings), Some(&row["info"]), false).unwrap();
+            let mut info = row["info"].clone();
+            if mode == "photos-cold" {
+                info["file_fingerprint"] = grainy_catalog::preview::signature(path).unwrap();
+            }
+            cat.add(path.to_str().unwrap(), Some(&settings), Some(&info), false).unwrap();
         }
         let mut action = app(document(&target));
         action.document_mut().select_all();
@@ -556,8 +638,20 @@ fn main() {
     let mode = std::env::args().nth(2).unwrap_or_else(|| "all".into());
     assert!(matches!(
         mode.as_str(),
-        "all" | "photos" | "import" | "menu-import" | "import-lanes" | "packet-reads" | "grid"
+        "all"
+            | "photos"
+            | "photos-cold"
+            | "verify-auto"
+            | "import"
+            | "menu-import"
+            | "import-lanes"
+            | "packet-reads"
+            | "grid"
     ));
+    if mode == "verify-auto" {
+        // The stage log records which compared inputs actually came from the import cache.
+        std::env::set_var("GRAINY_TIMING", "1");
+    }
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     let home = root.join("private");
@@ -577,7 +671,7 @@ fn main() {
     assert_eq!(files.len(), 10);
     let photos = root.join("photos");
     let mut first = Vec::new();
-    let sets = if mode == "grid" { 1 } else { 4 };
+    let sets = if matches!(mode.as_str(), "grid" | "photos-cold") { 1 } else { 4 };
     for set in 0..sets {
         let dir = photos.join(set.to_string());
         fs::create_dir_all(&dir).unwrap();

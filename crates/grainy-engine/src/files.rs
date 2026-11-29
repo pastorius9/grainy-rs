@@ -15,6 +15,8 @@
 mod full_preview;
 pub use full_preview::load_full_preview;
 
+pub mod library;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

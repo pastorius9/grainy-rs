@@ -328,7 +328,11 @@ impl AutoSource for Engine {
     type Value = AutoValue;
 
     fn load(&mut self, record: &Value, path: &Path) -> Result<Photo, Failure> {
-        let loaded = load_photo(path, Some(720), &settings_of(record)).map_err(|e| files_failure(&e))?;
+        let settings = settings_of(record);
+        if matches!(self.kind, AutoKind::Tone | AutoKind::Color) {
+            return grainy_engine::files::library::auto_source(path, &settings).map_err(|e| files_failure(&e));
+        }
+        let loaded = load_photo(path, Some(720), &settings).map_err(|e| files_failure(&e))?;
         Ok(loaded.photo)
     }
 

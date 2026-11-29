@@ -1373,7 +1373,7 @@ pub mod import {
             info.insert("linear_raw".into(), Value::Bool(grainy_raw::raw_defaults::linear_raw(path)));
             let (settings, notes) =
                 grainy_raw::raw_defaults::resolve(&Value::Object(info), rules, Some(path), None).map_err(err)?;
-            let loaded = grainy_engine::files::load_photo(path, Some(240), &settings).map_err(err)?;
+            let loaded = grainy_engine::files::library::import_source(path, &settings).map_err(err)?;
             let mut metadata = loaded.metadata;
             if !notes.is_empty() {
                 metadata.insert("raw_default_applied".into(), json!(notes));
