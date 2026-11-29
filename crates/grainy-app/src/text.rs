@@ -5,7 +5,7 @@
 use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
-pub const ENGLISH: [(&str, &str); 122] = [
+pub const ENGLISH: [(&str, &str); 123] = [
     ("DNG 내장 게인 맵","Embedded DNG gain map"),
     ("크리에이티브 프로파일", "Creative profiles"),
     ("프로파일 추가…", "Add profile…"),
