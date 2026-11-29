@@ -81,6 +81,7 @@ struct Wanted {
     photo: u64,
     version: u64,
     before: bool,
+    preset_hover: u64,
     resolution: Resolution,
     crop: grainy_engine::Crop,
     /// The monitor profile's revision (`display_color.main.revision`): a new profile makes the picture again.
@@ -1019,13 +1020,15 @@ impl AppContext {
     pub(crate) fn request_preview(&mut self) {
         let crop = crate::tools::crop::preview_crop(self);
         let Some(photo) = self.doc.current() else { return };
-        let resolution = self.resolution();
+        let hover = crate::commands::presets::preview(self);
+        let resolution = if hover.is_some() { Resolution::Fit } else { self.resolution() };
         let tile = self.tile_need.filter(|_| resolution == Resolution::Full);
         let mut wanted = Wanted {
             crop,
             photo: photo.id,
             version: self.doc.edit().version(),
             before: self.before,
+            preset_hover: hover.map_or(0, |(id, _)| id),
             resolution,
             display: crate::display::revision(self),
             hdr: crate::hdr::revision(self),
@@ -1051,9 +1054,15 @@ impl AppContext {
             return;
         }
         let path = photo.path.clone();
+        let settings = if let Some((_, settings)) = hover {
+            settings.clone()
+        } else if self.before {
+            before_settings(self.settings())
+        } else {
+            self.settings().clone()
+        };
         self.wanted = Some(wanted);
         self.requests += 1;
-        let settings = if self.before { before_settings(self.settings()) } else { self.settings().clone() };
         let job =
             PreviewJob { id: self.requests, photo: wanted.photo, path, settings, resolution: wanted.resolution, crop };
         self.renderer.set_view_size(wanted.view);
@@ -1307,6 +1316,7 @@ fn tiles_require_a_whole_image_with_matching_edits() {
     let base = Wanted {
         photo: 1,
         version: 2,
+        preset_hover: 0,
         before: false,
         resolution: Resolution::Fit,
         crop: grainy_engine::Crop::Cropped,

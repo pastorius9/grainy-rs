@@ -88,6 +88,7 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
     presets::ensure_loaded(cx);
     let mut clicked = None;
     let mut chosen = None;
+    let mut hovered = None;
     {
         let state = cx.state::<PresetState>();
         let rows = rows(state);
@@ -125,6 +126,9 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
                     Some(tip) => response.on_hover_text(tip),
                     None => response,
                 };
+                if response.hovered() && !selected && !matches!(row, Row::Folder { .. }) {
+                    hovered = Some(row.key());
+                }
                 if response.clicked() {
                     clicked = Some(match row {
                         Row::Folder { key, .. } => Click::Folder(key.clone()),
@@ -137,6 +141,10 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
             }
         });
     }
+    if clicked.is_some() {
+        hovered = None;
+    }
+    presets::hover(cx, hovered.as_deref());
     if chosen.is_some() {
         cx.state::<PresetState>().selected = chosen;
     }
@@ -150,6 +158,12 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
         Some(Click::Film(id)) => presets::film(cx, &id),
         Some(Click::Preset(name)) => presets::apply(cx, &name),
         None => {}
+    }
+    if let Some(mut amount) = presets::amount(cx) {
+        let slider = ui.add(egui::Slider::new(&mut amount, 0.0..=200.0).suffix("%").text(tr("강도")));
+        if slider.changed() || slider.drag_stopped() {
+            presets::change_amount(cx, amount, !slider.dragged());
+        }
     }
     if Button::new(&tr("현재 보정을 프리셋으로 저장")).width(width).show(ui).clicked() {
         cx.run("presets.save");

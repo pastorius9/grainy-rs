@@ -370,6 +370,26 @@ fn main() {
     let path = Path::new(args.first().expect("RAW file"));
     let profile = Profile::from_bytes(std::fs::read(args.get(1).expect("monitor ICC")).expect("read ICC"));
     let group = args.get(2).and_then(|s| s.to_str()).unwrap_or("all");
+    if group == "preset-hover" {
+        let (mut cx, wake) = context(path, true, Some(&profile));
+        let (_, _, settings) = grainy_app::document::catalog::import::preview(path, &[]).expect("import preview");
+        let settings = settings.expect("RAW import defaults");
+        cx.edit_state_mut().replace(settings.clone(), "Import");
+        cx.set_foldout("presets", true);
+        shown(&mut cx, &wake);
+        let mut samples = Vec::new();
+        for name in ["Soft daylight", "Amber film", "Crisp landscape"] {
+            let start = Instant::now();
+            grainy_app::commands::presets::hover(&mut cx, Some(&format!("preset:{name}")));
+            shown(&mut cx, &wake);
+            samples.push(elapsed(start));
+            assert_eq!(cx.settings(), &settings);
+        }
+        grainy_app::commands::presets::hover(&mut cx, None);
+        shown(&mut cx, &wake);
+        report("preset hover to texture", samples);
+        return;
+    }
     if group == "worker-case" {
         let gpu = args.get(3).is_some_and(|v| v == "on");
         let icc = args.get(4).is_some_and(|v| v == "icc");
