@@ -19,6 +19,14 @@ pub const UNDO_LIMIT: usize = 80;
 
 /// Python's `==` on JSON values: numbers compare by value (`0 == 0.0`), booleans equal 0 and 1.
 pub fn py_eq(a: &Value, b: &Value) -> bool {
+    py_eq_depth(a, b, 0)
+}
+
+fn py_eq_depth(a: &Value, b: &Value, depth: usize) -> bool {
+    const MAX_EQ_DEPTH: usize = 128;
+    if depth >= MAX_EQ_DEPTH {
+        return false;
+    }
     fn number(v: &Value) -> Option<f64> {
         match v {
             Value::Number(n) => n.as_f64(),
@@ -27,9 +35,11 @@ pub fn py_eq(a: &Value, b: &Value) -> bool {
         }
     }
     match (a, b) {
-        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| py_eq(p, q)),
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| py_eq_depth(p, q, depth + 1))
+        }
         (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| py_eq(v, w)))
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| py_eq_depth(v, w, depth + 1)))
         }
         _ => match (number(a), number(b)) {
             (Some(x), Some(y)) => x == y,

@@ -70,17 +70,31 @@ impl Spin {
 
     /// `setValue`: rounded to the decimals, then bounded by the range.
     pub fn set_value(&mut self, value: f64) {
-        if value.is_nan() {
+        if !value.is_finite() {
             return;
         }
-        self.value = self.round(value).clamp(self.low, self.high);
+        let (lo, hi) = if self.low <= self.high { (self.low, self.high) } else { (self.high, self.low) };
+        if !lo.is_finite() || !hi.is_finite() {
+            return;
+        }
+        self.value = self.round(value).clamp(lo, hi);
     }
 
     /// `setRange`: the limits are rounded as values are; the value moves into the range.
     pub fn set_range(&mut self, low: f64, high: f64) {
-        self.low = self.round(low);
-        self.high = self.round(high);
-        self.value = self.value.clamp(self.low, self.high);
+        if !low.is_finite() || !high.is_finite() {
+            return;
+        }
+        let rlow = self.round(low);
+        let rhigh = self.round(high);
+        let (lo, hi) = if rlow <= rhigh { (rlow, rhigh) } else { (rhigh, rlow) };
+        self.low = lo;
+        self.high = hi;
+        if self.value.is_finite() {
+            self.value = self.value.clamp(self.low, self.high);
+        } else {
+            self.value = self.low;
+        }
     }
 }
 

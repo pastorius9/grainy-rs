@@ -579,10 +579,22 @@ impl LibraryLock {
 // to its document, so switching away releases it just like a library opened from the menu.
 static STARTUP_LOCK: Mutex<Option<(std::path::PathBuf, LibraryLock)>> = Mutex::new(None);
 
+fn same_folder(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 pub(crate) fn document_lock(folder: &Path) -> Result<LibraryLock, String> {
     let mut pending = STARTUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if pending.as_ref().is_some_and(|(path, _)| path == folder) {
-        return Ok(pending.take().unwrap().1);
+    if pending.as_ref().is_some_and(|(path, _)| same_folder(path, folder)) {
+        if let Some((_, lock)) = pending.take() {
+            return Ok(lock);
+        }
     }
     LibraryLock::acquire(folder)
 }

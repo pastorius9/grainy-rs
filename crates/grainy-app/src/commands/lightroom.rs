@@ -387,7 +387,10 @@ pub fn answer_review(cx: &mut AppContext, import: bool, convert: bool) {
         release(cx);
         return;
     }
-    let Some(shared) = cx.state::<LightroomState>().shared.clone() else { return };
+    let Some(shared) = cx.state::<LightroomState>().shared.clone() else {
+        release(cx);
+        return;
+    };
     let Some(directory) = cx.doc.library_folder() else {
         release(cx);
         return;

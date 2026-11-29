@@ -174,6 +174,11 @@ fn confirm(cx: &mut AppContext, prepared: Prepared, current: i64) {
 /// snapshot), its thumbnails and its camera profiles. Nothing outside that folder is written. `cancelled` is asked
 /// between files.
 pub fn prepare(source: &Path, data: &Path, library: &Path, cancelled: &dyn Fn() -> bool) -> Result<Prepared, String> {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(source), std::fs::canonicalize(library)) {
+        if a == b {
+            return Err("현재 열려 있는 라이브러리와 같은 폴더입니다.".into());
+        }
+    }
     let (snapshot, catalog) = snapshot_catalog(source, &data.join("python import")).map_err(|message| {
         if message.contains("changed while") || message.contains("rollback journal") {
             "파이썬 Grainy가 라이브러리를 쓰는 중입니다. 파이썬 Grainy를 닫고 다시 시도하세요.".to_owned()
@@ -185,27 +190,39 @@ pub fn prepare(source: &Path, data: &Path, library: &Path, cancelled: &dyn Fn() 
         &catalog,
         grainy_catalog::rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .and_then(|db| db.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0)))
+    .and_then(|db| {
+        db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")?;
+        db.query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))
+    })
     .map_err(|_| "파이썬 Grainy 라이브러리를 읽지 못했습니다.".to_owned())?;
     let stage = snapshot.path().join("stage");
     let previews = stage.join("previews");
     let source_previews = source.join("previews");
-    if source_previews.try_exists().map_err(|e| e.to_string())? {
-        let entries = std::fs::read_dir(source_previews).map_err(|e| e.to_string())?;
-        std::fs::create_dir_all(&previews).map_err(|e| e.to_string())?;
-        for entry in entries {
-            if cancelled() {
-                return Err("cancelled".into());
+    match std::fs::symlink_metadata(&source_previews) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("파이썬 Grainy 미리보기 폴더를 읽지 못했습니다.".into());
             }
-            let entry = entry.map_err(|e| e.to_string())?;
-            let p = entry.path();
-            if entry.file_type().map_err(|e| e.to_string())?.is_file()
-                && p.extension().is_some_and(|x| x == "npz")
-                && p.file_stem().and_then(|x| x.to_str()).and_then(|x| x.parse::<i64>().ok()).is_some()
-            {
-                std::fs::copy(&p, previews.join(entry.file_name())).map_err(|e| e.to_string())?;
+            let entries = std::fs::read_dir(&source_previews).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&previews).map_err(|e| e.to_string())?;
+            for entry in entries {
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                let entry = entry.map_err(|e| e.to_string())?;
+                let p = entry.path();
+                let kind = entry.file_type().map_err(|e| e.to_string())?;
+                if kind.is_file()
+                    && !kind.is_symlink()
+                    && p.extension().is_some_and(|x| x == "npz")
+                    && p.file_stem().and_then(|x| x.to_str()).and_then(|x| x.parse::<i64>().ok()).is_some_and(|id| id > 0)
+                {
+                    std::fs::copy(&p, previews.join(entry.file_name())).map_err(|e| e.to_string())?;
+                }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
     }
     let thumbnails = stage.join("thumbnails");
     std::fs::create_dir_all(&thumbnails).map_err(|e| e.to_string())?;
@@ -246,6 +263,35 @@ fn copy_tree(
     thumbnails_only: bool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<usize, String> {
+    let mut remaining = 500_000usize;
+    copy_tree_bounded(from, to, deep, thumbnails_only, cancelled, 0, &mut remaining)
+}
+
+fn copy_tree_bounded(
+    from: &Path,
+    to: &Path,
+    deep: bool,
+    thumbnails_only: bool,
+    cancelled: &dyn Fn() -> bool,
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<usize, String> {
+    const MAX_TREE_DEPTH: usize = 64;
+    if depth > MAX_TREE_DEPTH {
+        return Ok(0);
+    }
+    match std::fs::symlink_metadata(from) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if depth == 0 {
+                return Err("소스 폴더가 심볼릭 링크입니다.".into());
+            }
+            return Ok(0);
+        }
+        Ok(meta) if !meta.is_dir() => return Err("소스 폴더가 디렉터리가 아닙니다.".into()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e.to_string()),
+    }
     let entries = match std::fs::read_dir(from) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -258,11 +304,18 @@ fn copy_tree(
         if cancelled() {
             return Err("cancelled".into());
         }
+        if *remaining == 0 {
+            return Err("가져올 파일 수가 지원 한도를 넘었습니다.".into());
+        }
+        *remaining -= 1;
         let kind = entry.file_type().map_err(|e| e.to_string())?;
+        if kind.is_symlink() {
+            continue;
+        }
         let name = entry.file_name();
         let target = to.join(&name);
         if kind.is_dir() && deep {
-            copied += copy_tree(&entry.path(), &target, deep, thumbnails_only, cancelled)?;
+            copied += copy_tree_bounded(&entry.path(), &target, deep, thumbnails_only, cancelled, depth + 1, remaining)?;
         } else if kind.is_file() {
             let wanted = !thumbnails_only
                 || Path::new(&name)
@@ -274,7 +327,7 @@ fn copy_tree(
             let repair = !thumbnails_only
                 && target.is_file()
                 && truncated_copy(&entry.path(), &target).map_err(|e| e.to_string())?;
-            if wanted && (!target.exists() || repair) {
+            if wanted && (std::fs::symlink_metadata(&target).is_err() || repair) {
                 publish_copy(&entry.path(), &target).map_err(|e| e.to_string())?;
                 copied += 1;
             }
@@ -297,7 +350,11 @@ fn truncated_copy(source: &Path, target: &Path) -> std::io::Result<bool> {
         if n == 0 {
             return Ok(true);
         }
-        src.read_exact(&mut b[..n])?;
+        match src.read_exact(&mut b[..n]) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
         if a[..n] != b[..n] {
             return Ok(false);
         }
@@ -307,7 +364,8 @@ fn truncated_copy(source: &Path, target: &Path) -> std::io::Result<bool> {
 /// Publish through a new inode on the destination volume, even when the old name
 /// is a hard link to an original photo.
 fn publish_copy(source: &Path, target: &Path) -> std::io::Result<()> {
-    let mut staged = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     std::io::copy(&mut std::fs::File::open(source)?, staged.as_file_mut())?;
     staged.as_file().sync_all()?;
     staged.persist(target).map_err(|e| e.error)?;
@@ -327,13 +385,29 @@ fn place_thumbnails(staged: &Path, folder: &Path) -> Result<(), String> {
 }
 
 fn restore_caches(library: &Path, backup: &Path) -> std::io::Result<()> {
+    let mut first_error: Option<std::io::Error> = None;
     for name in ["previews", "thumbnails"] {
         let saved = backup.join(name);
-        if saved.try_exists()? {
-            std::fs::rename(saved, library.join(name))?;
+        match saved.try_exists() {
+            Ok(true) => {
+                if let Err(err) = std::fs::rename(&saved, library.join(name)) {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
         }
     }
-    Ok(())
+    match first_error {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn detach_caches(library: &Path) -> Result<PathBuf, String> {

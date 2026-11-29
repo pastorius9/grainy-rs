@@ -296,8 +296,8 @@ pub fn snapshot_catalog(folder: &Path, scratch: &Path) -> Result<(tempfile::Temp
     let listing = snapshot.path().join(db);
     // Recover committed WAL frames in the copy and leave a self-contained read-only database.
     let copied = rusqlite::Connection::open(&listing).map_err(err)?;
-    copied.execute_batch("PRAGMA journal_mode=DELETE").map_err(err)?;
-    drop(copied);
+    copied.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=DELETE").map_err(err)?;
+    copied.close().map_err(|(_, e)| err(e))?;
     Ok((snapshot, listing))
 }
 

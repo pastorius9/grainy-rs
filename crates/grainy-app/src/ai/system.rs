@@ -155,6 +155,7 @@ fn kill_tree(pid: u32) {
 
 struct HostPiped {
     child: std::process::Child,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
     stopper: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -166,7 +167,10 @@ impl Piped for HostPiped {
         self.child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>)
     }
     fn wait(&mut self) -> std::io::Result<i32> {
-        Ok(self.child.wait()?.code().unwrap_or(-1))
+        let result = self.child.wait();
+        // Once the child is reaped its PID may be reused by an unrelated process; disarm stopper.
+        self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(result?.code().unwrap_or(-1))
     }
     fn stopper(&self) -> Arc<dyn Fn() + Send + Sync> {
         self.stopper.clone()
@@ -253,12 +257,13 @@ impl System for HostSystem {
         let child = command.spawn()?;
         let pid = child.id();
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped_for_stopper = Arc::clone(&stopped);
         let stopper: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if !stopped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            if !stopped_for_stopper.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 kill_tree(pid);
             }
         });
-        Ok(Box::new(HostPiped { child, stopper }))
+        Ok(Box::new(HostPiped { child, stopped, stopper }))
     }
 
     fn console(&self, launch: &Launch, done: Option<PathBuf>) -> std::io::Result<Box<dyn Console>> {

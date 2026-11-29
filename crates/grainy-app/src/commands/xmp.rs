@@ -70,6 +70,9 @@ pub fn rows_of(catalog: &Catalog, ids: &[i64]) -> Result<Vec<Value>, String> {
 pub fn write_sidecars(rows: &[Value]) -> Result<Vec<PathBuf>, String> {
     let mut written = Vec::new();
     for row in rows {
+        if row["path"].as_str().map(str::trim).unwrap_or("").is_empty() {
+            return Err("사진 경로가 비어 있습니다.".into());
+        }
         let path = sidecar_path(row);
         crate::paths::writable(&path).map_err(|e| e.to_string())?;
         xmp::write_sidecar(row, &path).map_err(|e| e.to_string())?;
@@ -159,6 +162,9 @@ fn commit(cx: &mut AppContext) {
 
 /// XMP 저장: a sidecar for each selected photo.
 fn write(cx: &mut AppContext, _: &Invocation) {
+    if cx.jobs.running("xmp_write") {
+        return;
+    }
     commit(cx);
     let ids = selected_ids(cx);
     let Some(catalog) = cx.doc.metadata_catalog() else { return };

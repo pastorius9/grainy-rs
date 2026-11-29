@@ -127,6 +127,10 @@ fn validate_options(r: &Request) -> Result<(), BuildError> {
     if r.model.starts_with('-') || r.session_id.starts_with('-') {
         return Err(BuildError::Value(crate::text::tr("모델 이름과 세션 ID는 하이픈으로 시작할 수 없습니다.")));
     }
+    let bad = |s: &str| s.chars().count() > 512 || s.chars().any(|c| matches!(c, '\0' | '\r' | '\n'));
+    if bad(&r.model) || bad(&r.session_id) {
+        return Err(BuildError::Value(crate::text::tr("모델 이름 또는 세션 ID가 올바르지 않습니다.")));
+    }
     Ok(())
 }
 
@@ -224,8 +228,16 @@ pub const CODEX_DISABLED: [&str; 38] = [
 pub fn codex_catalog(r: &Request, sys: &dyn System) -> Result<PathBuf, BuildError> {
     let home = sys.var("CODEX_HOME").filter(|h| !h.is_empty()).map_or_else(|| sys.home().join(".codex"), PathBuf::from);
     let cache = home.join("models_cache.json");
-    let cached: Option<Value> =
-        std::fs::read(&cache).ok().and_then(|b| String::from_utf8(b).ok()).and_then(|t| serde_json::from_str(&t).ok());
+    let cached: Option<Value> = std::fs::File::open(&cache)
+        .ok()
+        .and_then(|file| {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+            (bytes.len() <= 4 * 1024 * 1024).then_some(bytes)
+        })
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| serde_json::from_str(&t).ok());
     let mut models: Vec<Value> = match &cached {
         Some(Value::Object(map)) => match map.get("models") {
             Some(Value::Array(list)) => list.clone(),
@@ -500,9 +512,21 @@ impl EventParser {
     }
 
     fn once(&mut self, key: Option<&Value>, event: Event) -> Vec<Event> {
-        let key = key.map_or_else(|| "None".to_owned(), |k| k.to_string());
-        if !self.seen.insert(key) {
+        const MAX_SEEN_KEYS: usize = 10_000;
+        let raw = key.map_or_else(|| "None".to_owned(), |k| k.to_string());
+        let stored = if raw.len() > 256 {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            raw.hash(&mut hasher);
+            format!("hash:{:016x}:{}", hasher.finish(), raw.len())
+        } else {
+            raw
+        };
+        if self.seen.contains(&stored) {
             return Vec::new();
+        }
+        if self.seen.len() < MAX_SEEN_KEYS {
+            self.seen.insert(stored);
         }
         vec![event]
     }

@@ -509,7 +509,16 @@ pub fn apply_lens_file(cx: &mut AppContext, file: &LensFile) {
 
 /// `load_lens`'s read of `path`.
 pub fn load_from(cx: &mut AppContext, path: PathBuf) {
-    let read = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+    use std::io::Read;
+    const MAX_LENS_FILE_BYTES: usize = 16 * 1024 * 1024;
+    let read = std::fs::File::open(&path).map_err(|e| e.to_string()).and_then(|file| {
+        let mut bytes = Vec::new();
+        file.take(MAX_LENS_FILE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > MAX_LENS_FILE_BYTES {
+            return Err("렌즈 프로파일 파일이 지원 크기(16MB)를 넘었습니다.".into());
+        }
+        String::from_utf8(bytes).map_err(|e| e.to_string())
+    });
     match read.and_then(|text| read_lens_file(&text, &path)) {
         Ok(file) => apply_lens_file(cx, &file),
         Err(message) => warn(cx, &message),

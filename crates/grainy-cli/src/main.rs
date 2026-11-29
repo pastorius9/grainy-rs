@@ -74,6 +74,9 @@ fn merge(args: &[String]) -> Result<(), String> {
     };
     let paths = sources.iter().map(PathBuf::from).collect::<Vec<_>>();
     let output = PathBuf::from(destination);
+    if grainy_platform::user_paths::is_oracle_folder(&output, &grainy_platform::Environment::current()) {
+        return Err("the Python Grainy folder is read-only".into());
+    }
     let (width, height) = merge_to_tiff(&paths, &output, mode, &std::sync::atomic::AtomicBool::new(false), &|_| {})?;
     println!("{} ({} x {})", output.display(), width, height);
     Ok(())
@@ -88,7 +91,17 @@ fn info(args: &[String]) -> Result<(), String> {
 }
 
 fn read_json_object(path: &str, what: &str) -> Result<Map<String, Value>, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+    use std::io::Read;
+    const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_JSON_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {what} {path}: {e}"))?;
+    if bytes.len() > MAX_JSON_BYTES {
+        return Err(format!("{what} {path} exceeds 16 MiB size limit"));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| format!("{what} {path} is not valid UTF-8: {e}"))?;
     match serde_json::from_str(&text) {
         Ok(Value::Object(map)) => Ok(map),
         Ok(_) => Err(format!("{what} {path} must be a JSON object")),
@@ -135,11 +148,19 @@ fn render(args: &[String]) -> Result<(), String> {
             }
             "--quality" => {
                 let text = value(arg)?;
-                request.quality = text.parse().map_err(|_| format!("--quality wants a number, not {text:?}"))?;
+                let q: f64 = text.parse().map_err(|_| format!("--quality wants a number, not {text:?}"))?;
+                if !q.is_finite() || !(0.0..=100.0).contains(&q) {
+                    return Err(format!("--quality must be between 0 and 100, not {text:?}"));
+                }
+                request.quality = q;
             }
             "--longest" => {
                 let text = value(arg)?;
-                longest = Some(text.parse().map_err(|_| format!("--longest wants a whole number, not {text:?}"))?);
+                let n: usize = text.parse().map_err(|_| format!("--longest wants a whole number, not {text:?}"))?;
+                if n == 0 {
+                    return Err("--longest must be greater than 0".into());
+                }
+                longest = Some(n);
             }
             "--box" => boxed = Some(parse_box(&value(arg)?)?),
             "--fit" => {
@@ -188,4 +209,37 @@ fn render(args: &[String]) -> Result<(), String> {
     let (width, height) = export_photo(&source, &output, &settings, &request).map_err(|e| e.to_string())?;
     println!("{} ({width}x{height})", output.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_rejects_bad_quality_zero_longest_and_oversized_json() {
+        let dir = std::env::temp_dir().join(format!("grainy-cli-robust-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("out.jpg").to_string_lossy().into_owned();
+        for bad_q in ["NaN", "inf", "-1", "101"] {
+            let args = vec![
+                "render".into(),
+                "input.jpg".into(),
+                "-o".into(),
+                out.clone(),
+                "--quality".into(),
+                bad_q.into(),
+            ];
+            assert!(run(&args).is_err(), "quality {bad_q} should fail");
+        }
+        let zero_longest =
+            vec!["render".into(), "input.jpg".into(), "-o".into(), out.clone(), "--longest".into(), "0".into()];
+        assert!(run(&zero_longest).is_err());
+
+        let big_json = dir.join("big.json");
+        let file = std::fs::File::create(&big_json).unwrap();
+        file.set_len(17 * 1024 * 1024).unwrap();
+        drop(file);
+        assert!(read_json_object(&big_json.to_string_lossy(), "settings file").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

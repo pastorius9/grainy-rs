@@ -279,6 +279,7 @@ fn get_str(row: &Value, key: &str) -> String {
 
 /// A SQLite cell as Python's `sqlite3` gives it, then as `_json` writes it.
 fn cell(value: ValueRef<'_>) -> Result<Value, Failure> {
+    const MAX_CELL_BYTES: usize = 16 * 1024 * 1024;
     Ok(match value {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(i) => Value::from(i),
@@ -288,12 +289,20 @@ fn cell(value: ValueRef<'_>) -> Result<Value, Failure> {
             }
             Value::from(f)
         }
-        ValueRef::Text(t) => Value::String(
-            std::str::from_utf8(t)
-                .map_err(|_| Failure::Error("sqlite3.OperationalError: Could not decode to UTF-8 column".into()))?
-                .to_owned(),
-        ),
+        ValueRef::Text(t) => {
+            if t.len() > MAX_CELL_BYTES {
+                return Err(Failure::value("Lightroom 카탈로그 셀 크기가 지원 한도를 넘었습니다."));
+            }
+            Value::String(
+                std::str::from_utf8(t)
+                    .map_err(|_| Failure::Error("sqlite3.OperationalError: Could not decode to UTF-8 column".into()))?
+                    .to_owned(),
+            )
+        }
         ValueRef::Blob(b) => {
+            if b.len() > MAX_CELL_BYTES {
+                return Err(Failure::value("Lightroom 카탈로그 바이너리 크기가 지원 한도를 넘었습니다."));
+            }
             use base64::Engine;
             let mut map = Map::new();
             map.insert("base64".into(), Value::String(base64::engine::general_purpose::STANDARD.encode(b)));
@@ -321,6 +330,9 @@ pub fn py_number(value: &Value, low: i64, high: i64) -> i64 {
 /// Python `int(text)` for base-10 text (whitespace, a sign, single underscores between digits).
 fn parse_int(text: &str) -> Option<i128> {
     let t = grainy_adobe::pyutil::strip(text);
+    if t.len() > 128 {
+        return None;
+    }
     let (negative, body) = match t.as_bytes().first() {
         Some(b'-') => (true, &t[1..]),
         Some(b'+') => (false, &t[1..]),
@@ -1125,16 +1137,36 @@ fn collections(
         db.execute("INSERT INTO collections(name,parent_id,rules) VALUES(?,?,?)", params![name, root, rules])?;
         mapped.insert(key.clone(), db.last_insert_rowid());
     }
+    let mut cycle_state: HashMap<String, bool> = HashMap::with_capacity(order.len());
     for key in &order {
         check(cancel)?;
-        let mut seen: HashSet<String> = HashSet::from([key.clone()]);
         let mut parent = get_str(&all[key], "parent");
-        let mut current = parent.clone();
-        while all.contains_key(&current) && !seen.contains(&current) {
-            seen.insert(current.clone());
-            current = get_str(&all[&current], "parent");
-        }
-        if seen.contains(&current) {
+        let is_cycle = if let Some(&cached) = cycle_state.get(key) {
+            cached
+        } else {
+            let mut path: Vec<String> = vec![key.clone()];
+            let mut seen: HashSet<String> = HashSet::from([key.clone()]);
+            let mut current = parent.clone();
+            let hit = loop {
+                check(cancel)?;
+                if let Some(&cached) = cycle_state.get(&current) {
+                    break cached;
+                }
+                if !all.contains_key(&current) {
+                    break false;
+                }
+                if !seen.insert(current.clone()) {
+                    break true;
+                }
+                path.push(current.clone());
+                current = get_str(&all[&current], "parent");
+            };
+            for node in path {
+                cycle_state.insert(node, hit);
+            }
+            hit
+        };
+        if is_cycle {
             warnings.add("collection_cycle", 1);
             parent = String::new();
         }
@@ -1304,22 +1336,34 @@ fn run(
     }
     {
         let mut copy = Connection::open(sqlite_path(pending))?;
-        let job = rusqlite::backup::Backup::new(db, &mut copy)?;
-        loop {
-            let step = job.step(256)?;
-            check(cancel)?;
-            match step {
-                rusqlite::backup::StepResult::Done => break,
-                rusqlite::backup::StepResult::More => {}
-                _ => std::thread::sleep(Duration::from_millis(50)),
+        {
+            let job = rusqlite::backup::Backup::new(db, &mut copy)?;
+            let mut busy_since: Option<std::time::Instant> = None;
+            loop {
+                let step = job.step(256)?;
+                check(cancel)?;
+                match step {
+                    rusqlite::backup::StepResult::Done => break,
+                    rusqlite::backup::StepResult::More => busy_since = None,
+                    _ => {
+                        if busy_since.get_or_insert_with(std::time::Instant::now).elapsed() > Duration::from_secs(10) {
+                            return Err(Failure::value("카탈로그가 사용 중이어서 안전 백업을 만들 수 없습니다."));
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
             }
         }
+        copy.close().map_err(|(_, e)| Failure::from(e))?;
+    }
+    if let Ok(file) = std::fs::File::open(pending) {
+        let _ = file.sync_all();
     }
     check(cancel)?;
-    if backup.exists() {
+    if std::fs::symlink_metadata(backup).is_ok() {
         return Err(Failure::Error(format!("FileExistsError: {}", pathx::text(backup))));
     }
-    std::fs::rename(pending, backup).map_err(|e| Failure::Error(format!("OSError: {e}")))?;
+    grainy_platform::rename_new(pending, backup).map_err(|e| Failure::Error(format!("OSError: {e}")))?;
     result.insert("backup".into(), Value::String(pathx::text(backup)));
     db.execute_batch("BEGIN IMMEDIATE")?;
     for statement in SCHEMA {
