@@ -12,7 +12,56 @@
 
 namespace {
 thread_local int gr_tls_max_threads = 0;
+
+using GrThreadsFn = int (*)(int);
+using GrParForFn = void (*)(int, void (*)(int, void*), void*);
+using GrParForSlotsFn = void (*)(int, int, void (*)(int, int, void*), void*);
+
+GrThreadsFn gr_hooks_threads = nullptr;
+GrParForFn gr_hooks_par_for = nullptr;
+GrParForSlotsFn gr_hooks_par_for_slots = nullptr;
 } // namespace
+
+extern "C" void gr_register_parallel_hooks(
+    GrThreadsFn threads_fn,
+    GrParForFn par_for_fn,
+    GrParForSlotsFn par_for_slots_fn)
+{
+    gr_hooks_threads = threads_fn;
+    gr_hooks_par_for = par_for_fn;
+    gr_hooks_par_for_slots = par_for_slots_fn;
+}
+
+extern "C" int gr_parallel_threads(int max_cap) {
+    if (max_cap <= 1) return 1;
+    if (gr_hooks_threads) {
+        int n = gr_hooks_threads(max_cap);
+        return n > 1 ? n : 1;
+    }
+    return 1;
+}
+
+extern "C" void gr_parallel_for(int count, void (*body)(int, void*), void* ctx) {
+    if (count <= 0) return;
+    if (count > 1 && gr_hooks_par_for) {
+        gr_hooks_par_for(count, body, ctx);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        body(i, ctx);
+    }
+}
+
+extern "C" void gr_parallel_for_slots(int count, int num_slots, void (*body)(int, int, void*), void* ctx) {
+    if (count <= 0) return;
+    if (count > 1 && num_slots > 1 && gr_hooks_par_for_slots) {
+        gr_hooks_par_for_slots(count, num_slots, body, ctx);
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        body(i, 0, ctx);
+    }
+}
 
 extern "C" void gr_set_max_threads(int n) {
     gr_tls_max_threads = n;

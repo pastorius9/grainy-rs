@@ -17,14 +17,16 @@
  */
 
 // Modified by the Grainy RS contributors on 2026-11-29 to inline CIELab
-// conversion for 3-channel sensors, bound OpenMP tile buffers to active tile
-// rows and batch thread limits, and hoist homogeneity row pointers in LibRaw
+// conversion for 3-channel sensors, dispatch tile rows via Rayon without
+// OpenMP pool contention, and hoist homogeneity row pointers in LibRaw
 // 0.22.1. This derivative retains the upstream license above. The original
 // source is in vendor/LibRaw-0.22.1/src/demosaic/ahd_demosaic.cpp.
 
+#include <atomic>
 #include "internal/dcraw_defs.h"
 
-extern "C" int gr_omp_threads();
+extern "C" int gr_parallel_threads(int max_cap);
+extern "C" void gr_parallel_for_slots(int count, int num_slots, void (*body)(int, int, void*), void* ctx);
 
 /*
    Adaptive Homogeneity-Directed interpolation is based on
@@ -319,46 +321,31 @@ void LibRaw::ahd_interpolate_combine_homogeneous_pixels(
 }
 void LibRaw::ahd_interpolate()
 {
-    int terminate_flag = 0;
+    std::atomic<int> terminate_flag{0};
     cielab(0, 0);
     border_interpolate(5);
 
     const int tile_step = LIBRAW_AHD_TILE - 6;
-    const int tile_rows = (height > 7) ? ((height - 8) / tile_step + 1) : 1;
-#ifdef LIBRAW_USE_OPENMP
-    int buffer_count = MIN(gr_omp_threads(), tile_rows);
-    if (buffer_count < 1)
-        buffer_count = 1;
-#else
-    int buffer_count = 1;
-#endif
+    const int tile_rows = (height > 7) ? ((height - 8) / tile_step + 1) : 0;
+    if (tile_rows <= 0)
+        return;
+    const int buffer_count = MIN(gr_parallel_threads(tile_rows), tile_rows);
 
     size_t buffer_size = 26 * LIBRAW_AHD_TILE * LIBRAW_AHD_TILE; /* 1664 kB */
     char** buffers = malloc_omp_buffers(buffer_count, buffer_size);
 
-#ifdef LIBRAW_USE_OPENMP
-#pragma omp parallel for num_threads(buffer_count) schedule(dynamic) default(none) shared(terminate_flag) firstprivate(buffers) if(buffer_count > 1)
-#endif
-    for (int top = 2; top < height - 5; top += LIBRAW_AHD_TILE - 6)
-    {
-#ifdef LIBRAW_USE_OPENMP
-        if (0 == omp_get_thread_num())
-#endif
-            if (callbacks.progress_cb)
-            {
-                int rr = (*callbacks.progress_cb)(callbacks.progresscb_data,
-                    LIBRAW_PROGRESS_INTERPOLATE,
-                    top - 2, height - 7);
-                if (rr)
-                    terminate_flag = 1;
-            }
+    auto interpolate_row = [&](int row_idx, int slot) {
+        const int top = 2 + row_idx * tile_step;
+        if (slot == 0 && callbacks.progress_cb)
+        {
+            int rr = (*callbacks.progress_cb)(callbacks.progresscb_data,
+                LIBRAW_PROGRESS_INTERPOLATE,
+                top - 2, height - 7);
+            if (rr)
+                terminate_flag.store(1, std::memory_order_relaxed);
+        }
 
-#if defined(LIBRAW_USE_OPENMP)
-        char* buffer = buffers[omp_get_thread_num()];
-#else
-        char* buffer = buffers[0];
-#endif
-
+        char* buffer = buffers[slot];
         ushort(*rgb)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3];
         short(*lab)[LIBRAW_AHD_TILE][LIBRAW_AHD_TILE][3];
         char(*homo)[LIBRAW_AHD_TILE][2];
@@ -369,7 +356,7 @@ void LibRaw::ahd_interpolate()
         homo = (char(*)[LIBRAW_AHD_TILE][2])(buffer + 24 * LIBRAW_AHD_TILE *
             LIBRAW_AHD_TILE);
 
-        for (int left = 2; !terminate_flag && (left < width - 5);
+        for (int left = 2; !terminate_flag.load(std::memory_order_relaxed) && (left < width - 5);
             left += LIBRAW_AHD_TILE - 6)
         {
             ahd_interpolate_green_h_and_v(top, left, rgb);
@@ -377,10 +364,17 @@ void LibRaw::ahd_interpolate()
             ahd_interpolate_build_homogeneity_map(top, left, lab, homo);
             ahd_interpolate_combine_homogeneous_pixels(top, left, rgb, homo);
         }
-    }
+    };
+
+    using RowFn = decltype(interpolate_row);
+    auto run_row = [](int row_idx, int slot, void* raw_ctx) {
+        (*static_cast<RowFn*>(raw_ctx))(row_idx, slot);
+    };
+
+    gr_parallel_for_slots(tile_rows, buffer_count, run_row, &interpolate_row);
 
     free_omp_buffers(buffers, buffer_count);
 
-    if (terminate_flag)
+    if (terminate_flag.load(std::memory_order_relaxed))
         throw LIBRAW_EXCEPTION_CANCELLED_BY_CALLBACK;
 }

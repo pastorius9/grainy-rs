@@ -6,6 +6,10 @@ use std::{
     ffi::{c_char, c_void, CStr},
     path::Path,
     ptr::NonNull,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Once, OnceLock,
+    },
 };
 
 #[repr(C)]
@@ -37,6 +41,11 @@ extern "C" {
     fn gr_version() -> *const c_char;
     fn gr_error(code: i32) -> *const c_char;
     fn gr_set_max_threads(n: i32);
+    fn gr_register_parallel_hooks(
+        threads_fn: extern "C" fn(i32) -> i32,
+        par_for_fn: extern "C" fn(i32, extern "C" fn(i32, *mut c_void), *mut c_void),
+        par_for_slots_fn: extern "C" fn(i32, i32, extern "C" fn(i32, i32, *mut c_void), *mut c_void),
+    );
     fn gr_open(path: *const c_void, meta: *mut Meta, error: *mut i32) -> *mut c_void;
     fn gr_close(handle: *mut c_void);
     fn gr_free_image(image: *mut c_void);
@@ -80,6 +89,124 @@ extern "C" {
         error: *mut i32,
     ) -> i32;
     fn gr_prophoto_srgb(input: *const f32, output: *mut f32, count: u32) -> i32;
+}
+
+fn libraw_single_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 8);
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("libraw rayon pool")
+    })
+}
+
+extern "C" fn rayon_threads(max_cap: i32) -> i32 {
+    let cap = max_cap.max(1) as usize;
+    let cur = rayon::current_num_threads().max(1);
+    cur.min(cap).min(8) as i32
+}
+
+extern "C" fn rayon_parallel_for(count: i32, f: extern "C" fn(i32, *mut c_void), ctx: *mut c_void) {
+    use rayon::prelude::*;
+    let n = count.max(0) as usize;
+    if n <= 1 || rayon::current_num_threads() <= 1 {
+        for i in 0..n {
+            f(i as i32, ctx);
+        }
+        return;
+    }
+    let ptr = ctx as usize;
+    (0..n).into_par_iter().for_each(|i| {
+        f(i as i32, ptr as *mut c_void);
+    });
+}
+
+struct SlotPool(AtomicU64);
+impl SlotPool {
+    fn new(slots: usize) -> Self {
+        let mask = if slots >= 64 { u64::MAX } else { (1u64 << slots) - 1 };
+        Self(AtomicU64::new(mask))
+    }
+
+    fn acquire(&self) -> usize {
+        loop {
+            let avail = self.0.load(Ordering::Acquire);
+            if avail != 0 {
+                let slot = avail.trailing_zeros() as usize;
+                let bit = 1u64 << slot;
+                if self.0.fetch_and(!bit, Ordering::AcqRel) & bit != 0 {
+                    return slot;
+                }
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn release(&self, slot: usize) {
+        self.0.fetch_or(1u64 << slot, Ordering::Release);
+    }
+}
+
+extern "C" fn rayon_parallel_for_slots(
+    count: i32,
+    num_slots: i32,
+    f: extern "C" fn(i32, i32, *mut c_void),
+    ctx: *mut c_void,
+) {
+    use rayon::prelude::*;
+    let n = count.max(0) as usize;
+    let slots = num_slots.clamp(1, 64) as usize;
+    let cur = rayon::current_num_threads();
+    if n <= 1 || slots <= 1 || cur <= 1 {
+        for i in 0..n {
+            f(i as i32, 0, ctx);
+        }
+        return;
+    }
+    let ptr = ctx as usize;
+    if cur <= slots {
+        (0..n).into_par_iter().for_each(|i| {
+            let slot = rayon::current_thread_index().unwrap_or(0);
+            debug_assert!(slot < slots);
+            f(i as i32, slot as i32, ptr as *mut c_void);
+        });
+    } else {
+        let pool = libraw_single_pool();
+        if pool.current_num_threads() <= slots {
+            pool.install(|| {
+                (0..n).into_par_iter().for_each(|i| {
+                    let slot = rayon::current_thread_index().unwrap_or(0);
+                    debug_assert!(slot < slots);
+                    f(i as i32, slot as i32, ptr as *mut c_void);
+                });
+            });
+        } else {
+            let slot_pool = SlotPool::new(slots);
+            pool.install(|| {
+                (0..n).into_par_iter().for_each(|i| {
+                    let slot = slot_pool.acquire();
+                    struct Guard<'a>(&'a SlotPool, usize);
+                    impl Drop for Guard<'_> {
+                        fn drop(&mut self) {
+                            self.0.release(self.1);
+                        }
+                    }
+                    let _g = Guard(&slot_pool, slot);
+                    f(i as i32, slot as i32, ptr as *mut c_void);
+                });
+            });
+        }
+    }
+}
+
+fn ensure_parallel_hooks() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // SAFETY: registers static extern "C" function pointers in shim.cpp once.
+        unsafe {
+            gr_register_parallel_hooks(rayon_threads, rayon_parallel_for, rayon_parallel_for_slots);
+        }
+    });
 }
 
 /// Temporarily bounds LibRaw's OpenMP thread count on the current thread.
@@ -247,6 +374,7 @@ impl RawFile {
             DecodeMode::ProPhoto => 4,
         };
         // SAFETY: the handle is uniquely borrowed. Returned storage belongs to
+        ensure_parallel_hooks();
         // LibRaw until gr_free_image; it is copied into an owned ndarray below.
         let image = unsafe {
             gr_process(
@@ -289,6 +417,7 @@ impl RawFile {
     /// Produces bit-identical output to `postprocess` -> `v as f32 / 65535.0` -> `reduce_false_color`.
     pub fn postprocess_f32(&mut self, mode: DecodeMode, half_size: bool, reduce_fc: bool) -> Result<grainy_core::Image> {
         use rayon::prelude::*;
+        ensure_parallel_hooks();
         let timing = grainy_core::timing::Span::new("load.raw_postprocess");
         let mut image_data = std::ptr::null();
         let mut image_pixels = 0usize;

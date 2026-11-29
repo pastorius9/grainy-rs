@@ -70,27 +70,25 @@ fn main() {
     // gives the same pixels. Everything here follows the target (`CARGO_CFG_*`), never the host,
     // so a cross build for the other Mac architecture uses the same flags.
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
-    let parallel_names = ["ahd_demosaic.cpp", "postprocessing_utils.cpp", "crx.cpp", "fuji_compressed.cpp"];
+    let parallel_names = ["crx.cpp", "fuji_compressed.cpp"];
     let mut all_sources: Vec<PathBuf> = sources(&raw.join("src"), "cpp", true)
         .into_iter()
         .filter(|p| !p.file_name().unwrap().to_string_lossy().ends_with("_ph.cpp"))
         .collect();
     for (orig, replacement) in [
         ("src/demosaic/ahd_demosaic.cpp", "src/libraw/ahd_demosaic.cpp"),
+        ("src/demosaic/xtrans_demosaic.cpp", "src/libraw/xtrans_demosaic.cpp"),
         ("src/postprocessing/postprocessing_utils.cpp", "src/libraw/postprocessing_utils.cpp"),
     ] {
         let target = raw.join(orig);
         let source = all_sources.iter_mut().find(|path| **path == target).expect("vendored LibRaw source");
         *source = Path::new(replacement).into();
     }
-    let (parallel, mut serial): (Vec<_>, Vec<_>) = all_sources
+    let (parallel, serial): (Vec<_>, Vec<_>) = all_sources
         .into_iter()
         .partition(|p| msvc && parallel_names.iter().any(|name| p.file_name().is_some_and(|n| n == *name)));
     let mut raw_build = configured();
     if msvc {
-        let xtrans = raw.join("src/demosaic/xtrans_demosaic.cpp");
-        let source = serial.iter_mut().find(|path| **path == xtrans).expect("vendored LibRaw X-Trans source");
-        *source = Path::new("src/libraw/xtrans_demosaic.cpp").into();
         // LibRaw's inline allocator must have identical, synchronized definitions
         // in every translation unit. Load that header with OpenMP enabled first,
         // then disable only the source-file parallel regions in the serial group.
