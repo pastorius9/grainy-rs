@@ -322,14 +322,12 @@ pub fn flat_nodes(
 /// Port of `refresh_folder_tree`'s tree: `FolderPanel.nodes` (scanned subfolders under registered roots that
 /// were not left out), the marks, and the automatic expansion of new folders with photos.
 fn rebuild_tree(cx: &mut AppContext) {
-    let (generation, rows, roots, removed) = {
-        let (generation, inputs) = cx.doc.folder_inputs();
-        (generation, inputs.rows.clone(), inputs.roots.clone(), inputs.removed.clone())
-    };
-    let tree_key = (generation, cx.state::<ColumnState>().scan.revision);
+    let tree_key = (cx.doc.folder_inputs().0, cx.state::<ColumnState>().scan.revision);
     if cx.state::<ColumnState>().tree_key == Some(tree_key) {
         return;
     }
+    let (_, inputs) = cx.doc.folder_inputs();
+    let (rows, roots, removed) = (inputs.rows.clone(), inputs.roots.clone(), inputs.removed.clone());
     let signature: ListingSignature = (
         rows.iter()
             .map(|r| (r["path"].as_str().unwrap_or("").to_owned(), r.get("count").and_then(Value::as_i64).unwrap_or(1)))

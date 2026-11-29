@@ -92,19 +92,30 @@ fn photo_rows_on(connection: &rusqlite::Connection, ids: &[i64], total: usize) -
     const COLS: &str = "id,path,name,rating,flag,label,virtual_source,stack_id,\
         CASE WHEN metadata!='{}' AND json_valid(metadata) THEN json_extract(metadata,'$.width') END,\
         CASE WHEN metadata!='{}' AND json_valid(metadata) THEN json_extract(metadata,'$.height') END";
-    // Large listing (e.g. All Photos / big folder): one sequential table scan beats hundreds of IN(...) B-tree probes.
+    // A large catalogue's photos table also holds edit and EXIF blobs. Store just the grid
+    // projection in an index so subsequent lists need neither the blobs nor JSON parsing.
+    // SQLite keeps expressions current on edits, moves and deletes. Older catalogues build it
+    // on their listing worker; a read-only database can still use the original table query.
+    let table = if total >= 4096
+        && connection.execute_batch(&format!("CREATE INDEX IF NOT EXISTS photos_grid_v1 ON photos({COLS})")).is_ok()
+    {
+        "photos INDEXED BY photos_grid_v1"
+    } else {
+        "photos"
+    };
+    // Large listing (e.g. All Photos / big folder): one sequential scan beats hundreds of IN(...) B-tree probes.
     if ids.len() > 1000 && ids.len().saturating_mul(4) >= total {
         let mut positions: HashMap<i64, usize> = HashMap::with_capacity(ids.len());
         for (pos, &id) in ids.iter().enumerate() {
             positions.entry(id).or_insert(pos);
         }
         let mut slots: Vec<Option<PhotoEntry>> = vec![None; ids.len()];
-        let mut statement = connection.prepare_cached(&format!("SELECT {COLS} FROM photos")).map_err(err)?;
-        let mapped = statement.query_map([], photo_entry_from_row).map_err(err)?;
-        for row in mapped {
-            let entry = row.map_err(err)?;
-            if let Some(&pos) = positions.get(&(entry.id as i64)) {
-                slots[pos] = Some(entry);
+        let mut statement = connection.prepare_cached(&format!("SELECT {COLS} FROM {table}")).map_err(err)?;
+        let mut cursor = statement.query([]).map_err(err)?;
+        while let Some(row) = cursor.next().map_err(err)? {
+            let id: i64 = row.get(0).map_err(err)?;
+            if let Some(&pos) = positions.get(&id) {
+                slots[pos] = Some(photo_entry_from_row(row).map_err(err)?);
             }
         }
         return Ok(slots.into_iter().flatten().collect());
@@ -112,7 +123,7 @@ fn photo_rows_on(connection: &rusqlite::Connection, ids: &[i64], total: usize) -
     let mut rows: HashMap<i64, PhotoEntry> = HashMap::with_capacity(ids.len());
     for part in ids.chunks(900) {
         let marks = vec!["?"; part.len()].join(",");
-        let sql = format!("SELECT {COLS} FROM photos WHERE id IN ({marks})");
+        let sql = format!("SELECT {COLS} FROM {table} WHERE id IN ({marks})");
         let mut statement = connection.prepare_cached(&sql).map_err(err)?;
         let mapped = statement.query_map(rusqlite::params_from_iter(part), photo_entry_from_row).map_err(err)?;
         for row in mapped {
@@ -538,7 +549,11 @@ impl CatalogDocument {
                 }
             }
         }
-        self.listing = listing;
+        let previous = std::mem::replace(&mut self.listing, listing);
+        // Free a large result's individually allocated paths and names off the drawing thread.
+        if previous.photos.len() >= 4096 {
+            rayon::spawn(move || drop(previous));
+        }
         if !self.selection.is_empty() {
             let mut present: HashSet<u64> = HashSet::with_capacity(self.selection.len());
             for photo in &self.listing.photos {
@@ -840,6 +855,15 @@ impl Document for CatalogDocument {
     }
 
     fn selected_indices(&self) -> Vec<usize> {
+        if self.selection.len() <= 1 {
+            return self
+                .selection
+                .first()
+                .and_then(|id| self.index_of(*id))
+                .or_else(|| self.current_index())
+                .into_iter()
+                .collect();
+        }
         let out: Vec<usize> = self
             .listing
             .photos
@@ -1478,6 +1502,33 @@ pub mod import {
         progress(queue.len(), queue.len(), "");
         Ok(report)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn indexed_grid_rows_follow_edits_and_keep_query_order() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE photos(id INTEGER PRIMARY KEY, path, name, rating, flag,
+        label, virtual_source, stack_id, metadata);
+        WITH RECURSIVE n(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM n WHERE id<1200)
+        INSERT INTO photos SELECT id,'sample','name',0,0,NULL,NULL,NULL,'{"width":24,"height":18}' FROM n;
+        UPDATE photos SET metadata='unreadable' WHERE id=7;"#,
+    )
+    .unwrap();
+    let ids: Vec<_> = (1..=1200).rev().collect();
+    let expected = photo_rows_on(&db, &ids, ids.len()).unwrap();
+    assert_eq!(photo_rows_on(&db, &ids, 4096).unwrap(), expected);
+    assert!(db.query_row("SELECT 1 FROM sqlite_schema WHERE name='photos_grid_v1'", [], |_| Ok(())).is_ok());
+    db.execute_batch(
+        r#"UPDATE photos SET rating=5, metadata='{"width":19,"height":31}' WHERE id=8;
+        DELETE FROM photos WHERE id=9;"#,
+    )
+    .unwrap();
+    let rows = photo_rows_on(&db, &[9, 8, 7], 4096).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].id, rows[0].rating, rows[0].original), (8, 5, Some((19, 31))));
+    assert_eq!((rows[1].id, rows[1].original), (7, None));
 }
 
 #[cfg(test)]
