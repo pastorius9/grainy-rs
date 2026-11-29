@@ -146,13 +146,14 @@ impl GrainyApp {
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let cx = &mut self.cx;
+        cx.begin_frame();
         cx.release_gpu_textures(false);
         let status_before = cx.status().to_owned();
         cx.poll_background();
         crate::ai::frame(cx);
         crate::startup::frame(cx);
         cx.handle_shortcuts();
-        cx.flush();
+        cx.flush_when_ready();
         // If a background job, command, or shortcut just posted a new status message this frame
         // (e.g. import or export completion), don't let a simultaneous preview reply clobber it
         // before it has been displayed for a single frame.
@@ -222,8 +223,8 @@ impl GrainyApp {
             .frame(EguiFrame::new().fill(t::BG).stroke(Stroke::NONE).corner_radius(CornerRadius::ZERO))
             .show(ui, |ui| cx.center(ui, tools));
         crate::dialogs::show_all(&ctx, cx);
-        cx.flush();
         cx.request_preview();
+        cx.flush_when_ready();
         crate::commands::settings::end_frame(cx, lights);
     }
 }

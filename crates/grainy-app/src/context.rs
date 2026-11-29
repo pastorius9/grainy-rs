@@ -143,6 +143,9 @@ pub struct AppContext {
     pub(crate) document_generation: u64,
     /// The newest request id answered (a frame or an error).
     answered: u64,
+    /// Set when a newly received preview frame is bound during this UI pass so end-of-frame
+    /// persistence waits until after the frame is painted.
+    frame_presented: bool,
     pub(crate) frame: Option<Arc<Frame>>,
     pub(crate) texture: Option<egui::TextureHandle>,
     /// Shared `eframe` wgpu render state for zero-copy native texture binding (`None` in headless/CPU tests).
@@ -254,6 +257,7 @@ impl AppContext {
             requests: 0,
             document_generation: 0,
             answered: 0,
+            frame_presented: false,
             frame: None,
             texture: None,
             wgpu_render_state: None,
@@ -922,12 +926,30 @@ impl AppContext {
         self.doc.flush()
     }
 
+    /// Resets per-frame presentation tracking at the start of a UI pass.
+    pub(crate) fn begin_frame(&mut self) {
+        self.frame_presented = false;
+    }
+
     /// Stores the edits recorded this frame.
     pub(crate) fn flush(&mut self) {
         if let Err(message) = self.doc.flush() {
             self.status = tr_with("처리하지 못했습니다: {0}", &[&message]);
         }
         crate::commands::sync::after_flush(self);
+    }
+
+    /// Stores committed edits once no preview render is waiting to reach the screen.
+    /// Explicit flushes (`commit_document`, photo switch, export, exit) remain synchronous.
+    pub(crate) fn flush_when_ready(&mut self) {
+        if !self.doc.edit().has_journal() {
+            return;
+        }
+        if self.answered < self.requests || self.frame_presented {
+            self.egui.request_repaint();
+            return;
+        }
+        self.flush();
     }
 
     /// Collects the renderer's replies and sends the requests the screen needs now.
@@ -968,6 +990,7 @@ impl AppContext {
                         self.base_wanted = self.wanted;
                     }
                     self.show_frame(frame);
+                    self.frame_presented = true;
                     if self.renderer.prepares_analysis() {
                         crate::commands::auto_source::prepare(self);
                     }
@@ -1373,4 +1396,39 @@ fn range_cursor_tracks_the_photo_after_an_earlier_row_is_removed() {
     cx.selection_cursor = Some(cx.doc.photos()[2].id);
     cx.doc.remove_selected().unwrap();
     assert_eq!(cx.selection_cursor_index(), Some(1));
+}
+
+#[test]
+fn deferred_flush_waits_for_in_flight_preview_and_commits_on_next_frame() {
+    use crate::document::catalog::CatalogDocument;
+    let root = tempfile::tempdir().unwrap();
+    let catalog = grainy_catalog::Catalog::new(root.path()).unwrap();
+    let id = catalog.add(root.path().join("photo.png").to_str().unwrap(), None, None, true).unwrap() as u64;
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&Default::default(), Box::<crate::render::TestCard>::default(), Box::new(doc));
+    cx.refresh_picture();
+    cx.refresh_picture();
+    cx.begin_frame();
+    cx.edit_state_mut().set("exposure", 0.5);
+    cx.request_preview();
+    cx.edit_state_mut().commit("보정 변경");
+    cx.flush_when_ready();
+    assert!(cx.doc.edit().has_journal(), "flush waits while the preview request is in flight");
+    assert!(!cx.idle());
+    cx.refresh_picture();
+    cx.flush_when_ready();
+    assert!(cx.doc.edit().has_journal(), "flush waits until the newly bound frame has been painted");
+    cx.begin_frame();
+    cx.flush_when_ready();
+    assert!(!cx.doc.edit().has_journal());
+    assert_eq!(cx.doc.stored_settings_of(id).unwrap().f64("exposure"), 0.5);
+    assert!(cx.idle());
+
+    // Explicit document commits remain synchronous even with a preview in flight.
+    cx.edit_state_mut().set("exposure", 1.0);
+    cx.request_preview();
+    cx.commit_document().unwrap();
+    assert!(!cx.doc.edit().has_journal());
+    assert_eq!(cx.doc.stored_settings_of(id).unwrap().f64("exposure"), 1.0);
 }
