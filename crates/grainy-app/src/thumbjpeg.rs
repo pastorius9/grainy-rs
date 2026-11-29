@@ -12,9 +12,14 @@ use ndarray::Array3;
 
 /// Serialises initial import publication with the app's thumbnail readers/rebuilders.
 /// A newly visible catalogue row must not be rebuilt before its import thumbnail is stored.
-pub(crate) fn publication() -> std::sync::MutexGuard<'static, ()> {
-    static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    PUBLICATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+static PUBLICATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
+pub(crate) fn publication() -> std::sync::RwLockWriteGuard<'static, ()> {
+    PUBLICATION.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Thumbnail workers can inspect multiple complete packets together between publications.
+pub(crate) fn inspection() -> std::sync::RwLockReadGuard<'static, ()> {
+    PUBLICATION.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// `preview_store.publish`'s quality.

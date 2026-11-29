@@ -66,7 +66,7 @@ pub struct Inspection {
     /// JSON fields `rebuild`, `status`, `snapshot`, `color_space` from `preview_store.inspect`.
     pub state: Value,
 }
-fn check_jpeg(payload: &[u8]) -> Result<()> {
+fn decode_jpeg(payload: &[u8]) -> Result<image::DynamicImage> {
     if payload.len() > 4 * 1024 * 1024 {
         return Err(invalid("thumbnail too large"));
     }
@@ -76,8 +76,7 @@ fn check_jpeg(payload: &[u8]) -> Result<()> {
     limits.max_image_height = Some(2048);
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
-    reader.decode().map_err(|e| invalid(format!("invalid thumbnail: {e}")))?;
-    Ok(())
+    reader.decode().map_err(|e| invalid(format!("invalid thumbnail: {e}")))
 }
 /// Port of `preview_store.inspect`, including useful stale/offline renders and stamp limits.
 pub fn inspect(directory: impl AsRef<Path>, id: i64) -> Result<Inspection> {
@@ -86,6 +85,16 @@ pub fn inspect(directory: impl AsRef<Path>, id: i64) -> Result<Inspection> {
 }
 /// Port of `preview_store.inspect` with an already captured snapshot for worker/test isolation.
 pub fn inspect_snapshot(directory: impl AsRef<Path>, id: i64, current: Option<Value>) -> Result<Inspection> {
+    inspect_snapshot_with_image(directory, id, current, drop)
+}
+
+/// Inspect the packet and hand its validated pixels to the screen renderer without decoding twice.
+pub fn inspect_snapshot_with_image(
+    directory: impl AsRef<Path>,
+    id: i64,
+    current: Option<Value>,
+    decoded: impl FnOnce(image::DynamicImage),
+) -> Result<Inspection> {
     let Some(current) = current else {
         return Ok(Inspection {
             image: None,
@@ -101,8 +110,8 @@ pub fn inspect_snapshot(directory: impl AsRef<Path>, id: i64, current: Option<Va
             return Err(invalid("thumbnail too large"));
         }
         let payload = fs::read(&jpeg)?;
-        check_jpeg(&payload)?;
-        image = Some(payload.clone());
+        decoded(decode_jpeg(&payload)?);
+        let payload = image.insert(payload);
         if fs::metadata(&stamp)?.len() > 8192 {
             return Err(invalid("thumbnail stamp too large"));
         }
@@ -119,7 +128,7 @@ pub fn inspect_snapshot(directory: impl AsRef<Path>, id: i64, current: Option<Va
         valid = json::equivalent(&meta["version"], &json!(VERSION))
             && meta["token"] == current["token"]
             && meta["path"] == current["path"]
-            && meta["sha256"] == profiles::hash(&payload);
+            && meta["sha256"] == profiles::hash(payload);
         if !current["source"].is_null() {
             valid = valid && json::equivalent(&meta["source"], &current["source"]);
         } else if !current["offline"].is_null() && meta["source"].is_null() {
@@ -196,7 +205,7 @@ pub fn publish(
     if !["sRGB", "ProPhoto RGB"].contains(&color_space) {
         return Err(invalid("unsupported thumbnail color space"));
     }
-    check_jpeg(jpeg_payload)?;
+    decode_jpeg(jpeg_payload)?;
     let directory = directory.as_ref();
     let id = integer(&state["id"])?;
     let path = string(&state["path"])?;

@@ -1,7 +1,11 @@
 //! Offline, windowless library benchmark. Run the release example with the ten-RAW sample folder
 //! and optionally "photos", "import", "menu-import", "import-lanes" or "grid", followed by the number of runs (default 3).
+//! The "packet-reads" mode compares nine warm reads of the same 40 validated packets per strategy.
 //! Input files are only copied. All catalogues and settings
 //! are disposable. The MCP calls use the application's host and job queue without an HTTP server.
+#[path = "library_bench/packet_reads.rs"]
+mod packet_reads;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -163,6 +167,10 @@ fn menu_import(root: &Path, photo_dir: &Path, r: &mut Results) -> String {
 
 fn photo_run(root: &Path, inputs: &[PathBuf], photo_dir: &Path, r: &mut Results, mode: &str) {
     let menu_hash = menu_import(root, photo_dir, r);
+    if mode == "packet-reads" {
+        packet_reads::measure(&root.join("menu-library"), r);
+        return;
+    }
     if mode == "menu-import" {
         return;
     }
@@ -546,7 +554,10 @@ fn main() {
     }
     let input = PathBuf::from(std::env::args_os().nth(1).expect("ten-RAW sample folder"));
     let mode = std::env::args().nth(2).unwrap_or_else(|| "all".into());
-    assert!(matches!(mode.as_str(), "all" | "photos" | "import" | "menu-import" | "import-lanes" | "grid"));
+    assert!(matches!(
+        mode.as_str(),
+        "all" | "photos" | "import" | "menu-import" | "import-lanes" | "packet-reads" | "grid"
+    ));
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path();
     let home = root.join("private");

@@ -998,8 +998,9 @@ impl ThumbnailState {
     fn cached(&mut self, cache: &ThumbCache) -> (Result<Preview, String>, Option<(u32, u32)>, String) {
         // Hold the publication lock only around cache inspection and final publish, never across RAW decode,
         // so the parallel thumbnail worker pool runs at full multi-core throughput.
-        let (snapshot, inspection) = {
-            let _publication = crate::thumbjpeg::publication();
+        let mut decoded = None;
+        let inspection = {
+            let _publication = crate::thumbjpeg::inspection();
             let snapshot = match grainy_catalog::preview::snapshot_from(
                 cache.snapshot.as_deref().unwrap_or(&cache.directory),
                 &cache.directory,
@@ -1009,18 +1010,18 @@ impl ThumbnailState {
                 Ok(snapshot) => snapshot,
                 Err(error) => return (Err(error.to_string()), None, "읽기 오류".into()),
             };
-            let inspection =
-                match grainy_catalog::preview::inspect_snapshot(&cache.directory, cache.id, snapshot.clone()) {
-                    Ok(inspection) => inspection,
-                    Err(error) => return (Err(error.to_string()), None, "읽기 오류".into()),
-                };
-            (snapshot, inspection)
+            match grainy_catalog::preview::inspect_snapshot_with_image(&cache.directory, cache.id, snapshot, |image| {
+                decoded = Some(image)
+            }) {
+                Ok(inspection) => inspection,
+                Err(error) => return (Err(error.to_string()), None, "읽기 오류".into()),
+            }
         };
         let status = inspection.state["status"].as_str().unwrap_or("").to_owned();
         let rebuild = inspection.state["rebuild"].as_bool().unwrap_or(false);
         let stored = || -> Option<Preview> {
-            let (width, height, rgba) = crate::thumbjpeg::decode(inspection.image.as_deref()?).ok()?;
-            Some(Preview { width, height, rgba })
+            let rgba = decoded?.into_rgba8();
+            Some(Preview { width: rgba.width() as usize, height: rgba.height() as usize, rgba: rgba.into_raw() })
         };
         if !rebuild {
             return match stored() {
@@ -1028,7 +1029,7 @@ impl ThumbnailState {
                 None => (Err(status.clone()), None, status),
             };
         }
-        let Some(snapshot) = snapshot else { return (Err(status.clone()), None, status) };
+        let snapshot = &inspection.state["snapshot"];
         let Some(path) = snapshot["path"].as_str().map(PathBuf::from) else {
             return (Err(status.clone()), None, status);
         };
@@ -1050,7 +1051,7 @@ impl ThumbnailState {
                 Ok(jpeg) => {
                     let published = {
                         let _publication = crate::thumbjpeg::publication();
-                        grainy_catalog::preview::publish(&cache.directory, &snapshot, &jpeg, None, "sRGB")
+                        grainy_catalog::preview::publish(&cache.directory, snapshot, &jpeg, None, "sRGB")
                     };
                     match published {
                         // What is shown is what is stored, as on the next start: whether a thumbnail was just
