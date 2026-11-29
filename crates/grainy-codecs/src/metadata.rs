@@ -1000,7 +1000,10 @@ pub fn jpeg_iptc(path: impl AsRef<Path>, metadata: &Metadata, keywords: &str) ->
     Ok(())
 }
 fn escape(s: &str, attr: bool) -> String {
-    let cleaned: String = s.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control()).collect();
+    let cleaned: String = s
+        .chars()
+        .filter(|&c| matches!(c, '\t' | '\n' | '\r') || (!c.is_control() && !matches!(c, '\u{fffe}' | '\u{ffff}')))
+        .collect();
     let mut s = cleaned.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     if attr {
         s = s.replace('"', "&quot;").replace('\t', "&#09;").replace('\n', "&#10;").replace('\r', "&#13;");
@@ -1112,19 +1115,7 @@ pub fn xmp_metadata(metadata: &Metadata, keywords: &str, exif: Option<&[u8]>) ->
     }
     out += "><rdf:RDF><rdf:Description";
     for (k, v) in attrs {
-        // EXIF tag 33432 can store two ASCII fields separated by a NUL. Preserve
-        // the original exporter's delimiter when copying a camera's copyright.
-        let value = match v.split_once('\0') {
-            Some((photographer, editor))
-                if k == "tiff:Copyright"
-                    && !metadata.contains_key("copyright")
-                    && photographer.bytes().chain(editor.bytes()).all(|b| b.is_ascii_graphic() || b == b' ') =>
-            {
-                format!("{}\0{}", escape(photographer, true), escape(editor, true))
-            }
-            _ => escape(&v, true),
-        };
-        out += &format!(" {k}=\"{value}\"");
+        out += &format!(" {k}=\"{}\"", escape(&v, true));
     }
     if children.is_empty() {
         out += " />";
@@ -1317,16 +1308,36 @@ mod tests {
     }
 
     #[test]
-    fn export_preserves_the_exif_copyright_separator_only_for_camera_metadata() {
+    fn camera_copyright_separator_is_preserved_in_exif_and_removed_from_xmp() {
         let tiff = minimal_tiff_ifd(33432, "photo & rights\0editor");
-        let packet = xmp_metadata(&Metadata::new(), "", Some(&tiff)).unwrap();
-        let packet = String::from_utf8(packet).unwrap();
-        assert!(packet.contains("tiff:Copyright=\"photo &amp; rights\0editor\""));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("camera.tif");
+        std::fs::write(&path, tiff).unwrap();
+        let exported = export_exif(&path, &Metadata::new(), Some((100, 80)), "sRGB").unwrap();
+        assert_eq!(parse_exif(&exported).unwrap().root[&33432].data, b"photo & rights\0editor\0");
+        let packet = xmp_metadata(&Metadata::new(), "", Some(&exported)).unwrap();
+        let doc = roxmltree::Document::parse(std::str::from_utf8(&packet).unwrap()).unwrap();
+        assert_eq!(
+            doc.descendants().find_map(|n| n.attribute(("http://ns.adobe.com/tiff/1.0/", "Copyright"))),
+            Some("photo & rightseditor")
+        );
+    }
 
+    #[test]
+    fn xmp_escapes_attributes_elements_and_keywords_as_xml_text() {
         let mut edits = Metadata::new();
-        edits.insert("copyright".into(), serde_json::json!("user\0text"));
-        let packet = xmp_metadata(&edits, "", Some(&tiff)).unwrap();
-        assert!(!packet.contains(&0));
+        let value = "A&<\0\u{1f}\u{fffe}\u{ffff}🌱";
+        for key in ["city", "copyright"] {
+            edits.insert(key.into(), serde_json::json!(value));
+        }
+        let packet = xmp_metadata(&edits, value, None).unwrap();
+        let doc = roxmltree::Document::parse(std::str::from_utf8(&packet).unwrap()).unwrap();
+        assert_eq!(
+            doc.descendants().find_map(|n| n.attribute(("http://ns.adobe.com/photoshop/1.0/", "City"))),
+            Some("A&<🌱")
+        );
+        let items: Vec<_> = doc.descendants().filter(|n| n.has_tag_name("li")).map(|n| n.text()).collect();
+        assert_eq!(items, [Some("A&<🌱"); 2]);
     }
 
     #[test]

@@ -1744,6 +1744,7 @@ dependencies = [
  "rav1e",
  "ravif",
  "rayon",
+ "roxmltree",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
