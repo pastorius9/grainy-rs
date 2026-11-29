@@ -61,6 +61,9 @@ pub(crate) fn avif_exif(data: &[u8]) -> Option<Vec<u8>> {
         );
     }
     unsafe extern "C" fn receive(ptr: *const u8, len: usize, context: *mut c_void) {
+        if ptr.is_null() || len == 0 || len > 16 * 1024 * 1024 {
+            return;
+        }
         // The synchronous callback borrows the live decoder's checked TIFF payload.
         let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
         unsafe { *context.cast::<Option<Vec<u8>>>() = Some(bytes.to_vec()) };
@@ -91,6 +94,8 @@ pub(super) fn avif(data: &[u8]) -> Result<DecodedBitmap> {
     }
     let icc = if im.icc_size == 0 {
         None
+    } else if im.icc.is_null() || im.icc_size > 16 * 1024 * 1024 {
+        return Err(invalid("AVIF ICC profile exceeds limit"));
     } else {
         // The decoder owns exactly icc_size bytes for this profile until the handle drops.
         Some(unsafe { std::slice::from_raw_parts(im.icc, im.icc_size) }.to_owned())

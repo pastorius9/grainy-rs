@@ -20,6 +20,41 @@ pub(crate) struct Exif {
     pub gps: Ifd,
 }
 
+pub(crate) const MAX_FILE_READ_BYTES: usize = 1024 * 1024 * 1024;
+
+pub(crate) fn read_bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut out = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(invalid("file exceeds maximum supported size"));
+    }
+    Ok(out)
+}
+
+fn decode_number(typ: u16, p: &[u8]) -> f64 {
+    match typ {
+        1 | 7 => p[0] as f64,
+        6 => (p[0] as i8) as f64,
+        3 => u16::from_be_bytes([p[0], p[1]]) as f64,
+        8 => i16::from_be_bytes([p[0], p[1]]) as f64,
+        4 => u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as f64,
+        9 => i32::from_be_bytes([p[0], p[1], p[2], p[3]]) as f64,
+        5 | 10 => {
+            let n = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
+            let d = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+            if typ == 10 {
+                (n as i32) as f64 / (d as i32) as f64
+            } else {
+                n as f64 / d as f64
+            }
+        }
+        11 => f32::from_be_bytes([p[0], p[1], p[2], p[3]]) as f64,
+        12 => f64::from_be_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]),
+        _ => 0.,
+    }
+}
+
 impl Entry {
     pub fn uint(typ: u16, n: u32) -> Self {
         Self {
@@ -35,32 +70,11 @@ impl Entry {
     }
     pub fn numbers(&self) -> Vec<f64> {
         let unit = unit(self.typ).unwrap_or(1);
-        self.data
-            .chunks_exact(unit)
-            .map(|p| match self.typ {
-                1 | 7 => p[0] as f64,
-                6 => (p[0] as i8) as f64,
-                3 => u16::from_be_bytes([p[0], p[1]]) as f64,
-                8 => i16::from_be_bytes([p[0], p[1]]) as f64,
-                4 => u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as f64,
-                9 => i32::from_be_bytes([p[0], p[1], p[2], p[3]]) as f64,
-                5 | 10 => {
-                    let n = u32::from_be_bytes([p[0], p[1], p[2], p[3]]);
-                    let d = u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
-                    if self.typ == 10 {
-                        (n as i32) as f64 / (d as i32) as f64
-                    } else {
-                        n as f64 / d as f64
-                    }
-                }
-                11 => f32::from_be_bytes([p[0], p[1], p[2], p[3]]) as f64,
-                12 => f64::from_be_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]),
-                _ => 0.,
-            })
-            .collect()
+        self.data.chunks_exact(unit).map(|p| decode_number(self.typ, p)).collect()
     }
     pub fn number(&self) -> f64 {
-        self.numbers().first().copied().unwrap_or(0.)
+        let unit = unit(self.typ).unwrap_or(1);
+        self.data.get(..unit).map(|p| decode_number(self.typ, p)).unwrap_or(0.)
     }
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.data).trim_end_matches('\0').to_string()
@@ -134,11 +148,13 @@ pub(crate) fn u32_at(data: &[u8], offset: usize, le: bool) -> Result<u32> {
 }
 pub(crate) fn parse_ifd(data: &[u8], offset: usize, le: bool) -> Result<Ifd> {
     let count = u16_at(data, offset, le)? as usize;
-    get(data, offset + 2, count * 12)?;
+    let base = offset.checked_add(2).ok_or_else(|| invalid("TIFF IFD offset overflow"))?;
+    let table_len = count.checked_mul(12).ok_or_else(|| invalid("TIFF IFD size overflow"))?;
+    get(data, base, table_len)?;
     let mut remaining = 16 * 1024 * 1024usize;
     let mut map = Ifd::new();
     for i in 0..count {
-        let at = offset + 2 + i * 12;
+        let at = base + i * 12;
         let tag = u16_at(data, at, le)?;
         let typ = u16_at(data, at + 2, le)?;
         let count = u32_at(data, at + 4, le)?;
@@ -168,7 +184,11 @@ pub(crate) fn parse_exif(data: &[u8]) -> Result<Exif> {
     let root = parse_ifd(data, u32_at(data, 4, le)? as usize, le)?;
     let sub = |tag| -> Result<Ifd> {
         if let Some(e) = root.get(&tag) {
-            parse_ifd(data, e.number() as usize, le)
+            let off = e.number();
+            if !off.is_finite() || off < 0. || off > usize::MAX as f64 {
+                return Err(invalid("invalid sub-IFD offset"));
+            }
+            parse_ifd(data, off as usize, le)
         } else {
             Ok(Ifd::new())
         }
@@ -210,15 +230,20 @@ pub(crate) fn png_chunks(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
     if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(invalid("not PNG"));
     }
-    let mut at = 8;
+    let mut at = 8usize;
     let mut result = vec![];
     while at < data.len() {
         let n = u32_at(data, at, false)? as usize;
-        let kind = get(data, at + 4, 4)?.try_into().map_err(crate::codec)?;
-        let payload = get(data, at + 8, n)?;
-        get(data, at + 8 + n, 4)?;
+        let kind: [u8; 4] = get(data, at + 4, 4)?.try_into().map_err(crate::codec)?;
+        let payload_at = at.checked_add(8).ok_or_else(|| invalid("PNG chunk offset overflow"))?;
+        let payload = get(data, payload_at, n)?;
+        let crc_at = payload_at.checked_add(n).ok_or_else(|| invalid("PNG chunk size overflow"))?;
+        get(data, crc_at, 4)?;
         result.push((kind, payload));
-        at += 12 + n;
+        at = crc_at.checked_add(4).ok_or_else(|| invalid("PNG chunk offset overflow"))?;
+        if kind == *b"IEND" {
+            break;
+        }
     }
     Ok(result)
 }
@@ -226,12 +251,14 @@ pub(crate) fn webp_chunks(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
     if !data.starts_with(b"RIFF") || get(data, 8, 4)? != b"WEBP" {
         return Err(invalid("not WebP"));
     }
-    let mut at = 12;
+    let mut at = 12usize;
     let mut out = vec![];
-    while at + 8 <= data.len() {
+    while at.checked_add(8).is_some_and(|end| end <= data.len()) {
         let n = u32_at(data, at + 4, true)? as usize;
-        out.push((get(data, at, 4)?.try_into().map_err(crate::codec)?, get(data, at + 8, n)?));
-        at += 8 + n + (n & 1);
+        let payload_at = at + 8;
+        out.push((get(data, at, 4)?.try_into().map_err(crate::codec)?, get(data, payload_at, n)?));
+        let padded = n.checked_add(n & 1).ok_or_else(|| invalid("WebP chunk size overflow"))?;
+        at = payload_at.checked_add(padded).ok_or_else(|| invalid("WebP chunk offset overflow"))?;
     }
     Ok(out)
 }
@@ -325,7 +352,7 @@ fn container_exif(data: &[u8], ext: &str) -> Result<Exif> {
 /// Port of `luma/engine.py read_metadata` and `_container_tags`, including PNG's decimal shutter strings.
 pub fn read_metadata(path: impl AsRef<Path>) -> Result<Metadata> {
     let path = path.as_ref();
-    let data = std::fs::read(path)?;
+    let data = read_bounded(path, MAX_FILE_READ_BYTES)?;
     let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
     let ex = if ext == "webp" {
         // Port exifread 3.5.1's bugs: inspect the VP8X length byte instead of flags,
@@ -432,22 +459,31 @@ fn fraction(v: f64) -> (u32, u32) {
         if q2 > 100000 {
             break;
         }
-        let p2 = p0 + a * p1;
+        let Some(p2) = a.checked_mul(p1).and_then(|v| v.checked_add(p0)) else { break };
         (p0, q0, p1, q1) = (p1, q1, p2, q2);
         let f = x - a as f64;
         if f == 0. {
-            return (p1 as u32, q1 as u32);
+            return (p1.min(u32::MAX as u64) as u32, q1.min(u32::MAX as u64) as u32);
         }
         x = 1. / f;
     }
     if q1 == 0 {
-        return (v as u32, 1);
+        return (v.min(u32::MAX as f64) as u32, 1);
     }
     let k = (100000 - q0) / q1;
-    let a = (p0 + k * p1, q0 + k * q1);
     let b = (p1, q1);
-    let r = if (b.0 as f64 / b.1 as f64 - v).abs() <= (a.0 as f64 / a.1 as f64 - v).abs() { b } else { a };
-    (r.0 as u32, r.1 as u32)
+    let r = match k.checked_mul(p1).and_then(|n| n.checked_add(p0)) {
+        Some(num) => {
+            let a = (num, q0 + k * q1);
+            if (b.0 as f64 / b.1 as f64 - v).abs() <= (a.0 as f64 / a.1 as f64 - v).abs() {
+                b
+            } else {
+                a
+            }
+        }
+        None => b,
+    };
+    (r.0.min(u32::MAX as u64) as u32, r.1.min(u32::MAX as u64) as u32)
 }
 fn coordinate(v: f64) -> Result<Entry> {
     if !v.is_finite() || v.abs() > u32::MAX as f64 {
@@ -501,7 +537,7 @@ pub fn export_exif(
 ) -> Result<Vec<u8>> {
     let source = source.as_ref();
     let ext = source.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    let mut data = std::fs::read(source)
+    let mut data = read_bounded(source, MAX_FILE_READ_BYTES)
         .ok()
         .and_then(|d| {
             if ext == "cr3" || ext == "raf" {
@@ -513,10 +549,15 @@ pub fn export_exif(
             let le = tiff.starts_with(b"II");
             // piexif loads Interop before export_exif removes it. Bad pointers discard all source EXIF.
             if let Some(e) = parsed.exif.get(&40965) {
-                let at = e.number() as usize;
+                let off = e.number();
+                if !off.is_finite() || off < 0. || off > usize::MAX as f64 {
+                    return None;
+                }
+                let at = off as usize;
                 let count = u16_at(tiff, at, le).ok()? as usize;
                 for i in 0..count {
-                    unit(u16_at(tiff, at + 2 + i * 12 + 2, le).ok()?)?;
+                    let typ_at = at.checked_add(2)?.checked_add(i.checked_mul(12)?)?.checked_add(2)?;
+                    unit(u16_at(tiff, typ_at, le).ok()?)?;
                 }
                 parse_ifd(tiff, at, le).ok()?;
             }
@@ -617,6 +658,7 @@ pub fn export_exif(
     if out.len() > 65533 {
         data.root.retain(|_, e| e.data.len() <= 4096);
         data.exif.retain(|_, e| e.data.len() <= 4096);
+        data.gps.retain(|_, e| e.data.len() <= 4096);
         out = serialize_exif(&data)?;
     }
     Ok(out)
@@ -673,12 +715,16 @@ pub(crate) fn inject_iptc(jpeg: &[u8], metadata: &Metadata, keywords: &str) -> R
 }
 /// Port of `luma/colorio.py jpeg_iptc`. Caller owns the newly created export file.
 pub fn jpeg_iptc(path: impl AsRef<Path>, metadata: &Metadata, keywords: &str) -> Result<()> {
-    let data = std::fs::read(&path)?;
+    let data = read_bounded(path.as_ref(), 512 * 1024 * 1024)?;
     std::fs::write(path, inject_iptc(&data, metadata, keywords)?)?;
     Ok(())
 }
 fn escape(s: &str, attr: bool) -> String {
-    let mut s = s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let cleaned: String = s
+        .chars()
+        .filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control())
+        .collect();
+    let mut s = cleaned.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     if attr {
         s = s.replace('"', "&quot;").replace('\t', "&#09;").replace('\n', "&#10;").replace('\r', "&#13;");
     }
@@ -897,12 +943,16 @@ pub fn append_tiff_exif(handle: &mut (impl Read + Write + Seek), exif: &[u8]) ->
     let mut data = vec![];
     handle.read_to_end(&mut data)?;
     let le = data.starts_with(b"II");
-    if u16_at(&data, 2, le)? != 42 {
+    if !(le || data.starts_with(b"MM")) || u16_at(&data, 2, le)? != 42 {
         return Err(invalid("BigTIFF EXIF append is unsupported"));
     }
     let root = u32_at(&data, 4, le)? as usize;
     let n = u16_at(&data, root, le)? as usize;
-    if u32_at(&data, root + 2 + n * 12, le)? != 0 {
+    let end = root
+        .checked_add(2)
+        .and_then(|v| v.checked_add(n.checked_mul(12)?))
+        .ok_or_else(|| invalid("TIFF IFD overflow"))?;
+    if u32_at(&data, end, le)? != 0 {
         return Err(invalid("cannot append EXIF to multipage TIFF"));
     }
     let mut entries: BTreeMap<u16, Vec<u8>> = BTreeMap::new();

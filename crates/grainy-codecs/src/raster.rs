@@ -104,11 +104,28 @@ fn base(samples: Image, model: ColorModel, format: &str, bits: u8) -> DecodedBit
         white_is_zero: false,
     }
 }
+const MAX_ICC_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TIFF_CHUNKS: usize = 131_072;
+const MAX_TRANSFER_ENTRIES: usize = 65536 * 3;
+
+fn valid_chromaticities(white: [f64; 2], prim: Option<[f64; 6]>) -> bool {
+    let ok_xy = |x: f64, y: f64| x.is_finite() && y.is_finite() && y > 1e-6 && x.abs() <= 100. && y <= 100.;
+    if !ok_xy(white[0], white[1]) {
+        return false;
+    }
+    if let Some(p) = prim {
+        if !ok_xy(p[0], p[1]) || !ok_xy(p[2], p[3]) || !ok_xy(p[4], p[5]) {
+            return false;
+        }
+    }
+    true
+}
+
 fn unzlib(data: &[u8]) -> Result<Vec<u8>> {
     let decoder = flate2::read::ZlibDecoder::new(data);
     let mut out = vec![];
-    decoder.take(32 * 1024 * 1024 + 1).read_to_end(&mut out)?;
-    if out.len() > 32 * 1024 * 1024 {
+    decoder.take(MAX_ICC_BYTES as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > MAX_ICC_BYTES {
         return Err(invalid("ICC profile too large"));
     }
     Ok(out)
@@ -167,7 +184,7 @@ fn decode_png(data: &[u8]) -> Result<DecodedBitmap> {
         }
     } else if find(b"gAMA").is_some() || find(b"cHRM").is_some() {
         let gamma = find(b"gAMA").map(|p| u32_at(p, 0, false).map(|v| v as f64 / 100000.)).transpose()?;
-        if gamma.is_some_and(|v| v <= 0.) {
+        if gamma.is_some_and(|v| !v.is_finite() || v <= 0. || !(1. / v).is_finite()) {
             return Err(invalid("invalid PNG gamma"));
         }
         let values = if let Some(p) = find(b"cHRM") {
@@ -179,14 +196,19 @@ fn decode_png(data: &[u8]) -> Result<DecodedBitmap> {
         } else {
             [0.3127, 0.329, 0.64, 0.33, 0.30, 0.60, 0.15, 0.06]
         };
+        let white = [values[0], values[1]];
+        let primaries = if model == ColorModel::Rgb {
+            Some([values[2], values[3], values[4], values[5], values[6], values[7]])
+        } else {
+            None
+        };
+        if !valid_chromaticities(white, primaries) {
+            return Err(invalid("invalid PNG chromaticities"));
+        }
         out.profile = Some(Profile::Calibrated {
             model,
-            white: [values[0], values[1]],
-            primaries: if model == ColorModel::Rgb {
-                Some([values[2], values[3], values[4], values[5], values[6], values[7]])
-            } else {
-                None
-            },
+            white,
+            primaries,
             gamma: gamma.map(|g| 1. / g),
             transfer: vec![],
         });
@@ -225,12 +247,20 @@ fn decode_jpeg(data: &[u8], options: &LoadOptions, ext: &str) -> Result<DecodedB
             parts.push(p);
         }
     }
-    out.orientation = parse_exif(&exif).ok().and_then(|ex| ex.root.get(&274).map(|v| v.number() as u16)).unwrap_or(1);
+    out.orientation = parse_exif(&exif)
+        .ok()
+        .and_then(|ex| ex.root.get(&274).map(|v| v.number() as u16))
+        .filter(|n| *n != 0)
+        .unwrap_or(1);
     if !parts.is_empty() {
         // Pillow sorts the entire APP2 payload, checks only the first count byte, and retains
         // duplicate sequence numbers. Incomplete profiles are ignored, not a decode error.
         parts.sort();
         if parts[0][13] as usize == parts.len() {
+            let total: usize = parts.iter().map(|p| p.len() - 14).sum();
+            if total > MAX_ICC_BYTES {
+                return Err(invalid("ICC profile too large"));
+            }
             out.profile = Some(Profile::Embedded(parts.into_iter().flat_map(|p| p[14..].iter().copied()).collect()));
         }
     }
@@ -240,13 +270,18 @@ fn decode_jpeg(data: &[u8], options: &LoadOptions, ext: &str) -> Result<DecodedB
 fn tag_num(tags: &Ifd, tag: u16, default: f64) -> f64 {
     tags.get(&tag).map(|e| e.number()).unwrap_or(default)
 }
-fn decode_lzw_bounded(compressed: &[u8], limit: usize) -> Result<Vec<u8>> {
+fn nonneg_usize(v: f64, label: &str) -> Result<usize> {
+    if !v.is_finite() || v < 0. || v.fract() != 0. || v > usize::MAX as f64 {
+        return Err(invalid(label));
+    }
+    Ok(v as usize)
+}
+fn decode_lzw_bounded(compressed: &[u8], limit: usize, buf: &mut [u8]) -> Result<Vec<u8>> {
     let mut decoder = weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
     let mut out = Vec::new();
     let mut input = compressed;
-    let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let res = decoder.decode_bytes(input, &mut buf);
+        let res = decoder.decode_bytes(input, buf);
         input = &input[res.consumed_in..];
         if out.len().checked_add(res.consumed_out).is_none_or(|n| n > limit) {
             return Err(invalid("LZW allocation limit"));
@@ -269,15 +304,18 @@ fn tiff_lzw_uncompressed(data: &mut Vec<u8>, tags: &Ifd, le: bool, root: usize) 
     let (offset_tag, count_tag) = if tags.contains_key(&324) { (324, 325) } else { (273, 279) };
     let offsets = tags.get(&offset_tag).ok_or_else(|| invalid("missing LZW offsets"))?.numbers();
     let lengths = tags.get(&count_tag).ok_or_else(|| invalid("missing LZW lengths"))?.numbers();
-    if offsets.len() != lengths.len() {
+    if offsets.len() != lengths.len() || offsets.len() > MAX_TIFF_CHUNKS {
         return Err(invalid("LZW chunk counts"));
     }
-    let mut new_offsets = vec![];
-    let mut new_lengths = vec![];
-    for (offset, n) in offsets.iter().zip(lengths) {
-        let compressed = crate::metadata::get(data, *offset as usize, n as usize)?;
+    let mut new_offsets = Vec::with_capacity(offsets.len());
+    let mut new_lengths = Vec::with_capacity(lengths.len());
+    let mut scratch = vec![0u8; 64 * 1024];
+    for (&offset, n) in offsets.iter().zip(lengths) {
+        let off = nonneg_usize(offset, "invalid LZW offset")?;
+        let len = nonneg_usize(n, "invalid LZW length")?;
+        let compressed = crate::metadata::get(data, off, len)?;
         let remaining = MAX_TIFF_BYTES.checked_sub(data.len()).ok_or_else(|| invalid("LZW allocation limit"))?;
-        let decoded = decode_lzw_bounded(compressed, remaining)?;
+        let decoded = decode_lzw_bounded(compressed, remaining, &mut scratch)?;
         new_offsets.push(u32::try_from(data.len()).map_err(codec)?);
         new_lengths.push(u32::try_from(decoded.len()).map_err(codec)?);
         data.extend(decoded);
@@ -304,6 +342,10 @@ fn tiff_lzw_uncompressed(data: &mut Vec<u8>, tags: &Ifd, le: bool, root: usize) 
             let pointer = if values.len() == 1 {
                 values[0]
             } else {
+                let extra = values.len().checked_mul(4).ok_or_else(|| invalid("LZW table overflow"))?;
+                if data.len().checked_add(extra).is_none_or(|n| n > MAX_TIFF_BYTES) {
+                    return Err(invalid("LZW allocation limit"));
+                }
                 let pointer = u32::try_from(data.len()).map_err(codec)?;
                 for v in values {
                     data.extend(if le { v.to_le_bytes() } else { v.to_be_bytes() });
@@ -315,14 +357,46 @@ fn tiff_lzw_uncompressed(data: &mut Vec<u8>, tags: &Ifd, le: bool, root: usize) 
     }
     Ok(())
 }
+fn count_tiff_pages(data: &[u8], first: usize, le: bool) -> Result<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut at = first;
+    let mut pages = 0usize;
+    while at != 0 {
+        if !seen.insert(at) {
+            return Err(invalid("cyclic TIFF directory"));
+        }
+        pages += 1;
+        if pages > 65535 {
+            return Err(invalid("too many TIFF pages"));
+        }
+        let n = u16_at(data, at, le)? as usize;
+        let next_at = at
+            .checked_add(2)
+            .and_then(|v| v.checked_add(n.checked_mul(12)?))
+            .ok_or_else(|| invalid("TIFF IFD overflow"))?;
+        at = u32_at(data, next_at, le)? as usize;
+    }
+    Ok(pages.max(1))
+}
 fn decode_tiff(data: &[u8]) -> Result<DecodedBitmap> {
     let exif = parse_exif(data)?;
     let tags = &exif.root;
     let photo = tag_num(tags, 262, 1.) as u16;
-    let bits = tag_num(tags, 258, 8.) as u8;
-    let planar = tag_num(tags, 284, 1.) == 2.;
+    let raw_bits = tag_num(tags, 258, 8.);
     let floating = tag_num(tags, 339, 1.) == 3.;
-    let channels = tag_num(tags, 277, 1.) as usize;
+    if !raw_bits.is_finite() || raw_bits < 1. || raw_bits > 64. || raw_bits.fract() != 0. {
+        return Err(invalid("invalid TIFF BitsPerSample"));
+    }
+    let bits = raw_bits as u8;
+    if floating && !matches!(bits, 16 | 32 | 64) {
+        return Err(invalid("invalid floating-point TIFF bit depth"));
+    }
+    let planar = tag_num(tags, 284, 1.) == 2.;
+    let raw_channels = tag_num(tags, 277, 1.);
+    if !raw_channels.is_finite() || raw_channels < 1. || raw_channels.fract() != 0. {
+        return Err(invalid("invalid TIFF SamplesPerPixel"));
+    }
+    let channels = raw_channels as usize;
     if channels > 5 {
         return Err(Error::Unsupported("multispectral TIFF".into()));
     }
@@ -330,6 +404,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedBitmap> {
     let mut source = data.to_vec();
     let le = data.starts_with(b"II");
     let root = u32_at(data, 4, le)? as usize;
+    let pages = count_tiff_pages(data, root, le)?;
     if tag_num(tags, 259, 1.) == 5. {
         tiff_lzw_uncompressed(&mut source, tags, le, root)?;
     }
@@ -391,7 +466,7 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedBitmap> {
             ColorModel::Cmyk => 4,
             _ => 3,
         };
-        if base_channels < count {
+        if base_channels < count || base_channels + i >= channels {
             return Err(invalid("TIFF missing channels"));
         }
         out.samples = Image::from_shape_fn((h as usize, w as usize, count + 1), |(y, x, c)| {
@@ -417,10 +492,10 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedBitmap> {
     if photo == 3 {
         let palette = tags.get(&320).ok_or_else(|| invalid("TIFF missing palette"))?.numbers();
         let len = palette.len() / 3;
-        if len == 0 {
-            return Err(invalid("empty TIFF palette"));
+        if len == 0 || palette.iter().any(|v| !v.is_finite()) {
+            return Err(invalid("empty or non-finite TIFF palette"));
         }
-        if out.samples.iter().any(|v| *v < 0. || *v as usize >= len) {
+        if out.samples.iter().any(|v| !v.is_finite() || *v < 0. || *v as usize >= len) {
             return Err(invalid("TIFF palette index"));
         }
         out.samples = Image::from_shape_fn((h as usize, w as usize, 3), |(y, x, c)| {
@@ -461,7 +536,13 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedBitmap> {
             2f64.powi(bits as i32 - 1),
             max as f64,
         ]);
-        if coef.len() != 3 || refs.len() != 6 || coef[1] <= 0. {
+        if coef.len() != 3
+            || refs.len() != 6
+            || !max.is_finite()
+            || max <= 0.
+            || coef.iter().chain(&refs).any(|v| !v.is_finite())
+            || coef[1] <= 0.
+        {
             return Err(invalid("TIFF YCbCr tags"));
         }
         for mut row in out.samples.outer_iter_mut() {
@@ -484,37 +565,40 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedBitmap> {
         out.divisor = 1.;
     }
     if let Some(e) = tags.get(&34675) {
+        if e.data.len() > MAX_ICC_BYTES {
+            return Err(invalid("ICC profile too large"));
+        }
         out.profile = Some(Profile::Embedded(e.data.clone()));
     } else if matches!(model, ColorModel::Gray | ColorModel::Rgb)
         && [318, 319, 301].iter().any(|t| tags.contains_key(t))
     {
         let white = tags.get(&318).map(|e| e.numbers()).unwrap_or(vec![0.3127, 0.329]);
         let prim = tags.get(&319).map(|e| e.numbers()).unwrap_or(vec![0.64, 0.33, 0.30, 0.60, 0.15, 0.06]);
-        if white.len() != 2 || prim.len() != 6 || white.iter().chain(&prim).any(|v| !v.is_finite()) {
+        if white.len() != 2 || prim.len() != 6 {
             return Err(invalid("TIFF chromaticities"));
         }
-        out.profile = Some(Profile::Calibrated {
-            model,
-            white: [white[0], white[1]],
-            primaries: if model == ColorModel::Rgb {
-                Some([prim[0], prim[1], prim[2], prim[3], prim[4], prim[5]])
-            } else {
-                None
-            },
-            gamma: None,
-            transfer: tags
-                .get(&301)
-                .map(|e| e.numbers().iter().map(|v| *v as f32 / 65535.).collect())
-                .unwrap_or_default(),
-        });
-    }
-    let mut pages = 1;
-    while decoder.more_images() {
-        decoder.next_image().map_err(codec)?;
-        pages += 1;
-        if pages > 65535 {
-            return Err(invalid("too many TIFF pages"));
+        let white = [white[0], white[1]];
+        let primaries = if model == ColorModel::Rgb {
+            Some([prim[0], prim[1], prim[2], prim[3], prim[4], prim[5]])
+        } else {
+            None
+        };
+        if !valid_chromaticities(white, primaries) {
+            return Err(invalid("TIFF chromaticities"));
         }
+        let transfer = if let Some(e) = tags.get(&301) {
+            if e.count as usize > MAX_TRANSFER_ENTRIES {
+                return Err(invalid("TIFF TransferFunction too large"));
+            }
+            let values: Vec<f32> = e.numbers().iter().map(|v| *v as f32 / 65535.).collect();
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err(invalid("non-finite TIFF TransferFunction"));
+            }
+            values
+        } else {
+            vec![]
+        };
+        out.profile = Some(Profile::Calibrated { model, white, primaries, gamma: None, transfer });
     }
     if pages > 1 {
         out.info.insert("pages".into(), json!(pages));
@@ -535,7 +619,7 @@ fn webp_allocation_is_bounded() {
 /// Port of `luma/rasterio.py read_bitmap`'s decode stage, including Pillow-compatible JPEG draft scaling.
 pub fn decode_bitmap(path: impl AsRef<Path>, options: &LoadOptions) -> Result<DecodedBitmap> {
     let path = path.as_ref();
-    let data = std::fs::read(path)?;
+    let data = crate::metadata::read_bounded(path, crate::metadata::MAX_FILE_READ_BYTES)?;
     let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
     if ext == "avif" {
         return modern::avif(&data);
@@ -561,8 +645,12 @@ pub fn decode_bitmap(path: impl AsRef<Path>, options: &LoadOptions) -> Result<De
         d.read_image(&mut bytes).map_err(codec)?;
         let mut out = base(from_bytes(h as usize, w as usize, c, bytes)?, ColorModel::Rgb, "WEBP · 8-bit", 8);
         out.orientation = source_orientation(&data);
-        out.profile =
-            webp_chunks(&data)?.into_iter().find(|(k, _)| k == b"ICCP").map(|(_, p)| Profile::Embedded(p.to_vec()));
+        if let Some((_, p)) = webp_chunks(&data)?.into_iter().find(|(k, _)| k == b"ICCP") {
+            if p.len() > MAX_ICC_BYTES {
+                return Err(invalid("ICC profile too large"));
+            }
+            out.profile = Some(Profile::Embedded(p.to_vec()));
+        }
         return Ok(out);
     }
     if data.starts_with(b"BM") {
@@ -572,19 +660,22 @@ pub fn decode_bitmap(path: impl AsRef<Path>, options: &LoadOptions) -> Result<De
         let bits = u16_at(&data, if dib == 12 { 24 } else { 28 }, true)?;
         let mut gray = false;
         let mut boolean = false;
-        if bits <= 8 {
-            let count = if dib == 12 {
-                1usize << bits
+        if (1..=8).contains(&bits) {
+            let max_entries = 1usize << bits;
+            let count = if dib == 12 || dib < 40 {
+                max_entries
             } else {
                 let n = u32_at(&data, 46, true)? as usize;
                 if n == 0 {
-                    1usize << bits
+                    max_entries
                 } else {
-                    n
+                    n.min(max_entries)
                 }
             };
             let stride = if dib == 12 { 3 } else { 4 };
-            let palette = crate::metadata::get(&data, 14 + dib, count * stride)?;
+            let pal_offset = 14usize.checked_add(dib).ok_or_else(|| invalid("BMP header overflow"))?;
+            let pal_len = count.checked_mul(stride).ok_or_else(|| invalid("BMP palette overflow"))?;
+            let palette = crate::metadata::get(&data, pal_offset, pal_len)?;
             gray = (0..count).all(|i| {
                 palette[i * stride..i * stride + 3] == [if count == 2 { (i * 255) as u8 } else { i as u8 }; 3]
             });
@@ -670,6 +761,9 @@ pub fn load_image_with_decoder(
             for ((y, x, _), v) in samples.indexed_iter_mut() {
                 *v = if a[[y, x]] > 0. { *v / a[[y, x]] } else { 0. };
             }
+            if samples.iter().any(|v| !v.is_finite()) {
+                return Err(invalid("non-finite unassociated alpha samples"));
+            }
         }
     }
     let wide = options.working_space == "ProPhoto";
@@ -687,6 +781,9 @@ pub fn load_image_with_decoder(
         );
         if model == ColorModel::Cmyk {
             samples *= 100.;
+            if samples.iter().any(|v| !v.is_finite()) {
+                return Err(invalid("non-finite CMYK samples"));
+            }
         }
         cms.convert(&samples, model, &source, &cms.profile_bytes(&destination)?)?
     } else if decoded.model == ColorModel::Lab {
@@ -711,6 +808,9 @@ pub fn load_image_with_decoder(
             "태그 없는 sRGB"
         }));
         let values = if decoded.linear { values } else { grainy_color::to_linear(&values) };
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(invalid("non-finite linear samples"));
+        }
         if wide {
             cms.convert(
                 &values,
