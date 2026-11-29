@@ -28,6 +28,9 @@ fn base(out: &Path, cpp: bool) -> cc::Build {
             b.flag("/EHsc");
         }
     } else {
+        if cpp {
+            b.std("c++14");
+        }
         b.flag("-include").flag(symbols.to_str().expect("native header path"));
         b.flag("-fno-fast-math").flag("-ffp-contract=off");
     }
@@ -62,13 +65,9 @@ fn main() {
             .define("USE_LCMS2", None);
         b
     };
-    // These upstream translation units use their native parallel paths on MSVC.
-    // The MSVC X-Trans derivative below preserves the serial order of dependent tiles.
-    // Other platforms retain the serial build until their toolchains are verified: on macOS
-    // Apple's clang has no OpenMP (Homebrew's libomp is never used), so every file is compiled
-    // without `-fopenmp`, `_OPENMP` stays undefined and LibRaw takes its serial path, which
-    // gives the same pixels. Everything here follows the target (`CARGO_CFG_*`), never the host,
-    // so a cross build for the other Mac architecture uses the same flags.
+    // AHD, X-Trans and postprocessing use the Rust worker's Rayon pool on both platforms.
+    // Only the two upstream decoders below need MSVC OpenMP. Apple Clang compiles the
+    // same Rayon hooks for either Mac architecture without a libomp dependency.
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let parallel_names = ["crx.cpp", "fuji_compressed.cpp"];
     let mut all_sources: Vec<PathBuf> = sources(&raw.join("src"), "cpp", true)
