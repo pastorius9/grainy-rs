@@ -131,7 +131,7 @@ impl Gpu {
             }
         }
 
-        let strength = (s.f64("film_strength").clamp(0.0, 100.0) / 100.0) as f32;
+        let strength = s.film_mix() as f32;
         let is_bw = built.channels == 1;
         let drt_active = grainy_tone::mapping::active(s);
         let tone_v = s.f64("tone_version");

@@ -102,14 +102,14 @@ pub fn built_in() -> &'static [(String, Value)] {
 /// Port of `all_presets` in `refresh_presets`: the built-in presets, then the catalogue's (a user preset named
 /// like a built-in one takes its place in the list, as a Python dict merge does).
 pub fn all_presets(user: &[(String, Value)]) -> Vec<(String, Value)> {
-    let mut all: Vec<(String, Value)> = built_in().to_vec();
-    for (name, value) in user {
-        match all.iter_mut().find(|(n, _)| n == name) {
-            Some(slot) => slot.1 = value.clone(),
-            None => all.push((name.clone(), value.clone())),
-        }
-    }
-    all
+    preset_rows(user).into_iter().cloned().collect()
+}
+
+/// Preserve catalog overrides and order while borrowing the potentially large profile records.
+pub(crate) fn preset_rows(user: &[(String, Value)]) -> Vec<&(String, Value)> {
+    let mut rows: Vec<_> = built_in().iter().map(|row| user.iter().find(|u| u.0 == row.0).unwrap_or(row)).collect();
+    rows.extend(user.iter().filter(|u| !built_in().iter().any(|b| b.0 == u.0)));
+    rows
 }
 
 // ---- where the presets are kept ---------------------------------------------------------------------------------
@@ -450,9 +450,43 @@ pub fn at_amount(base: &Settings, target: &Settings, percent: f64) -> Settings {
             },
         }
     }
+    // Keep the target control points' x positions and scale their vertical displacement.
+    // The renderer still evaluates the resulting point list with its original curve routine.
+    fn curve_at_amount(from: &Value, to: &Value, t: f64) -> Value {
+        let (Some(base), Some(points)) = (from.as_array(), to.as_array()) else { return to.clone() };
+        let mut out = points.clone();
+        for point in &mut out {
+            let (Some(x), Some(y)) = (point[0].as_f64(), point[1].as_f64()) else { return to.clone() };
+            let mut reference = x;
+            for pair in base.windows(2) {
+                if let (Some(x0), Some(y0), Some(x1), Some(y1)) =
+                    (pair[0][0].as_f64(), pair[0][1].as_f64(), pair[1][0].as_f64(), pair[1][1].as_f64())
+                {
+                    if x >= x0 && x <= x1 && x1 > x0 {
+                        reference = y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+                        break;
+                    }
+                }
+            }
+            point[1] = Value::from((reference + (y - reference) * t).clamp(0., 1.));
+        }
+        Value::Array(out)
+    }
     let mut result = target.clone();
     for (key, value) in &mut result.0 {
         if base.value(key) == value {
+            continue;
+        }
+        if key == "curve" {
+            *value = curve_at_amount(base.value(key), value, t);
+            continue;
+        }
+        if key == "rgb_curves" {
+            if let Some(curves) = value.as_array_mut() {
+                for (i, curve) in curves.iter_mut().enumerate() {
+                    *curve = curve_at_amount(&base.value(key)[i], curve, t);
+                }
+            }
             continue;
         }
         if matches!(
@@ -468,13 +502,18 @@ pub fn at_amount(base: &Settings, target: &Settings, percent: f64) -> Settings {
                 | "masks"
                 | "healing"
                 | "guides"
-                | "curve"
-                | "rgb_curves"
         ) {
             continue;
         }
         if value.is_number() || matches!(key.as_str(), "hsl" | "grading" | "calibration" | "parametric" | "bw_mix") {
             *value = interpolate(base.value(key), value, t);
+        }
+    }
+    for (asset, amount) in
+        [("film_look", "film_preset_amount"), ("creative_profile", "profile_amount"), ("dcp_profile", "dcp_amount")]
+    {
+        if target.bool(asset) && base.value(asset) != target.value(asset) {
+            result.set(amount, (target.f64(amount) * t).clamp(0., 200.));
         }
     }
     result
@@ -591,8 +630,7 @@ pub fn ensure_loaded(cx: &mut AppContext) {
 pub fn apply(cx: &mut AppContext, name: &str) {
     let Some(photo) = cx.doc.current() else { return };
     let (id, path) = (photo.id, photo.path.clone());
-    let user = cx.state::<PresetState>().user.clone();
-    let Some((_, preset)) = all_presets(&user).into_iter().find(|(n, _)| n == name) else { return };
+    let Some(preset) = preset(&cx.state::<PresetState>().user, name).cloned() else { return };
     let edit = cx.doc.edit_mut();
     edit.commit("보정 변경");
     let (settings, version) = (edit.settings().clone(), edit.version());
@@ -626,7 +664,11 @@ pub fn apply(cx: &mut AppContext, name: &str) {
 /// The click on a film of the tree: `StudioTools.change_film`.
 pub fn film(cx: &mut AppContext, id: &str) {
     if cx.doc.current().is_some() {
+        let base = cx.settings().clone();
         cx.change_film(id);
+        let target = cx.settings().clone();
+        let owner = version(cx);
+        cx.state::<PresetState>().applied = Some(AppliedPreset { version: owner, base, target, amount: 100. });
     }
 }
 

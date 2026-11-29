@@ -103,6 +103,7 @@
    "grain_roughness"
   ],
   "film": [
+   "film_preset_amount",
    "film_look",
    "film_strength"
   ],

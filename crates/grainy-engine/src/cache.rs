@@ -53,7 +53,7 @@ pub const GEOMETRY_KEYS: [&str; 25] = [
     "upright_crop",
 ];
 /// Settings of the tone stage (`engine.TONE_KEYS`).
-pub const TONE_KEYS: [&str; 23] = [
+pub const TONE_KEYS: [&str; 24] = [
     "exposure",
     "temperature",
     "tint",
@@ -71,6 +71,7 @@ pub const TONE_KEYS: [&str; 23] = [
     "tone_version",
     "film_look",
     "film_strength",
+    "film_preset_amount",
     "working_space",
     "tone_mapping",
     "drt_contrast",

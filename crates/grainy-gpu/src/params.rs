@@ -34,6 +34,7 @@ pub(crate) const TONE_KEYS: &[&str] = &[
     "tone_version",
     "film_look",
     "film_strength",
+    "film_preset_amount",
     "working_space",
     "tone_mapping",
     "drt_contrast",

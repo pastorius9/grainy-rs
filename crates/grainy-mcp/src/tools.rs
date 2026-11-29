@@ -275,7 +275,7 @@ pub(crate) fn develop_definitions() -> &'static [Value] {
         let mut tools = definitions().to_vec();
         let apply = tools.iter_mut().find(|v| v["name"] == "apply_edits").expect("registered apply_edits");
         let properties = &mut apply["inputSchema"]["properties"]["edits"]["items"]["properties"];
-        for key in ["dcp_amount", "profile_amount"] {
+        for key in ["film_preset_amount", "dcp_amount", "profile_amount"] {
             properties["set"]["properties"][key] = json!({"type":"number","minimum":0,"maximum":200});
             properties["add"]["properties"][key] = json!({"type":"number"});
         }

@@ -115,9 +115,9 @@ pub fn tone_encoded(a: ArrayView3<'_, f32>, s: &Settings, film: Option<FilmRende
         pixels_mut(&mut print, |p| p.iter_mut().for_each(|v| *v = to_srgb_value(*v)));
         print
     });
-    let strength = s.f64("film_strength").clamp(0.0, 100.0) / 100.0;
+    let strength = s.film_mix();
     if let Some(print) = &film {
-        if strength >= 1.0 {
+        if strength == 1.0 {
             return Ok(print.clone());
         }
     }
