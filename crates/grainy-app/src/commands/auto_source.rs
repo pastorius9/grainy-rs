@@ -2,6 +2,7 @@
 //! preparation can join the same decode. Only the current slot stays in the context.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use grainy_core::Settings;
@@ -11,9 +12,18 @@ use crate::AppContext;
 
 pub(crate) const SIZE: usize = 1800;
 
+/// On-disk file stamp `(mtime, byte_len)` used to invalidate cached decoded sources when an external editor saves.
+type FileStamp = Option<(Option<SystemTime>, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
 /// Inputs read by files::load_photo: the raster working space and the effective RAW decoder.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct LoadSettings {
+    stamp: FileStamp,
     space: String,
     camera: bool,
 }
@@ -24,7 +34,7 @@ impl LoadSettings {
             .extension()
             .and_then(|v| v.to_str())
             .is_some_and(|ext| RAW_EXTENSIONS.iter().any(|raw| raw.eq_ignore_ascii_case(ext)));
-        Self { space: s.str("working_space").to_owned(), camera: raw && grainy_raw::rawcolor::enabled(s) }
+        Self { stamp: file_stamp(path), space: s.str("working_space").to_owned(), camera: raw && grainy_raw::rawcolor::enabled(s) }
     }
 }
 
@@ -173,6 +183,24 @@ mod tests {
         s.set("raw_mode", "legacy");
         assert!(Arc::ptr_eq(&raster, &sources.slot(Path::new("generated.png"), &s, false)));
         assert!(!Arc::ptr_eq(&raster, &sources.slot(Path::new("other.png"), &s, true)));
+    }
+
+    #[test]
+    fn an_external_save_invalidates_the_auto_source() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("edit.tif");
+        let s = grainy_core::defaults();
+        let mut sources = Sources::default();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([255, 0, 0])).save(&path).unwrap();
+        let first = sources.slot(&path, &s, false);
+        let before = first.load(&s).unwrap().pixels().clone();
+        let stamp = path.metadata().unwrap().modified().unwrap();
+        image::RgbImage::from_pixel(4, 4, image::Rgb([0, 255, 0])).save(&path).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(stamp + std::time::Duration::from_secs(2)).unwrap();
+        let second = sources.slot(&path, &s, true);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_ne!(second.load(&s).unwrap().pixels(), &before);
     }
 
     #[test]

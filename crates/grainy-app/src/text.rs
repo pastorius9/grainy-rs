@@ -6,6 +6,58 @@ use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
 pub const ENGLISH: &[(&str, &str)] = &[
+    ("커브 점의 수가 올바르지 않습니다.", "Invalid number of curve points."),
+    ("XMP 문서의 중첩이 지원 범위를 넘었습니다.", "The XMP document is nested too deeply."),
+    ("XMP 파일이 지원 크기를 넘었습니다.", "The XMP file exceeds the size limit."),
+    ("검색 조건의 중첩이 지원 범위를 넘었습니다.", "The search rules are nested too deeply."),
+    ("모델 이름 또는 세션 ID가 올바르지 않습니다.", "Invalid model name or session ID."),
+    ("렌즈 프로파일 파일이 지원 크기(16MB)를 넘었습니다.", "The lens profile exceeds the 16 MB limit."),
+    ("Lightroom 카탈로그 셀 크기가 지원 한도를 넘었습니다.", "A Lightroom catalog cell exceeds the size limit."),
+    ("Lightroom 카탈로그 바이너리 크기가 지원 한도를 넘었습니다.", "A binary value in the Lightroom catalog exceeds the size limit."),
+    ("카탈로그가 사용 중이어서 안전 백업을 만들 수 없습니다.", "The catalog is busy. A safety backup could not be created."),
+    ("프리셋 파일이 지원 크기(16MB)를 넘었습니다.", "The preset file exceeds the 16 MB limit."),
+    ("프로파일 파일이 지원 크기(16MB)를 넘었습니다.", "The profile file exceeds the 16 MB limit."),
+    ("사진 경로가 비어 있습니다.", "The photo path is empty."),
+    ("현재 열려 있는 라이브러리와 같은 폴더입니다.", "This is the folder of the open library."),
+    ("파이썬 Grainy 미리보기 폴더를 읽지 못했습니다.", "Could not read the Python Grainy preview folder."),
+    ("소스 폴더가 심볼릭 링크입니다.", "The source folder is a symbolic link."),
+    ("소스 폴더가 디렉터리가 아닙니다.", "The source path is not a directory."),
+    ("가져올 파일 수가 지원 한도를 넘었습니다.", "The import exceeds the file count limit."),
+    ("카메라 프로파일 JSON 중첩이 너무 깊습니다.", "The camera profile JSON is nested too deeply."),
+    ("렌즈 보정 XML 중첩 한도를 초과했습니다.", "The lens correction XML is nested too deeply."),
+    ("렌즈 데이터베이스 XML 파일이 지원 크기를 넘었습니다.", "The lens database XML exceeds the size limit."),
+    ("렌즈 데이터베이스 XML이 UTF-8이 아닙니다.", "The lens database XML is not UTF-8."),
+    ("안전 백업 파일 이름을 만들 수 없습니다.", "Could not create a filename for the safety backup."),
+    ("원본과 같은 위치로 내보낼 수 없습니다.", "Export to a different location from the original."),
+    ("XMP 문서 구문을 읽지 못했습니다.", "Could not parse the XMP document."),
+    ("{0} (복구 실패: {1})", "{0} (recovery failed: {1})"),
+    ("{0} (원래 폴더 복구 실패: {1})", "{0} (could not restore the original folder: {1})"),
+    ("크리에이티브 프로파일 파일은 16 MiB 이하여야 합니다.", "Creative profile exceeds 16 MiB"),
+    ("테이블 데이터가 잘렸습니다.", "Truncated table"),
+    ("지원하지 않는 룩 테이블 버전입니다.", "Unsupported look table version"),
+    ("룩 테이블의 크기가 올바르지 않습니다.", "Invalid look table dimensions"),
+    ("지원하지 않는 RGB 원색입니다.", "Unsupported RGB primaries"),
+    ("지원하지 않는 RGB 전달 함수입니다.", "Unsupported RGB transfer function"),
+    ("지원하지 않는 RGB 테이블 버전입니다.", "Unsupported RGB table version"),
+    ("RGB 테이블의 크기가 올바르지 않습니다.", "Invalid RGB table dimensions"),
+    ("지원하지 않는 RGB 색역 매핑입니다.", "Unsupported RGB gamut mapping"),
+    ("큐브의 값이 올바르지 않습니다.", "Invalid cube value"),
+    ("큐브의 행이 올바르지 않습니다.", "Invalid cube row"),
+    ("큐브의 크기는 2~128이어야 합니다.", "Cube size must be 2–128"),
+    ("큐브의 크기가 올바르지 않습니다.", "Invalid cube size"),
+    ("큐브에 알 수 없는 지시문이나 값이 있습니다.", "Unexpected cube directive or sample"),
+    ("큐브가 불완전하거나 입력 범위가 올바르지 않습니다.", "Incomplete cube or invalid input domain"),
+    ("내장된 크리에이티브 룩이나 RGB 테이블이 없습니다.", "No embedded creative look or RGB table"),
+    ("RGB 테이블의 강도가 올바르지 않습니다.", "Invalid RGB table amount"),
+    ("룩 테이블의 해시가 올바르지 않습니다.", "Invalid LookTable digest"),
+    ("RGB 테이블의 해시가 올바르지 않습니다.", "Invalid RGBTable digest"),
+    ("프로파일 테이블이 너무 큽니다.", "Big table is too large"),
+    ("프로파일 테이블 인코딩이 올바르지 않습니다.", "Invalid big table encoding"),
+    ("프로파일 테이블 값이 허용 범위를 넘었습니다.", "Big table overflow"),
+    ("프로파일 테이블이 잘렸습니다.", "Truncated big table"),
+    ("프로파일 테이블의 길이가 누락되었습니다.", "Missing big table length"),
+    ("압축을 푼 프로파일 테이블이 허용 크기를 넘었습니다.", "Big table expands beyond limit"),
+    ("프로파일 테이블 크기가 일치하지 않습니다.", "Big table size mismatch"),
     ("DNG 내장 게인 맵", "Embedded DNG gain map"),
     ("크리에이티브 프로파일", "Creative profiles"),
     ("프로파일 추가…", "Add profile…"),
@@ -580,6 +632,14 @@ fn tr_dynamic_line(line: &str) -> String {
     if !contains_hangul(&exact) {
         return exact;
     }
+    for (marker, template) in [
+        (" (복구 실패: ", "{0} (복구 실패: {1})"),
+        (" (원래 폴더 복구 실패: ", "{0} (원래 폴더 복구 실패: {1})"),
+    ] {
+        if let Some((reason, cause)) = line.strip_suffix(')').and_then(|s| s.rsplit_once(marker)) {
+            return tr_with(template, &[&tr_dynamic_line(reason), &tr_dynamic_line(cause)]);
+        }
+    }
     if let Some(rest) = line.strip_suffix(" 이전") {
         return format!("Before {}", tr_dynamic_line(rest));
     }
@@ -686,7 +746,19 @@ mod tests {
     fn tr_dynamic_translates_history_and_display_in_english() {
         let prev = grainy_i18n::language();
         grainy_i18n::set_language(Language::English);
+        for (source, english) in [
+            ("크리에이티브 프로파일", "Creative profiles"),
+            ("이 단계에서 스냅샷 만들기", "Create snapshot from this step"),
+            ("DNG 내장 게인 맵", "Embedded DNG gain map"),
+            ("프리셋 강도", "Preset amount"),
+            ("그림자 색조", "Shadows Tint"),
+        ] {
+            assert_eq!(tr(source), english);
+        }
         for sample in [
+            "렌즈 프로파일 파일이 지원 크기(16MB)를 넘었습니다.",
+            "사진 경로가 비어 있습니다. (복구 실패: 소스 폴더가 디렉터리가 아닙니다.)",
+            "일치하는 렌즈 프로파일이 없습니다.",
             "보정 변경 이전",
             "Lightroom 상태 · 이름 없는 상태",
             "먼지 4개 제거 이전",

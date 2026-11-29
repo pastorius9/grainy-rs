@@ -40,7 +40,7 @@ fn load(path: &Path) -> Result<Value, String> {
 fn choose(cx: &mut AppContext, existing: Option<PathBuf>) {
     let dialog = existing
         .is_none()
-        .then(|| rfd::AsyncFileDialog::new().add_filter("Creative profiles", &["cube", "xmp"]).pick_file());
+        .then(|| rfd::AsyncFileDialog::new().add_filter(tr("크리에이티브 프로파일"), &["cube", "xmp"]).pick_file());
     let owner = (cx.document_generation, cx.doc.current_id(), cx.doc.edit().version());
     cx.jobs.spawn(
         "creative-profile",
@@ -70,7 +70,12 @@ fn choose(cx: &mut AppContext, existing: Option<PathBuf>) {
                     edit.commit("크리에이티브 프로파일");
                     cx.before = false;
                 }
-                Err(message) => cx.status = message,
+                Err(message) => {
+                    cx.status = crate::text::ENGLISH.iter()
+                        .find(|(_, english)| *english == message)
+                        .map(|(source, _)| tr(source))
+                        .unwrap_or(message);
+                }
                 Ok(None) => (),
             }
         },

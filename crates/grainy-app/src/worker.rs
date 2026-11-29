@@ -7,7 +7,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use grainy_codecs::ColorManager;
 use grainy_core::Settings;
@@ -341,20 +341,11 @@ struct PrefetchedView {
     ready: OnceLock<Arc<Photo>>,
 }
 
-/// On-disk file stamp `(mtime, byte_len)` used to invalidate cached decoded sources when an external editor saves.
-type FileStamp = Option<(Option<SystemTime>, u64)>;
-
-fn file_stamp(path: &Path) -> FileStamp {
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.modified().ok(), meta.len()))
-}
-
 /// A loaded source and what a develop needs to know about it.
 struct Source {
     path: PathBuf,
     resolution: Resolution,
     load_settings: LoadSettings,
-    file_stamp: FileStamp,
     photo: Arc<Photo>,
     token: u64,
     /// The file's oriented, uncropped (width, height).
@@ -424,22 +415,24 @@ fn load(
     resolution: Resolution,
     offline: Option<(PathBuf, i64)>,
 ) -> Result<Source, String> {
+    // Associate pixels with the file observed before decode, even if an editor saves mid-read.
+    let key = LoadSettings::new(path, settings);
     let load_limit = if offline.is_some() { usize::MAX } else { max_size.unwrap_or(usize::MAX) };
     let loaded = match offline {
         Some((directory, id)) => offline_photo(&directory, id, settings)?,
         None if max_size.is_none() => {
             let (photo, metadata) =
                 grainy_engine::files::load_full_preview(path, settings).map_err(|e| e.to_string())?;
-            return Ok(loaded_source(path, settings, token, resolution, load_limit, photo, metadata));
+            return Ok(loaded_source(path, key, token, resolution, load_limit, photo, metadata));
         }
         None => load_photo(path, max_size, settings).map_err(|e| e.to_string())?,
     };
-    Ok(loaded_source(path, settings, token, resolution, load_limit, Arc::new(loaded.photo), loaded.metadata))
+    Ok(loaded_source(path, key, token, resolution, load_limit, Arc::new(loaded.photo), loaded.metadata))
 }
 
 fn loaded_source(
     path: &Path,
-    settings: &Settings,
+    load_settings: LoadSettings,
     token: u64,
     resolution: Resolution,
     load_limit: usize,
@@ -454,8 +447,7 @@ fn loaded_source(
     Source {
         path: path.to_path_buf(),
         resolution,
-        load_settings: LoadSettings::new(path, settings),
-        file_stamp: file_stamp(path),
+        load_settings,
         photo,
         token,
         original,
@@ -566,7 +558,7 @@ impl PreviewState {
     /// The fit source `at` reduced to `long` pixels on its long side with the preview loader's filter, kept
     /// until the source or the size changes. The develop's spatial operations scale with the source
     /// (`original_size`), so the reduced picture is the full one seen at the screen's size.
-    fn reduce(&mut self, at: usize, long: usize, settings: &Settings) -> Result<(), String> {
+    fn reduce(&mut self, at: usize, long: usize) -> Result<(), String> {
         let parent = &mut self.sources[at];
         if self.reduced.as_ref().is_some_and(|(token, size, _)| *token == parent.token && *size == long) {
             return Ok(());
@@ -583,8 +575,7 @@ impl PreviewState {
         let source = Source {
             path: parent.path.clone(),
             resolution: parent.resolution,
-            load_settings: LoadSettings::new(&parent.path, settings),
-            file_stamp: parent.file_stamp,
+            load_settings: parent.load_settings.clone(),
             photo,
             token: self.tokens,
             original: parent.original,
@@ -600,9 +591,9 @@ impl PreviewState {
         if self.zoom_source.as_ref().is_some_and(|slot| slot.path != job.path || slot.key != key) {
             self.zoom_source = None;
         }
-        let stamp = file_stamp(&job.path);
+
         if let Some(at) = self.sources.iter().position(|s| {
-            s.path == job.path && s.resolution == job.resolution && s.load_settings == key && s.file_stamp == stamp
+            s.path == job.path && s.resolution == job.resolution && s.load_settings == key
         }) {
             // Most recently used last.
             let source = self.sources.remove(at);
@@ -623,10 +614,10 @@ impl PreviewState {
                 &job.settings,
             )
             .map_err(|e| e.to_string())?;
-            self.analysis_seed = seed.map(|seed| (job.path.clone(), key, seed));
+            self.analysis_seed = seed.map(|seed| (job.path.clone(), key.clone(), seed));
             loaded_source(
                 &job.path,
-                &job.settings,
+                key,
                 self.tokens,
                 job.resolution,
                 PREVIEW_SIZE,
@@ -642,7 +633,7 @@ impl PreviewState {
                 .and_then(|decoded| decoded.take_matching(&job.path, &job.settings));
             match prepared {
                 Some((photo, metadata)) => {
-                    loaded_source(&job.path, &job.settings, self.tokens, job.resolution, usize::MAX, photo, metadata)
+                    loaded_source(&job.path, key, self.tokens, job.resolution, usize::MAX, photo, metadata)
                 }
                 None => load(&job.path, None, &job.settings, self.tokens, job.resolution, None)?,
             }
@@ -689,9 +680,8 @@ impl PreviewState {
     /// open photo's source stays). Errors are left for the real load to report.
     fn prefetch(&mut self, job: &PrefetchJob) -> bool {
         let key = LoadSettings::new(&job.path, &job.settings);
-        let stamp = file_stamp(&job.path);
         if self.sources.iter().any(|s| {
-            s.path == job.path && s.resolution == Resolution::Fit && s.load_settings == key && s.file_stamp == stamp
+            s.path == job.path && s.resolution == Resolution::Fit && s.load_settings == key
         }) || !grainy_library::file_access::present(&job.path)
         {
             return false;
@@ -778,7 +768,7 @@ impl PreviewState {
         }
         let reduce = fit_long.filter(|&long| self.sources[at].would_reduce(long));
         if let Some(long) = reduce {
-            self.reduce(at, long, &job.settings)?;
+            self.reduce(at, long)?;
         }
         let source = match (&self.reduced, reduce) {
             (Some((_, _, reduced)), Some(_)) => reduced,
@@ -987,7 +977,7 @@ fn a_neighbours_prepared_fit_matches_only_its_exact_view_size() {
     let hint = Arc::new(PrefetchedView { long: 96, ready: OnceLock::from(target.clone()) });
     state.sources.push(loaded_source(
         path,
-        &settings,
+        LoadSettings::new(path, &settings),
         1,
         Resolution::Fit,
         PREVIEW_SIZE,
@@ -996,13 +986,13 @@ fn a_neighbours_prepared_fit_matches_only_its_exact_view_size() {
     ));
     state.tokens = 1;
     state.sources[0].prefetched_view = Some(hint.clone());
-    state.reduce(0, 64, &settings).unwrap();
+    state.reduce(0, 64).unwrap();
     let actual = &state.reduced.as_ref().unwrap().2.photo;
     let expected = Source::resize_fit(&original, 64).unwrap();
     assert_eq!(actual.pixels(), expected.pixels());
 
     state.sources[0].prefetched_view = Some(hint);
-    state.reduce(0, 96, &settings).unwrap();
+    state.reduce(0, 96).unwrap();
     assert!(Arc::ptr_eq(&state.reduced.as_ref().unwrap().2.photo, &target));
 }
 
@@ -1019,7 +1009,6 @@ fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
             path: path.clone(),
             resolution,
             load_settings: LoadSettings::new(&path, &job.settings),
-            file_stamp: None,
             photo: Arc::new(Photo::Linear(grainy_testkit::input("garden"))),
             token,
             original: (257, 193),
@@ -1176,9 +1165,8 @@ struct ThumbnailState {
 impl ThumbnailState {
     fn source(&mut self, path: &Path, settings: &Settings) -> Result<usize, String> {
         let key = LoadSettings::new(path, settings);
-        let stamp = file_stamp(path);
         if let Some(at) = self.sources.iter().position(|s| {
-            s.path == path && s.load_settings == key && s.file_stamp == stamp
+            s.path == path && s.load_settings == key
         }) {
             let source = self.sources.remove(at);
             self.sources.push(source);

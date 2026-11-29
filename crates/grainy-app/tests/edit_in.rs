@@ -173,6 +173,14 @@ fn edit_in_exports_watches_imports_and_stacks_with_original() {
     {
         let decoder = ImageReader::open(&edit1_path).unwrap().into_decoder().unwrap();
         assert_eq!(decoder.color_type(), ColorType::Rgb16);
+        let reference = dir.join("canonical.tif");
+        let request = grainy_engine::files::ExportRequest {
+            format: grainy_codecs::ExportFormat::Tiff16,
+            color_space: "ProPhoto RGB".into(),
+            ..Default::default()
+        };
+        grainy_engine::files::export_photo(&source, &reference, &cx.settings().0, &request).unwrap();
+        assert_eq!(image::open(&edit1_path).unwrap().into_rgb16(), image::open(reference).unwrap().into_rgb16());
         let raw = std::fs::read(&edit1_path).unwrap();
         let expected_icc = grainy_cms::profile("ProPhoto RGB").unwrap();
         assert!(

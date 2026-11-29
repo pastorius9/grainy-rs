@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use grainy_catalog::Catalog;
-use grainy_engine::files::{export_photo_with_gpu, parse_format, ExportRequest};
+use grainy_engine::files::{export_photo, parse_format, ExportRequest};
 use grainy_platform::System;
 use serde_json::{json, Value};
 
@@ -417,7 +417,6 @@ pub fn run_edit_in(cx: &mut AppContext, editor_index: usize) {
     }
     let library = cx.doc.library_folder();
     let catalog_folder = cx.doc.metadata_catalog().map(|c| c.directory().to_path_buf());
-    let gpu_enabled = cx.renderer.gpu_status().is_some_and(|s| s.enabled && s.usable);
     let editor_name = editor.display_name();
     cx.status = tr_with("{0}용 파일 준비 중…", &[&editor_name]);
 
@@ -446,26 +445,15 @@ pub fn run_edit_in(cx: &mut AppContext, editor_index: usize) {
             let request = ExportRequest {
                 format,
                 quality: 100.0,
-                longest: None,
                 color_space: editor.color_space.as_export_space().to_owned(),
                 keep_metadata: true,
                 user_metadata,
                 keywords,
                 grayscale: false,
                 dither: true,
-                jxl_lossless: false,
+                ..ExportRequest::default()
             };
-            let use_gpu = gpu_enabled
-                && std::env::var("GRAINY_GPU").as_deref() != Ok("0")
-                && !crate::context::FROZEN_TIMING.load(std::sync::atomic::Ordering::Relaxed);
-            let gpu = if use_gpu {
-                grainy_gpu::Gpu::with_adapter(grainy_gpu::AdapterKind::Hardware).ok().flatten()
-            } else {
-                None
-            };
-            let gpu_slot = std::sync::Mutex::new(gpu);
-            export_photo_with_gpu(&source_path, &output, &settings.0, &request, Some(&gpu_slot))
-                .map_err(|e| e.to_string())?;
+            export_photo(&source_path, &output, &settings.0, &request).map_err(|e| e.to_string())?;
             let initial_stamp = file_stamp(&output);
             Ok(ExportedCopy { source_id, output, editor, library, initial_stamp })
         },
