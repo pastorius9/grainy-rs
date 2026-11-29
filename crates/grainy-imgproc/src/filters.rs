@@ -398,6 +398,112 @@ fn box_row_general(src_row: &[f32], dst_row: &mut [f64], spec: &BoxRowSpec<'_>) 
         dst_row[o] = s0;
         dst_row[o + 1] = s1;
         dst_row[o + 2] = s2;
+    } else if c == 2 {
+        let (mut s0, mut s1) = (0.0_f64, 0.0_f64);
+        for k in 0..kw {
+            let xi = k as i64 - ax as i64;
+            s0 += fetch(xi, 0);
+            s1 += fetch(xi, 1);
+        }
+        for x in 0..left_end {
+            let o = x * 2;
+            dst_row[o] = s0;
+            dst_row[o + 1] = s1;
+            let add_i = x as i64 + kw as i64 - ax as i64;
+            let rem_i = x as i64 - ax as i64;
+            s0 += fetch(add_i, 0) - fetch(rem_i, 0);
+            s1 += fetch(add_i, 1) - fetch(rem_i, 1);
+        }
+        if left_end < right_start {
+            let add_s = &src_row[(left_end + kw - ax) * 2..(right_start + kw - ax) * 2];
+            let rem_s = &src_row[(left_end - ax) * 2..(right_start - ax) * 2];
+            let out_s = &mut dst_row[left_end * 2..right_start * 2];
+            for ((d, a), r) in out_s
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(add_s.as_chunks::<2>().0)
+                .zip(rem_s.as_chunks::<2>().0)
+            {
+                d[0] = s0;
+                d[1] = s1;
+                s0 += a[0] as f64 - r[0] as f64;
+                s1 += a[1] as f64 - r[1] as f64;
+            }
+        }
+        for x in right_start..last {
+            let o = x * 2;
+            dst_row[o] = s0;
+            dst_row[o + 1] = s1;
+            let add_i = x as i64 + kw as i64 - ax as i64;
+            let rem_i = x as i64 - ax as i64;
+            s0 += fetch(add_i, 0) - fetch(rem_i, 0);
+            s1 += fetch(add_i, 1) - fetch(rem_i, 1);
+        }
+        let o = last * 2;
+        dst_row[o] = s0;
+        dst_row[o + 1] = s1;
+    } else if c == 4 {
+        let (mut s0, mut s1, mut s2, mut s3) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+        for k in 0..kw {
+            let xi = k as i64 - ax as i64;
+            s0 += fetch(xi, 0);
+            s1 += fetch(xi, 1);
+            s2 += fetch(xi, 2);
+            s3 += fetch(xi, 3);
+        }
+        for x in 0..left_end {
+            let o = x * 4;
+            dst_row[o] = s0;
+            dst_row[o + 1] = s1;
+            dst_row[o + 2] = s2;
+            dst_row[o + 3] = s3;
+            let add_i = x as i64 + kw as i64 - ax as i64;
+            let rem_i = x as i64 - ax as i64;
+            s0 += fetch(add_i, 0) - fetch(rem_i, 0);
+            s1 += fetch(add_i, 1) - fetch(rem_i, 1);
+            s2 += fetch(add_i, 2) - fetch(rem_i, 2);
+            s3 += fetch(add_i, 3) - fetch(rem_i, 3);
+        }
+        if left_end < right_start {
+            let add_s = &src_row[(left_end + kw - ax) * 4..(right_start + kw - ax) * 4];
+            let rem_s = &src_row[(left_end - ax) * 4..(right_start - ax) * 4];
+            let out_s = &mut dst_row[left_end * 4..right_start * 4];
+            for ((d, a), r) in out_s
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(add_s.as_chunks::<4>().0)
+                .zip(rem_s.as_chunks::<4>().0)
+            {
+                d[0] = s0;
+                d[1] = s1;
+                d[2] = s2;
+                d[3] = s3;
+                s0 += a[0] as f64 - r[0] as f64;
+                s1 += a[1] as f64 - r[1] as f64;
+                s2 += a[2] as f64 - r[2] as f64;
+                s3 += a[3] as f64 - r[3] as f64;
+            }
+        }
+        for x in right_start..last {
+            let o = x * 4;
+            dst_row[o] = s0;
+            dst_row[o + 1] = s1;
+            dst_row[o + 2] = s2;
+            dst_row[o + 3] = s3;
+            let add_i = x as i64 + kw as i64 - ax as i64;
+            let rem_i = x as i64 - ax as i64;
+            s0 += fetch(add_i, 0) - fetch(rem_i, 0);
+            s1 += fetch(add_i, 1) - fetch(rem_i, 1);
+            s2 += fetch(add_i, 2) - fetch(rem_i, 2);
+            s3 += fetch(add_i, 3) - fetch(rem_i, 3);
+        }
+        let o = last * 4;
+        dst_row[o] = s0;
+        dst_row[o + 1] = s1;
+        dst_row[o + 2] = s2;
+        dst_row[o + 3] = s3;
     } else {
         let mut sums = vec![0.0_f64; c];
         for k in 0..kw {
@@ -429,9 +535,51 @@ fn box_vert_step(out_slice: &mut [f32], sums_slice: &mut [f64], add_slice: &[f64
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
 fn box_vert_step_avx2(out_slice: &mut [f32], sums_slice: &mut [f64], add_slice: &[f64], rem_slice: &[f64], scale: f64) {
-    box_vert_step(out_slice, sums_slice, add_slice, rem_slice, scale);
+    use std::arch::x86_64::*;
+    let len = out_slice.len().min(sums_slice.len()).min(add_slice.len()).min(rem_slice.len());
+    let vscale = _mm256_set1_pd(scale);
+    let o_ptr = out_slice.as_mut_ptr();
+    let s_ptr = sums_slice.as_mut_ptr();
+    let a_ptr = add_slice.as_ptr();
+    let r_ptr = rem_slice.as_ptr();
+    let mut i = 0usize;
+    unsafe {
+        while i + 8 <= len {
+            let s0 = _mm256_loadu_pd(s_ptr.add(i));
+            let a0 = _mm256_loadu_pd(a_ptr.add(i));
+            let r0 = _mm256_loadu_pd(r_ptr.add(i));
+            let t0 = _mm256_add_pd(s0, a0);
+            let o0 = _mm256_cvtpd_ps(_mm256_mul_pd(t0, vscale));
+            _mm256_storeu_pd(s_ptr.add(i), _mm256_sub_pd(t0, r0));
+
+            let s1 = _mm256_loadu_pd(s_ptr.add(i + 4));
+            let a1 = _mm256_loadu_pd(a_ptr.add(i + 4));
+            let r1 = _mm256_loadu_pd(r_ptr.add(i + 4));
+            let t1 = _mm256_add_pd(s1, a1);
+            let o1 = _mm256_cvtpd_ps(_mm256_mul_pd(t1, vscale));
+            _mm256_storeu_pd(s_ptr.add(i + 4), _mm256_sub_pd(t1, r1));
+
+            _mm_storeu_ps(o_ptr.add(i), o0);
+            _mm_storeu_ps(o_ptr.add(i + 4), o1);
+            i += 8;
+        }
+        while i + 4 <= len {
+            let s0 = _mm256_loadu_pd(s_ptr.add(i));
+            let a0 = _mm256_loadu_pd(a_ptr.add(i));
+            let r0 = _mm256_loadu_pd(r_ptr.add(i));
+            let t0 = _mm256_add_pd(s0, a0);
+            let o0 = _mm256_cvtpd_ps(_mm256_mul_pd(t0, vscale));
+            _mm256_storeu_pd(s_ptr.add(i), _mm256_sub_pd(t0, r0));
+            _mm_storeu_ps(o_ptr.add(i), o0);
+            i += 4;
+        }
+    }
+    if i < len {
+        box_vert_step(&mut out_slice[i..len], &mut sums_slice[i..len], &add_slice[i..len], &rem_slice[i..len], scale);
+    }
 }
 
 #[allow(unsafe_code)]
@@ -456,19 +604,202 @@ fn dispatch_box_vert_step(
     box_vert_step(out_slice, sums_slice, add_slice, rem_slice, scale);
 }
 
-/// Reusable scratch buffers for [`box_filter_into`], eliminating repeated large OS allocations
-/// and page faults across consecutive box filters of the same frame shape.
+/// Reusable scratch buffers for [`box_filter_into`] and [`box_filter_slice_into`], eliminating
+/// repeated large OS allocations and page faults across consecutive box filters of the same shape.
 #[derive(Default)]
 pub struct BoxFilterScratch {
     ring: Vec<f64>,
     sums: Vec<f64>,
     const_row: Vec<f64>,
+    pairs: Vec<(Option<usize>, Option<usize>)>,
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
 fn box_row_general_avx2(src_row: &[f32], dst_row: &mut [f64], spec: &BoxRowSpec<'_>) {
-    box_row_general(src_row, dst_row, spec);
+    use std::arch::x86_64::*;
+    let BoxRowSpec { w, c, kw, ax, border, cvals } = *spec;
+    if kw == 1 || kw == 3 || kw == 5 || !matches!(c, 2..=4) {
+        box_row_general(src_row, dst_row, spec);
+        return;
+    }
+    let fetch = |xi: i64, ch: usize| -> f64 {
+        match index(xi, w, border) {
+            Some(u) => src_row[u * c + ch] as f64,
+            None => cvals[ch],
+        }
+    };
+    let last = w - 1;
+    let left_end = ax.min(last);
+    let right_start = w.saturating_sub(kw - ax).max(left_end).min(last);
+    if c == 4 {
+        let mut s = [0.0_f64; 4];
+        for k in 0..kw {
+            let xi = k as i64 - ax as i64;
+            s[0] += fetch(xi, 0);
+            s[1] += fetch(xi, 1);
+            s[2] += fetch(xi, 2);
+            s[3] += fetch(xi, 3);
+        }
+        for x in 0..left_end {
+            let o = x * 4;
+            dst_row[o..o + 4].copy_from_slice(&s);
+            let add_i = x as i64 + kw as i64 - ax as i64;
+            let rem_i = x as i64 - ax as i64;
+            for (ch, slot) in s.iter_mut().enumerate() {
+                *slot += fetch(add_i, ch) - fetch(rem_i, ch);
+            }
+        }
+        if left_end < right_start {
+            unsafe {
+                let mut sv = _mm256_loadu_pd(s.as_ptr());
+                let mut dst_ptr = dst_row.as_mut_ptr().add(left_end * 4);
+                let mut add_ptr = src_row.as_ptr().add((left_end + kw - ax) * 4);
+                let mut rem_ptr = src_row.as_ptr().add((left_end - ax) * 4);
+                let count = right_start - left_end;
+                for _ in 0..count {
+                    _mm256_storeu_pd(dst_ptr, sv);
+                    let a = _mm256_cvtps_pd(_mm_loadu_ps(add_ptr));
+                    let r = _mm256_cvtps_pd(_mm_loadu_ps(rem_ptr));
+                    sv = _mm256_add_pd(sv, _mm256_sub_pd(a, r));
+                    dst_ptr = dst_ptr.add(4);
+                    add_ptr = add_ptr.add(4);
+                    rem_ptr = rem_ptr.add(4);
+                }
+                _mm256_storeu_pd(s.as_mut_ptr(), sv);
+            }
+        }
+        for x in right_start..last {
+            let o = x * 4;
+            dst_row[o..o + 4].copy_from_slice(&s);
+            let add_i = x as i64 + kw as i64 - ax as i64;
+            let rem_i = x as i64 - ax as i64;
+            for (ch, slot) in s.iter_mut().enumerate() {
+                *slot += fetch(add_i, ch) - fetch(rem_i, ch);
+            }
+        }
+        dst_row[last * 4..last * 4 + 4].copy_from_slice(&s);
+    } else if c == 3 {
+        let (mut s0, mut s1, mut s2) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for k in 0..kw {
+            let xi = k as i64 - ax as i64;
+            s0 += fetch(xi, 0);
+            s1 += fetch(xi, 1);
+            s2 += fetch(xi, 2);
+        }
+        for x in 0..left_end {
+            let o = x * 3;
+            dst_row[o] = s0;
+            dst_row[o + 1] = s1;
+            dst_row[o + 2] = s2;
+            let add_i = x as i64 + kw as i64 - ax as i64;
+            let rem_i = x as i64 - ax as i64;
+            s0 += fetch(add_i, 0) - fetch(rem_i, 0);
+            s1 += fetch(add_i, 1) - fetch(rem_i, 1);
+            s2 += fetch(add_i, 2) - fetch(rem_i, 2);
+        }
+        let simd_end = right_start.saturating_sub(1);
+        if left_end < simd_end {
+            unsafe {
+                let mut sv = _mm256_set_pd(0.0, s2, s1, s0);
+                let mut dst_ptr = dst_row.as_mut_ptr().add(left_end * 3);
+                let mut add_ptr = src_row.as_ptr().add((left_end + kw - ax) * 3);
+                let mut rem_ptr = src_row.as_ptr().add((left_end - ax) * 3);
+                let count = simd_end - left_end;
+                for _ in 0..count {
+                    _mm256_storeu_pd(dst_ptr, sv);
+                    let a = _mm256_cvtps_pd(_mm_loadu_ps(add_ptr));
+                    let r = _mm256_cvtps_pd(_mm_loadu_ps(rem_ptr));
+                    sv = _mm256_add_pd(sv, _mm256_sub_pd(a, r));
+                    dst_ptr = dst_ptr.add(3);
+                    add_ptr = add_ptr.add(3);
+                    rem_ptr = rem_ptr.add(3);
+                }
+                let mut tmp = [0.0_f64; 4];
+                _mm256_storeu_pd(tmp.as_mut_ptr(), sv);
+                s0 = tmp[0];
+                s1 = tmp[1];
+                s2 = tmp[2];
+            }
+        }
+        for x in left_end.max(simd_end)..right_start {
+            let o = x * 3;
+            dst_row[o] = s0;
+            dst_row[o + 1] = s1;
+            dst_row[o + 2] = s2;
+            let a = (x + kw - ax) * 3;
+            let r = (x - ax) * 3;
+            s0 += src_row[a] as f64 - src_row[r] as f64;
+            s1 += src_row[a + 1] as f64 - src_row[r + 1] as f64;
+            s2 += src_row[a + 2] as f64 - src_row[r + 2] as f64;
+        }
+        for x in right_start..last {
+            let o = x * 3;
+            dst_row[o] = s0;
+            dst_row[o + 1] = s1;
+            dst_row[o + 2] = s2;
+            let add_i = x as i64 + kw as i64 - ax as i64;
+            let rem_i = x as i64 - ax as i64;
+            s0 += fetch(add_i, 0) - fetch(rem_i, 0);
+            s1 += fetch(add_i, 1) - fetch(rem_i, 1);
+            s2 += fetch(add_i, 2) - fetch(rem_i, 2);
+        }
+        let o = last * 3;
+        dst_row[o] = s0;
+        dst_row[o + 1] = s1;
+        dst_row[o + 2] = s2;
+    } else {
+        let (mut s0, mut s1) = (0.0_f64, 0.0_f64);
+        for k in 0..kw {
+            let xi = k as i64 - ax as i64;
+            s0 += fetch(xi, 0);
+            s1 += fetch(xi, 1);
+        }
+        for x in 0..left_end {
+            let o = x * 2;
+            dst_row[o] = s0;
+            dst_row[o + 1] = s1;
+            let add_i = x as i64 + kw as i64 - ax as i64;
+            let rem_i = x as i64 - ax as i64;
+            s0 += fetch(add_i, 0) - fetch(rem_i, 0);
+            s1 += fetch(add_i, 1) - fetch(rem_i, 1);
+        }
+        if left_end < right_start {
+            unsafe {
+                let mut sv = _mm_set_pd(s1, s0);
+                let mut dst_ptr = dst_row.as_mut_ptr().add(left_end * 2);
+                let mut add_ptr = src_row.as_ptr().add((left_end + kw - ax) * 2);
+                let mut rem_ptr = src_row.as_ptr().add((left_end - ax) * 2);
+                let count = right_start - left_end;
+                for _ in 0..count {
+                    _mm_storeu_pd(dst_ptr, sv);
+                    let a = _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(add_ptr.cast::<__m128i>())));
+                    let r = _mm_cvtps_pd(_mm_castsi128_ps(_mm_loadl_epi64(rem_ptr.cast::<__m128i>())));
+                    sv = _mm_add_pd(sv, _mm_sub_pd(a, r));
+                    dst_ptr = dst_ptr.add(2);
+                    add_ptr = add_ptr.add(2);
+                    rem_ptr = rem_ptr.add(2);
+                }
+                let mut tmp = [0.0_f64; 2];
+                _mm_storeu_pd(tmp.as_mut_ptr(), sv);
+                s0 = tmp[0];
+                s1 = tmp[1];
+            }
+        }
+        for x in right_start..last {
+            let o = x * 2;
+            dst_row[o] = s0;
+            dst_row[o + 1] = s1;
+            let add_i = x as i64 + kw as i64 - ax as i64;
+            let rem_i = x as i64 - ax as i64;
+            s0 += fetch(add_i, 0) - fetch(rem_i, 0);
+            s1 += fetch(add_i, 1) - fetch(rem_i, 1);
+        }
+        let o = last * 2;
+        dst_row[o] = s0;
+        dst_row[o + 1] = s1;
+    }
 }
 
 #[allow(unsafe_code)]
@@ -499,7 +830,7 @@ pub fn box_filter<D: Dimension>(
     let (h, w, c) = a.dim();
     let mut out_vec = vec![0.0_f32; h * w * c];
     let mut scratch = BoxFilterScratch::default();
-    box_filter_slice(src, &mut out_vec, size, at, normalize, border, &mut scratch)?;
+    box_filter_into(src, &mut out_vec, size, at, normalize, border, &mut scratch)?;
     let out = Array3::from_shape_vec((h, w, c), out_vec).map_err(|_| Error::Shape("box_filter output shape"))?;
     finish(out, src.ndim())
 }
@@ -515,12 +846,20 @@ pub fn box_filter_into<D: Dimension>(
     border: Border,
     scratch: &mut BoxFilterScratch,
 ) -> Result<()> {
-    box_filter_slice(src, dst, size, at, normalize, border, scratch)
+    let a = view(src)?;
+    let shape = a.dim();
+    let src_std = a.as_standard_layout();
+    let src_slice = src_std.as_slice().ok_or(Error::Shape("noncontiguous box_filter input"))?;
+    box_filter_slice_into(src_slice, dst, shape, size, at, normalize, border, scratch)
 }
 
-fn box_filter_slice<D: Dimension>(
-    src: &Array<f32, D>,
+/// Same as [`box_filter_into`], operating directly on contiguous row-major `H×W×C` slices
+/// without requiring an `ndarray` wrapper.
+#[allow(clippy::too_many_arguments)]
+pub fn box_filter_slice_into(
+    src_slice: &[f32],
     out_vec: &mut [f32],
+    shape: (usize, usize, usize),
     size: (usize, usize),
     at: Option<(usize, usize)>,
     normalize: bool,
@@ -528,16 +867,20 @@ fn box_filter_slice<D: Dimension>(
     scratch: &mut BoxFilterScratch,
 ) -> Result<()> {
     let _timing = grainy_core::timing::Span::new("imgproc.box_filter");
-    let a = view(src)?;
+    let (h, w, c) = shape;
+    if h == 0 || w == 0 || c == 0 {
+        return Err(Error::Shape("empty image"));
+    }
     filter_border(border)?;
     let (ax, ay) = anchor(size, at)?;
-    let (h, w, c) = a.dim();
     let row_len = w * c;
-    if out_vec.len() != h * row_len {
+    let total_len = h.checked_mul(row_len).ok_or(Error::Shape("box_filter shape overflow"))?;
+    if src_slice.len() != total_len {
+        return Err(Error::Shape("box_filter source length mismatch"));
+    }
+    if out_vec.len() != total_len {
         return Err(Error::Shape("box_filter destination length mismatch"));
     }
-    let src_std = a.as_standard_layout();
-    let src_slice = src_std.as_slice().ok_or(Error::Shape("noncontiguous box_filter input"))?;
     let cvals: Vec<f64> = (0..c).map(|ch| constant(border, ch) as f64).collect();
     let scale = if normalize { 1.0 / (size.0 as f64 * size.1 as f64) } else { 1.0 };
     let needs_const_row = matches!(border, Border::Constant(_) | Border::ConstantChannels(_));
@@ -556,17 +899,116 @@ fn box_filter_slice<D: Dimension>(
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
 
-    let chunk_rows = (64 * 1024 * 1024 / (row_len * 8).max(1)).clamp(128, 512);
-    let use_ring = h > chunk_rows + size.1;
+    let threads = rayon::current_num_threads();
+    let single_thread = threads <= 1 || h * w < grainy_core::parallel::MIN_PIXELS;
+    let can_ring = !matches!(border, Border::Wrap);
+    let row_spec = BoxRowSpec { w, c, kw: size.0, ax, border, cvals: &cvals };
+
+    let init_indices: Vec<Option<usize>> = (0..size.1 - 1).map(|k| index(k as i64 - ay as i64, h, border)).collect();
+    let max_init = init_indices.iter().flatten().copied().max();
+
+    if single_thread {
+        let use_ring = can_ring && h > size.1 + 1 && max_init.is_none_or(|m| m < size.1 + 1);
+        let ring_rows = if use_ring { size.1 + 1 } else { h };
+        let ring_len = ring_rows * row_len;
+        if scratch.ring.is_empty() {
+            scratch.ring = vec![0.0; ring_len];
+        } else if scratch.ring.len() < ring_len {
+            scratch.ring.resize(ring_len, 0.0);
+        }
+        let ring = &mut scratch.ring[..ring_len];
+        let mut computed_up_to = 0usize;
+        if let Some(m) = max_init {
+            for yy in 0..=m {
+                let slot = if use_ring { yy % ring_rows } else { yy };
+                dispatch_box_row(
+                    use_avx2,
+                    &src_slice[yy * row_len..(yy + 1) * row_len],
+                    &mut ring[slot * row_len..(slot + 1) * row_len],
+                    &row_spec,
+                );
+            }
+            computed_up_to = m + 1;
+        }
+        if scratch.sums.len() < row_len {
+            scratch.sums.resize(row_len, 0.0);
+        }
+        let sums = &mut scratch.sums[..row_len];
+        sums.fill(0.0);
+        let const_row = &scratch.const_row;
+        for &idx in &init_indices {
+            let row = match idx {
+                Some(r) => {
+                    let slot = if use_ring { r % ring_rows } else { r };
+                    &ring[slot * row_len..(slot + 1) * row_len]
+                }
+                None => const_row,
+            };
+            for (s, &v) in sums.iter_mut().zip(row) {
+                *s += v;
+            }
+        }
+        for (y, out_row) in out_vec.chunks_exact_mut(row_len).enumerate() {
+            let add_y = index(y as i64 + size.1 as i64 - 1 - ay as i64, h, border);
+            let rem_y = index(y as i64 - ay as i64, h, border);
+            let need = match (add_y, rem_y) {
+                (Some(a), Some(r)) => Some(a.max(r)),
+                (Some(a), None) => Some(a),
+                (None, Some(r)) => Some(r),
+                (None, None) => None,
+            };
+            if let Some(m) = need {
+                if m >= computed_up_to {
+                    for yy in computed_up_to..=m {
+                        let slot = if use_ring { yy % ring_rows } else { yy };
+                        dispatch_box_row(
+                            use_avx2,
+                            &src_slice[yy * row_len..(yy + 1) * row_len],
+                            &mut ring[slot * row_len..(slot + 1) * row_len],
+                            &row_spec,
+                        );
+                    }
+                    computed_up_to = m + 1;
+                }
+            }
+            let add_row = match add_y {
+                Some(r) => {
+                    let slot = if use_ring { r % ring_rows } else { r };
+                    &ring[slot * row_len..(slot + 1) * row_len]
+                }
+                None => const_row,
+            };
+            let rem_row = match rem_y {
+                Some(r) => {
+                    let slot = if use_ring { r % ring_rows } else { r };
+                    &ring[slot * row_len..(slot + 1) * row_len]
+                }
+                None => const_row,
+            };
+            dispatch_box_vert_step(use_avx2, out_row, sums, add_row, rem_row, scale);
+        }
+        return Ok(());
+    }
+
+    // Keep the f64 ring buffer resident in L3 cache: small rings for scoped batch workers
+    // sharing L3 across multiple photos, larger L3-bounded rings for single-photo global runs.
+    let row_bytes = (row_len * 8).max(1);
+    let chunk_rows = if threads <= 4 {
+        (2 * 1024 * 1024 / row_bytes).clamp(threads * 4, 64)
+    } else {
+        (10 * 1024 * 1024 / row_bytes).clamp(48, 256)
+    };
+    let use_ring = can_ring && h > chunk_rows + size.1 && max_init.is_none_or(|m| m < chunk_rows + size.1);
     let ring_rows = if use_ring { size.1 + chunk_rows } else { h };
     let ring_len = ring_rows * row_len;
-    if scratch.ring.len() < ring_len {
+    if scratch.ring.is_empty() {
+        scratch.ring = vec![0.0; ring_len];
+    } else if scratch.ring.len() < ring_len {
         scratch.ring.resize(ring_len, 0.0);
     }
     let ring = &mut scratch.ring[..ring_len];
     let mut computed_up_to = 0usize;
 
-    let row_spec = BoxRowSpec { w, c, kw: size.0, ax, border, cvals: &cvals };
     let compute_rows = |ring: &mut [f64], start: usize, end: usize| {
         if start >= end {
             return;
@@ -601,17 +1043,18 @@ fn box_filter_slice<D: Dimension>(
         }
     };
 
-    let init_indices: Vec<Option<usize>> = (0..size.1 - 1).map(|k| index(k as i64 - ay as i64, h, border)).collect();
-    if let Some(max_init) = init_indices.iter().flatten().copied().max() {
-        let target = max_init + 1;
+    if let Some(m) = max_init {
+        let target = m + 1;
         if target > computed_up_to {
             compute_rows(ring, computed_up_to, target);
             computed_up_to = target;
         }
     }
-    scratch.sums.resize(row_len, 0.0);
-    scratch.sums[..row_len].fill(0.0);
+    if scratch.sums.len() < row_len {
+        scratch.sums.resize(row_len, 0.0);
+    }
     let sums = &mut scratch.sums[..row_len];
+    sums.fill(0.0);
     let const_row = &scratch.const_row;
     for &idx in &init_indices {
         let row = match idx {
@@ -626,21 +1069,19 @@ fn box_filter_slice<D: Dimension>(
         }
     }
 
-    let num_strips = if h * w >= grainy_core::parallel::MIN_PIXELS && w >= 512 {
-        (w / 256).clamp(1, 16)
-    } else {
-        1
-    };
+    let num_strips = if w >= 512 { (w / 256).clamp(1, threads.min(16)) } else { 1 };
     let strip_w = w.div_ceil(num_strips);
     let strip_len = strip_w * c;
     let step = if use_ring { chunk_rows } else { h.max(1) };
+    let pairs = &mut scratch.pairs;
 
     let mut y0 = 0;
     while y0 < h {
         let y1 = (y0 + step).min(h);
-        let pairs: Vec<(Option<usize>, Option<usize>)> = (y0..y1)
-            .map(|y| (index(y as i64 + size.1 as i64 - 1 - ay as i64, h, border), index(y as i64 - ay as i64, h, border)))
-            .collect();
+        pairs.clear();
+        pairs.extend((y0..y1).map(|y| {
+            (index(y as i64 + size.1 as i64 - 1 - ay as i64, h, border), index(y as i64 - ay as i64, h, border))
+        }));
         if let Some(max_needed) = pairs.iter().flat_map(|&(a_y, r_y)| [a_y, r_y]).flatten().max() {
             let target = max_needed + 1;
             if target > computed_up_to {
@@ -704,6 +1145,109 @@ fn box_filter_slice<D: Dimension>(
     }
 
     Ok(())
+}
+
+/// Row-streaming normalized `Border::Reflect101` box filter (`k = 2*r + 1`, centered anchor `(r, r)`).
+/// Accumulates horizontal and vertical float64 sliding sums in the exact same order as [`box_filter`]
+/// while holding only `k + 1` rows in an L3-resident ring buffer.
+#[derive(Default)]
+pub struct StreamingBoxFilter {
+    h: usize,
+    w: usize,
+    c: usize,
+    r: usize,
+    k: usize,
+    row_len: usize,
+    ring_rows: usize,
+    scale: f64,
+    use_avx2: bool,
+    ring: Vec<f64>,
+    sums: Vec<f64>,
+    pushed: usize,
+    emitted: usize,
+}
+
+impl StreamingBoxFilter {
+    /// Configure (or reset) this streaming box filter for an `h × w × c` image with odd kernel `k >= 3`.
+    pub fn reset(&mut self, h: usize, w: usize, c: usize, k: usize) -> Result<()> {
+        if h == 0 || w == 0 || c == 0 {
+            return Err(Error::Shape("empty image"));
+        }
+        if k < 3 || k.is_multiple_of(2) || h <= k + 1 {
+            return Err(Error::Argument("streaming box filter requires odd k >= 3 and h > k + 1"));
+        }
+        let row_len = w.checked_mul(c).ok_or(Error::Shape("streaming box filter row overflow"))?;
+        let ring_rows = k + 1;
+        let ring_len = ring_rows.checked_mul(row_len).ok_or(Error::Shape("streaming box filter ring overflow"))?;
+        if self.ring.is_empty() {
+            self.ring = vec![0.0; ring_len];
+        } else if self.ring.len() < ring_len {
+            self.ring.resize(ring_len, 0.0);
+        }
+        if self.sums.is_empty() {
+            self.sums = vec![0.0; row_len];
+        } else if self.sums.len() < row_len {
+            self.sums.resize(row_len, 0.0);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
+        self.h = h;
+        self.w = w;
+        self.c = c;
+        self.r = k / 2;
+        self.k = k;
+        self.row_len = row_len;
+        self.ring_rows = ring_rows;
+        self.scale = 1.0 / (k as f64 * k as f64);
+        self.use_avx2 = use_avx2;
+        self.pushed = 0;
+        self.emitted = 0;
+        Ok(())
+    }
+
+    /// Push the next source row (`w * c` floats) in order `0..h`.
+    pub fn push_row(&mut self, src_row: &[f32]) {
+        let src_y = self.pushed;
+        debug_assert!(src_y < self.h && src_row.len() == self.row_len);
+        let slot = src_y % self.ring_rows;
+        let spec = BoxRowSpec { w: self.w, c: self.c, kw: self.k, ax: self.r, border: Border::Reflect101, cvals: &[] };
+        dispatch_box_row(
+            self.use_avx2,
+            src_row,
+            &mut self.ring[slot * self.row_len..(slot + 1) * self.row_len],
+            &spec,
+        );
+        self.pushed += 1;
+        if self.pushed == self.r + 1 {
+            let sums = &mut self.sums[..self.row_len];
+            sums.fill(0.0);
+            for kk in 0..self.k - 1 {
+                let idx = index(kk as i64 - self.r as i64, self.h, Border::Reflect101).unwrap_or(0);
+                let s = idx % self.ring_rows;
+                let row = &self.ring[s * self.row_len..(s + 1) * self.row_len];
+                for (acc, &v) in sums.iter_mut().zip(row) {
+                    *acc += v;
+                }
+            }
+        }
+    }
+
+    /// Emit the next filtered output row (`w * c` floats) in order `0..h`.
+    pub fn pop_row(&mut self, out_row: &mut [f32]) {
+        let y = self.emitted;
+        debug_assert!(y < self.h && out_row.len() == self.row_len);
+        let add_y = index(y as i64 + self.k as i64 - 1 - self.r as i64, self.h, Border::Reflect101).unwrap_or(0);
+        let rem_y = index(y as i64 - self.r as i64, self.h, Border::Reflect101).unwrap_or(0);
+        debug_assert!(add_y < self.pushed && rem_y < self.pushed);
+        let add_slot = add_y % self.ring_rows;
+        let rem_slot = rem_y % self.ring_rows;
+        let add_row = &self.ring[add_slot * self.row_len..(add_slot + 1) * self.row_len];
+        let rem_row = &self.ring[rem_slot * self.row_len..(rem_slot + 1) * self.row_len];
+        dispatch_box_vert_step(self.use_avx2, out_row, &mut self.sums[..self.row_len], add_row, rem_row, self.scale);
+        self.emitted += 1;
+    }
 }
 
 /// Port of cv2.blur: normalized CV_32F box filtering.
@@ -922,6 +1466,181 @@ fn dispatch_median5_band<T: Pixel>(
     median5_band_inner(src, dst_band, first_row, h, w, c);
 }
 
+fn median_blur5_slice_into<T: Pixel>(src_slice: &[T], out_vec: &mut [T], h: usize, w: usize, c: usize) -> Result<()> {
+    if h == 0 || w == 0 || c == 0 {
+        return Err(Error::Shape("empty image"));
+    }
+    let row_len = w * c;
+    let total_len = h.checked_mul(row_len).ok_or(Error::Shape("median_blur shape overflow"))?;
+    if src_slice.len() != total_len || out_vec.len() != total_len {
+        return Err(Error::Shape("median_blur slice length mismatch"));
+    }
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+    let band_rows = if h * w < grainy_core::parallel::MIN_PIXELS || rayon::current_num_threads() <= 1 {
+        h.max(1)
+    } else {
+        (grainy_core::parallel::TILE_PIXELS / w.max(1)).clamp(1, h.max(1))
+    };
+    if band_rows >= h {
+        dispatch_median5_band(use_avx2, src_slice, out_vec, 0, h, w, c);
+    } else {
+        out_vec.par_chunks_mut(band_rows * row_len).enumerate().for_each(|(band, dst_band)| {
+            let first_row = band * band_rows;
+            dispatch_median5_band(use_avx2, src_slice, dst_band, first_row, h, w, c);
+        });
+    }
+    Ok(())
+}
+
+/// Reusable single-row workspace for [`median5_row_channel`].
+#[derive(Default)]
+pub struct Median5RowScratch {
+    k0: Vec<i32>,
+    k1: Vec<i32>,
+    k2: Vec<i32>,
+    k3: Vec<i32>,
+    k4: Vec<i32>,
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn median5_row_channel_inner(
+    src: &[f32],
+    dst_row: &mut [f32],
+    y: usize,
+    h: usize,
+    w: usize,
+    c: usize,
+    ch: usize,
+    scratch: &mut Median5RowScratch,
+) {
+    let row_len = w * c;
+    let pad_w = w + 4;
+    if scratch.k0.len() < pad_w {
+        scratch.k0.resize(pad_w, 0);
+        scratch.k1.resize(pad_w, 0);
+        scratch.k2.resize(pad_w, 0);
+        scratch.k3.resize(pad_w, 0);
+        scratch.k4.resize(pad_w, 0);
+    }
+    let k0 = &mut scratch.k0[..pad_w];
+    let k1 = &mut scratch.k1[..pad_w];
+    let k2 = &mut scratch.k2[..pad_w];
+    let k3 = &mut scratch.k3[..pad_w];
+    let k4 = &mut scratch.k4[..pad_w];
+
+    let y0 = y.saturating_sub(2);
+    let y1 = y.saturating_sub(1);
+    let y2 = y;
+    let y3 = (y + 1).min(h - 1);
+    let y4 = (y + 2).min(h - 1);
+    let s0 = &src[y0 * row_len..(y0 + 1) * row_len];
+    let s1 = &src[y1 * row_len..(y1 + 1) * row_len];
+    let s2 = &src[y2 * row_len..(y2 + 1) * row_len];
+    let s3 = &src[y3 * row_len..(y3 + 1) * row_len];
+    let s4 = &src[y4 * row_len..(y4 + 1) * row_len];
+
+    for x in 0..w {
+        let idx = x * c + ch;
+        let s = sort5_i32(
+            f32_to_sortable(s0[idx]),
+            f32_to_sortable(s1[idx]),
+            f32_to_sortable(s2[idx]),
+            f32_to_sortable(s3[idx]),
+            f32_to_sortable(s4[idx]),
+        );
+        k0[x + 2] = s[0];
+        k1[x + 2] = s[1];
+        k2[x + 2] = s[2];
+        k3[x + 2] = s[3];
+        k4[x + 2] = s[4];
+    }
+    for arr in [&mut *k0, &mut *k1, &mut *k2, &mut *k3, &mut *k4] {
+        let left = arr[2];
+        let right = arr[w + 1];
+        arr[0] = left;
+        arr[1] = left;
+        arr[w + 2] = right;
+        arr[w + 3] = right;
+    }
+    let mut x = 0;
+    let body = w / 8 * 8;
+    while x < body {
+        let mut out8 = [0i32; 8];
+        for (lane, slot) in out8.iter_mut().enumerate() {
+            let i = x + lane;
+            let col0 = [k0[i], k1[i], k2[i], k3[i], k4[i]];
+            let col1 = [k0[i + 1], k1[i + 1], k2[i + 1], k3[i + 1], k4[i + 1]];
+            let col2 = [k0[i + 2], k1[i + 2], k2[i + 2], k3[i + 2], k4[i + 2]];
+            let col3 = [k0[i + 3], k1[i + 3], k2[i + 3], k3[i + 3], k4[i + 3]];
+            let col4 = [k0[i + 4], k1[i + 4], k2[i + 4], k3[i + 4], k4[i + 4]];
+            *slot = median5_from_sorted_cols(col0, col1, col2, col3, col4);
+        }
+        for lane in 0..8 {
+            dst_row[x + lane] = sortable_to_f32(out8[lane]);
+        }
+        x += 8;
+    }
+    for x in body..w {
+        let col0 = [k0[x], k1[x], k2[x], k3[x], k4[x]];
+        let col1 = [k0[x + 1], k1[x + 1], k2[x + 1], k3[x + 1], k4[x + 1]];
+        let col2 = [k0[x + 2], k1[x + 2], k2[x + 2], k3[x + 2], k4[x + 2]];
+        let col3 = [k0[x + 3], k1[x + 3], k2[x + 3], k3[x + 3], k4[x + 3]];
+        let col4 = [k0[x + 4], k1[x + 4], k2[x + 4], k3[x + 4], k4[x + 4]];
+        dst_row[x] = sortable_to_f32(median5_from_sorted_cols(col0, col1, col2, col3, col4));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn median5_row_channel_avx2(
+    src: &[f32],
+    dst_row: &mut [f32],
+    y: usize,
+    h: usize,
+    w: usize,
+    c: usize,
+    ch: usize,
+    scratch: &mut Median5RowScratch,
+) {
+    median5_row_channel_inner(src, dst_row, y, h, w, c, ch, scratch);
+}
+
+/// Compute one row `y` of a 5×5 `BORDER_REPLICATE` float32 median blur on channel `ch` of a
+/// contiguous `h × w × c` slice, writing `w` values into `dst_row`.
+#[allow(unsafe_code, clippy::too_many_arguments)]
+pub fn median5_row_channel(
+    src: &[f32],
+    dst_row: &mut [f32],
+    y: usize,
+    h: usize,
+    w: usize,
+    c: usize,
+    ch: usize,
+    scratch: &mut Median5RowScratch,
+) {
+    debug_assert!(y < h && ch < c && dst_row.len() == w && src.len() == h * w * c);
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        unsafe {
+            median5_row_channel_avx2(src, dst_row, y, h, w, c, ch, scratch);
+        }
+        return;
+    }
+    median5_row_channel_inner(src, dst_row, y, h, w, c, ch, scratch);
+}
+
+/// 5×5 float32 median blur (`BORDER_REPLICATE`) directly on contiguous row-major `H×W×C` slices,
+/// writing into a caller-supplied buffer without allocating an output `Array`.
+pub fn median_blur5_into(src: &[f32], dst: &mut [f32], h: usize, w: usize, c: usize) -> Result<()> {
+    median_blur5_slice_into(src, dst, h, w, c)
+}
+
 /// Port of cv2.medianBlur with BORDER_REPLICATE. CV_32F supports sizes 1,3,5;
 /// CV_8U supports positive odd sizes.
 pub fn median_blur<T: Pixel, D: Dimension>(src: &Array<T, D>, size: usize) -> Result<Array<T, D>> {
@@ -936,21 +1655,8 @@ pub fn median_blur<T: Pixel, D: Dimension>(src: &Array<T, D>, size: usize) -> Re
     if size == 5 {
         let src_std = a.as_standard_layout();
         let src_slice = src_std.as_slice().ok_or(Error::Shape("noncontiguous median_blur input"))?;
-        let row_len = w * c;
-        let mut out_vec = vec![T::default(); h * row_len];
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        #[cfg(not(target_arch = "x86_64"))]
-        let use_avx2 = false;
-        let band_rows = if h * w < grainy_core::parallel::MIN_PIXELS {
-            h.max(1)
-        } else {
-            (grainy_core::parallel::TILE_PIXELS / w.max(1)).clamp(1, h.max(1))
-        };
-        out_vec.par_chunks_mut(band_rows * row_len).enumerate().for_each(|(band, dst_band)| {
-            let first_row = band * band_rows;
-            dispatch_median5_band(use_avx2, src_slice, dst_band, first_row, h, w, c);
-        });
+        let mut out_vec = vec![T::default(); h * w * c];
+        median_blur5_slice_into(src_slice, &mut out_vec, h, w, c)?;
         let out = Array3::from_shape_vec((h, w, c), out_vec).map_err(|_| Error::Shape("median_blur output shape"))?;
         return finish(out, src.ndim());
     }
@@ -1105,15 +1811,48 @@ mod tests {
     #[test]
     fn box_filter_into_reuses_scratch_and_matches_box_filter() {
         let mut scratch = BoxFilterScratch::default();
-        for &(h, w, c, k) in &[(13, 19, 1, 3), (25, 31, 3, 5), (96, 128, 1, 17), (160, 600, 3, 17)] {
+        for &(h, w, c, k) in &[
+            (13, 19, 1, 3),
+            (25, 31, 2, 11),
+            (25, 31, 3, 5),
+            (25, 31, 4, 15),
+            (96, 128, 1, 17),
+            (160, 600, 3, 19),
+            (160, 600, 4, 19),
+            (160, 600, 2, 19),
+        ] {
             let src = Array3::from_shape_fn((h, w, c), |(y, x, ch)| {
                 ((y * 37 + x * 13 + ch * 7) % 251) as f32 * 0.01 - 1.2
             });
+            let src_slice = src.as_slice().unwrap();
             for &border in &[Border::Reflect101, Border::Replicate, Border::Constant(0.25)] {
                 let expected = box_filter(&src, (k, k), None, true, border).unwrap();
                 let mut dst = vec![-99.0_f32; h * w * c];
                 box_filter_into(&src, &mut dst, (k, k), None, true, border, &mut scratch).unwrap();
                 assert_eq!(dst.as_slice(), expected.as_slice().unwrap());
+
+                // Verify single-thread 1-row L3 streaming matches multi-thread bit-for-bit.
+                let mut dst_1t = vec![-99.0_f32; h * w * c];
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+                pool.install(|| {
+                    let mut s1 = BoxFilterScratch::default();
+                    box_filter_slice_into(src_slice, &mut dst_1t, (h, w, c), (k, k), None, true, border, &mut s1)
+                        .unwrap();
+                });
+                assert_eq!(dst_1t.as_slice(), expected.as_slice().unwrap(), "1T vs MT mismatch for {h}x{w}x{c} k={k}");
+
+                // Verify AVX2 horizontal/vertical matches scalar box_row_general + box_vert_step bit-for-bit.
+                let cvals: Vec<f64> = (0..c).map(|ch| constant(border, ch) as f64).collect();
+                let spec = BoxRowSpec { w, c, kw: k, ax: k / 2, border, cvals: &cvals };
+                let mut scalar_row = vec![0.0_f64; w * c];
+                let mut simd_row = vec![0.0_f64; w * c];
+                box_row_general(&src_slice[..w * c], &mut scalar_row, &spec);
+                dispatch_box_row(true, &src_slice[..w * c], &mut simd_row, &spec);
+                assert_eq!(
+                    simd_row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    scalar_row.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "AVX2 row mismatch for {h}x{w}x{c} k={k}"
+                );
             }
         }
     }

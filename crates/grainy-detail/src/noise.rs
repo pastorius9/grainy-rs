@@ -3,8 +3,14 @@
 //! their parameters and the wavelet's measured noise profiles. All float32 like the oracle, with the OpenCV
 //! filters ported in `crate::cv`.
 
+use std::cell::{Cell, RefCell};
+use std::marker::PhantomData;
+
 use grainy_core::{Image, Plane};
-use grainy_imgproc::{box_filter_into, Border, BoxFilterScratch};
+use grainy_imgproc::{
+    box_filter_into, box_filter_slice_into, median5_row_channel, median_blur5_into, Border, BoxFilterScratch,
+    Median5RowScratch, StreamingBoxFilter,
+};
 use grainy_tone::interp::interp;
 use ndarray::Zip;
 use rayon::prelude::*;
@@ -13,6 +19,73 @@ use crate::cv::{self, Mat};
 use crate::np;
 
 const CHUNK_PX: usize = 65536;
+
+#[derive(Default)]
+struct FullChromaScratch {
+    guide: Vec<f32>,
+    means: Vec<f32>,
+    inv_lo: Vec<f32>,
+    inv_hi: Vec<f32>,
+    buf4_a: Vec<f32>,
+    buf4_b: Vec<f32>,
+    box_scratch: BoxFilterScratch,
+}
+
+#[derive(Default)]
+struct StreamingChromaScratch {
+    median_scratch: Median5RowScratch,
+    ma_row: Vec<f32>,
+    mb_row: Vec<f32>,
+    guide_ring: Vec<f32>,
+    means_row: Vec<f32>,
+    cov4_row: Vec<f32>,
+    cov2_row: Vec<f32>,
+    gp4_a_row: Vec<f32>,
+    gp4_b_row: Vec<f32>,
+    kb4_a_row: Vec<f32>,
+    kb4_b_row: Vec<f32>,
+    box_means: StreamingBoxFilter,
+    box_cov4: StreamingBoxFilter,
+    box_cov2: StreamingBoxFilter,
+    box_gp4_a: StreamingBoxFilter,
+    box_gp4_b: StreamingBoxFilter,
+    box_kb4_a: StreamingBoxFilter,
+    box_kb4_b: StreamingBoxFilter,
+}
+
+thread_local! {
+    static BATCH_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static BATCH_SCRATCH: RefCell<Option<StreamingChromaScratch>> = const { RefCell::new(None) };
+}
+
+/// RAII guard that enables thread-local scratch buffer reuse inside [`chroma_guided`] across
+/// consecutive photos on a batch export worker thread, and releases all cached buffers when dropped.
+pub struct BatchScratchGuard {
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl BatchScratchGuard {
+    /// Enable per-thread `chroma_guided` scratch reuse on the current thread until the guard drops.
+    pub fn enter() -> Self {
+        BATCH_DEPTH.with(|d| d.set(d.get() + 1));
+        Self { _not_send: PhantomData }
+    }
+}
+
+impl Drop for BatchScratchGuard {
+    fn drop(&mut self) {
+        let next = BATCH_DEPTH.with(|d| {
+            let v = d.get().saturating_sub(1);
+            d.set(v);
+            v
+        });
+        if next == 0 {
+            BATCH_SCRATCH.with(|s| {
+                s.borrow_mut().take();
+            });
+        }
+    }
+}
 
 /// Levels of the à trous wavelet (`WAVELET_LEVELS`).
 pub const WAVELET_LEVELS: usize = 5;
@@ -65,15 +138,6 @@ fn extract_channel(lab_s: &[f32], ch: usize, dst: &mut [f32]) {
     });
 }
 
-fn box_into_3(src: &Image, dst: &mut Image, k: usize, scratch: &mut BoxFilterScratch) {
-    if let Some(slice) = dst.as_slice_mut() {
-        if box_filter_into(src, slice, (k, k), None, true, Border::Reflect101, scratch).is_ok() {
-            return;
-        }
-    }
-    *dst = box_filter(src, (k - 1) / 2);
-}
-
 fn box_into_1(src: &Plane, dst: &mut Plane, k: usize, scratch: &mut BoxFilterScratch) {
     if let Some(slice) = dst.as_slice_mut() {
         if box_filter_into(src, slice, (k, k), None, true, Border::Reflect101, scratch).is_ok() {
@@ -81,6 +145,16 @@ fn box_into_1(src: &Plane, dst: &mut Plane, k: usize, scratch: &mut BoxFilterScr
         }
     }
     *dst = grainy_imgproc::box_filter(src, (k, k), None, true, Border::Reflect101).unwrap_or_else(|_| src.clone());
+}
+
+fn ensure_len(buf: &mut Vec<f32>, len: usize) {
+    if buf.is_empty() {
+        // Use alloc_zeroed so the OS supplies zero pages lazily on parallel worker threads
+        // instead of single-threaded memset faulting hundreds of megabytes on the caller.
+        *buf = vec![0.0; len];
+    } else if buf.len() < len {
+        buf.resize(len, 0.0);
+    }
 }
 
 /// Port of luma/processing.py `chroma_guided`: colour noise reduction of a Lab image in place, a colour-guided
@@ -101,28 +175,250 @@ pub fn chroma_guided(lab: &mut Image, amount: f64, pixel_scale: f64) {
 }
 
 fn chroma_guided_contiguous(lab: &mut Image, amount: f64, pixel_scale: f64) {
+    let (r, _, _, _) = chroma_guided_params(amount, pixel_scale);
+    let k = 2 * r + 1;
+    let (h, w, _) = lab.dim();
+    let in_batch = BATCH_DEPTH.with(|d| d.get() > 0);
+    // Use the 27 MB L3-resident streaming path in batch workers and small pools (eliminating
+    // ~17 GB of DRAM traffic and multi-worker cache thrashing); single-photo runs on wide global
+    // pools use the parallel full-frame AVX2 path for lowest single-image latency.
+    if r >= 2 && h > 2 * k + 4 && w >= 4 && (in_batch || rayon::current_num_threads() <= 4) {
+        if in_batch {
+            BATCH_SCRATCH.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let scratch = slot.get_or_insert_with(StreamingChromaScratch::default);
+                chroma_guided_streaming(lab, amount, pixel_scale, scratch);
+            });
+        } else {
+            let mut scratch = StreamingChromaScratch::default();
+            chroma_guided_streaming(lab, amount, pixel_scale, &mut scratch);
+        }
+    } else {
+        let mut scratch = FullChromaScratch::default();
+        chroma_guided_full(lab, amount, pixel_scale, &mut scratch);
+    }
+}
+
+/// Row-streaming color-guided chroma denoiser: keeps all 7 box filters and guide/covariance state
+/// in ~27 MB of L3-resident ring buffers (vs. ~1.94 GB full-frame intermediates), executing the
+/// exact same float32/float64 operations in the exact same row order as [`chroma_guided_full`].
+fn chroma_guided_streaming(lab: &mut Image, amount: f64, pixel_scale: f64, s: &mut StreamingChromaScratch) {
     let (r, eps, chroma_eps, blend) = chroma_guided_params(amount, pixel_scale);
     let k = 2 * r + 1;
     let (h, w, _) = lab.dim();
+    let w2 = w * 2;
+    let w3 = w * 3;
+    let w4 = w * 4;
     let hundred = 100f32;
-    let lab_s = lab.as_slice().expect("contiguous Lab image");
+    let guide_ring_rows = 2 * r + 2;
 
-    let mut p1_a = Plane::zeros((h, w));
-    extract_channel(lab_s, 1, p1_a.as_slice_mut().expect("contiguous plane"));
-    let ma = cv::median_blur5(&p1_a);
-    extract_channel(lab_s, 2, p1_a.as_slice_mut().expect("contiguous plane"));
-    let mb = cv::median_blur5(&p1_a);
+    ensure_len(&mut s.ma_row, w);
+    ensure_len(&mut s.mb_row, w);
+    ensure_len(&mut s.guide_ring, guide_ring_rows * w3);
+    ensure_len(&mut s.means_row, w3);
+    ensure_len(&mut s.cov4_row, w4);
+    ensure_len(&mut s.cov2_row, w2);
+    ensure_len(&mut s.gp4_a_row, w4);
+    ensure_len(&mut s.gp4_b_row, w4);
+    ensure_len(&mut s.kb4_a_row, w4);
+    ensure_len(&mut s.kb4_b_row, w4);
 
-    let mut guide = Image::zeros((h, w, 3));
+    s.box_means.reset(h, w, 3, k).expect("streaming box_means");
+    s.box_cov4.reset(h, w, 4, k).expect("streaming box_cov4");
+    s.box_cov2.reset(h, w, 2, k).expect("streaming box_cov2");
+    s.box_gp4_a.reset(h, w, 4, k).expect("streaming box_gp4_a");
+    s.box_gp4_b.reset(h, w, 4, k).expect("streaming box_gp4_b");
+    s.box_kb4_a.reset(h, w, 4, k).expect("streaming box_kb4_a");
+    s.box_kb4_b.reset(h, w, 4, k).expect("streaming box_kb4_b");
+
+    let ma_row = &mut s.ma_row[..w];
+    let mb_row = &mut s.mb_row[..w];
+    let guide_ring = &mut s.guide_ring[..guide_ring_rows * w3];
+    let means_row = &mut s.means_row[..w3];
+    let cov4_row = &mut s.cov4_row[..w4];
+    let cov2_row = &mut s.cov2_row[..w2];
+    let gp4_a_row = &mut s.gp4_a_row[..w4];
+    let gp4_b_row = &mut s.gp4_b_row[..w4];
+    let kb4_a_row = &mut s.kb4_a_row[..w4];
+    let kb4_b_row = &mut s.kb4_b_row[..w4];
+
+    let lab_s = lab.as_slice_mut().expect("contiguous Lab image");
+
+    for y in 0..h + 2 * r {
+        if y < h {
+            median5_row_channel(lab_s, ma_row, y, h, w, 3, 1, &mut s.median_scratch);
+            median5_row_channel(lab_s, mb_row, y, h, w, 3, 2, &mut s.median_scratch);
+            let lab_row = &lab_s[y * w3..(y + 1) * w3];
+            let g_slot = (y % guide_ring_rows) * w3;
+            let guide_row = &mut guide_ring[g_slot..g_slot + w3];
+            for ((((((g, c4), c2), gpa), gpb), l), (&av, &bv)) in guide_row
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(cov4_row.as_chunks_mut::<4>().0.iter_mut())
+                .zip(cov2_row.as_chunks_mut::<2>().0.iter_mut())
+                .zip(gp4_a_row.as_chunks_mut::<4>().0.iter_mut())
+                .zip(gp4_b_row.as_chunks_mut::<4>().0.iter_mut())
+                .zip(lab_row.as_chunks::<3>().0)
+                .zip(ma_row.iter().zip(mb_row.iter()))
+            {
+                let g0 = l[0] / hundred;
+                let g1 = av / hundred;
+                let g2 = bv / hundred;
+                g[0] = g0;
+                g[1] = g1;
+                g[2] = g2;
+                c4[0] = g0 * g0;
+                c4[1] = g1 * g0;
+                c4[2] = g2 * g0;
+                c4[3] = g1 * g1;
+                c2[0] = g1 * g2;
+                c2[1] = g2 * g2;
+                let pa = l[1];
+                gpa[0] = pa;
+                gpa[1] = g0 * pa;
+                gpa[2] = g1 * pa;
+                gpa[3] = g2 * pa;
+                let pb = l[2];
+                gpb[0] = pb;
+                gpb[1] = g0 * pb;
+                gpb[2] = g1 * pb;
+                gpb[3] = g2 * pb;
+            }
+            s.box_means.push_row(guide_row);
+            s.box_cov4.push_row(cov4_row);
+            s.box_cov2.push_row(cov2_row);
+            s.box_gp4_a.push_row(gp4_a_row);
+            s.box_gp4_b.push_row(gp4_b_row);
+        }
+
+        if y >= r && y - r < h {
+            s.box_means.pop_row(means_row);
+            s.box_cov4.pop_row(cov4_row);
+            s.box_cov2.pop_row(cov2_row);
+            s.box_gp4_a.pop_row(gp4_a_row);
+            s.box_gp4_b.pop_row(gp4_b_row);
+            for ((((((kba, kbb), m), p), q), da), db) in kb4_a_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(kb4_b_row.as_chunks_mut::<4>().0.iter_mut())
+                .zip(means_row.as_chunks::<3>().0)
+                .zip(cov4_row.as_chunks::<4>().0)
+                .zip(cov2_row.as_chunks::<2>().0)
+                .zip(gp4_a_row.as_chunks::<4>().0)
+                .zip(gp4_b_row.as_chunks::<4>().0)
+            {
+                let (m0, m1, m2) = (m[0], m[1], m[2]);
+                let a11 = p[0] - m0 * m0 + eps;
+                let a12 = p[1] - m0 * m1;
+                let a13 = p[2] - m0 * m2;
+                let a22 = p[3] - m1 * m1 + chroma_eps;
+                let a23 = q[0] - m1 * m2;
+                let a33 = q[1] - m2 * m2 + chroma_eps;
+                let i11 = a22 * a33 - a23 * a23;
+                let i12 = a13 * a23 - a12 * a33;
+                let i13 = a12 * a23 - a13 * a22;
+                let i22 = a11 * a33 - a13 * a13;
+                let i23 = a13 * a12 - a11 * a23;
+                let i33 = a11 * a22 - a12 * a12;
+                let det = a11 * i11 + a12 * i12 + a13 * i13;
+                let (l0, l1, l2) = (i11 / det, i12 / det, i13 / det);
+                let (h0, h1, h2) = (i22 / det, i23 / det, i33 / det);
+
+                let ca0 = da[1] - m0 * da[0];
+                let ca1 = da[2] - m1 * da[0];
+                let ca2 = da[3] - m2 * da[0];
+                let ka0 = l0 * ca0 + l1 * ca1 + l2 * ca2;
+                let ka1 = l1 * ca0 + h0 * ca1 + h1 * ca2;
+                let ka2 = l2 * ca0 + h1 * ca1 + h2 * ca2;
+                kba[0] = ka0;
+                kba[1] = ka1;
+                kba[2] = ka2;
+                kba[3] = da[0] - (ka0 * m0 + ka1 * m1 + ka2 * m2);
+
+                let cb0 = db[1] - m0 * db[0];
+                let cb1 = db[2] - m1 * db[0];
+                let cb2 = db[3] - m2 * db[0];
+                let kb0 = l0 * cb0 + l1 * cb1 + l2 * cb2;
+                let kb1 = l1 * cb0 + h0 * cb1 + h1 * cb2;
+                let kb2 = l2 * cb0 + h1 * cb1 + h2 * cb2;
+                kbb[0] = kb0;
+                kbb[1] = kb1;
+                kbb[2] = kb2;
+                kbb[3] = db[0] - (kb0 * m0 + kb1 * m1 + kb2 * m2);
+            }
+            s.box_kb4_a.push_row(kb4_a_row);
+            s.box_kb4_b.push_row(kb4_b_row);
+        }
+
+        if y >= 2 * r {
+            let y2 = y - 2 * r;
+            s.box_kb4_a.pop_row(kb4_a_row);
+            s.box_kb4_b.pop_row(kb4_b_row);
+            let g_slot = (y2 % guide_ring_rows) * w3;
+            let guide_row = &guide_ring[g_slot..g_slot + w3];
+            let lab_row = &mut lab_s[y2 * w3..(y2 + 1) * w3];
+            for (((l, kba), kbb), g) in lab_row
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(kb4_a_row.as_chunks::<4>().0)
+                .zip(kb4_b_row.as_chunks::<4>().0)
+                .zip(guide_row.as_chunks::<3>().0)
+            {
+                let (g0, g1, g2) = (g[0], g[1], g[2]);
+                let p1 = l[1];
+                let q1 = kba[0] * g0 + kba[1] * g1 + kba[2] * g2 + kba[3];
+                l[1] = p1 + (q1 - p1) * blend;
+                let p2 = l[2];
+                let q2 = kbb[0] * g0 + kbb[1] * g1 + kbb[2] * g2 + kbb[3];
+                l[2] = p2 + (q2 - p2) * blend;
+            }
+        }
+    }
+}
+
+fn chroma_guided_full(lab: &mut Image, amount: f64, pixel_scale: f64, s: &mut FullChromaScratch) {
+    let (r, eps, chroma_eps, blend) = chroma_guided_params(amount, pixel_scale);
+    let k = 2 * r + 1;
+    let (h, w, _) = lab.dim();
+    let n = h * w;
+    let n2 = n * 2;
+    let n3 = n * 3;
+    let n4 = n * 4;
+    let hundred = 100f32;
+
+    ensure_len(&mut s.guide, n3);
+    ensure_len(&mut s.means, n3);
+    ensure_len(&mut s.inv_lo, n3);
+    ensure_len(&mut s.inv_hi, n3);
+    ensure_len(&mut s.buf4_a, n4);
+    ensure_len(&mut s.buf4_b, n4);
+
+    let guide = &mut s.guide[..n3];
+    let means = &mut s.means[..n3];
+    let inv_lo = &mut s.inv_lo[..n3];
+    let inv_hi = &mut s.inv_hi[..n3];
+    let buf4_a = &mut s.buf4_a[..n4];
+    let buf4_b = &mut s.buf4_b[..n4];
+    let box_scratch = &mut s.box_scratch;
+
     {
-        let guide_s = guide.as_slice_mut().expect("contiguous guide");
-        let ma_s = ma.as_slice().expect("contiguous ma");
-        let mb_s = mb.as_slice().expect("contiguous mb");
-        guide_s
+        let lab_s = lab.as_slice().expect("contiguous Lab image");
+        let (p1, rest) = buf4_a.split_at_mut(n);
+        let (ma, rest2) = rest.split_at_mut(n);
+        let mb = &mut rest2[..n];
+        extract_channel(lab_s, 1, p1);
+        median_blur5_into(p1, ma, h, w, 1).expect("median_blur5_into a*");
+        extract_channel(lab_s, 2, p1);
+        median_blur5_into(p1, mb, h, w, 1).expect("median_blur5_into b*");
+
+        guide
             .par_chunks_mut(CHUNK_PX * 3)
             .zip(lab_s.par_chunks(CHUNK_PX * 3))
-            .zip(ma_s.par_chunks(CHUNK_PX))
-            .zip(mb_s.par_chunks(CHUNK_PX))
+            .zip(ma.par_chunks(CHUNK_PX))
+            .zip(mb.par_chunks(CHUNK_PX))
             .for_each(|(((gd, lb), a), b)| {
                 for (((g, l), &av), &bv) in
                     gd.as_chunks_mut::<3>().0.iter_mut().zip(lb.as_chunks::<3>().0).zip(a).zip(b)
@@ -133,183 +429,155 @@ fn chroma_guided_contiguous(lab: &mut Image, amount: f64, pixel_scale: f64) {
                 }
             });
     }
-    let mut p1_b = ma;
-    drop(mb);
 
-    let mut scratch = BoxFilterScratch::default();
-    let mut means = Image::zeros((h, w, 3));
-    box_into_3(&guide, &mut means, k, &mut scratch);
+    box_filter_slice_into(guide, means, (h, w, 3), (k, k), None, true, Border::Reflect101, box_scratch)
+        .expect("box_filter means");
 
-    let mut buf3_a = Image::zeros((h, w, 3));
-    let mut buf3_b = Image::zeros((h, w, 3));
-    let mut buf3_c = Image::zeros((h, w, 3));
-    let guide_s = guide.as_slice().expect("contiguous guide");
-
-    buf3_a.as_slice_mut().expect("contiguous buf3_a").par_chunks_mut(CHUNK_PX * 3).zip(guide_s.par_chunks(CHUNK_PX * 3)).for_each(
-        |(out, gd)| {
-            for (o, g) in out.as_chunks_mut::<3>().0.iter_mut().zip(gd.as_chunks::<3>().0) {
-                o[0] = g[0] * g[0];
-                o[1] = g[1] * g[0];
-                o[2] = g[2] * g[0];
+    // Pack the 6 unique upper-triangular guide products into one 4-ch frame ([g0*g0, g1*g0, g2*g0, g1*g1])
+    // and one 2-ch frame ([g1*g2, g2*g2]) in a single pass over `guide`.
+    buf4_a
+        .par_chunks_mut(CHUNK_PX * 4)
+        .zip(inv_lo[..n2].par_chunks_mut(CHUNK_PX * 2))
+        .zip(guide.par_chunks(CHUNK_PX * 3))
+        .for_each(|((out4, out2), gd)| {
+            for ((o4, o2), g) in out4
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(out2.as_chunks_mut::<2>().0.iter_mut())
+                .zip(gd.as_chunks::<3>().0)
+            {
+                o4[0] = g[0] * g[0];
+                o4[1] = g[1] * g[0];
+                o4[2] = g[2] * g[0];
+                o4[3] = g[1] * g[1];
+                o2[0] = g[1] * g[2];
+                o2[1] = g[2] * g[2];
             }
-        },
-    );
-    box_into_3(&buf3_a, &mut buf3_b, k, &mut scratch);
+        });
+    box_filter_slice_into(buf4_a, buf4_b, (h, w, 4), (k, k), None, true, Border::Reflect101, box_scratch)
+        .expect("box_filter cov4");
+    box_filter_slice_into(
+        &inv_lo[..n2],
+        &mut buf4_a[..n2],
+        (h, w, 2),
+        (k, k),
+        None,
+        true,
+        Border::Reflect101,
+        box_scratch,
+    )
+    .expect("box_filter cov2");
 
-    buf3_a.as_slice_mut().expect("contiguous buf3_a").par_chunks_mut(CHUNK_PX * 3).zip(guide_s.par_chunks(CHUNK_PX * 3)).for_each(
-        |(out, gd)| {
-            for (o, g) in out.as_chunks_mut::<3>().0.iter_mut().zip(gd.as_chunks::<3>().0) {
-                o[0] = g[1] * g[1];
-                o[1] = g[1] * g[2];
-                o[2] = g[2] * g[2];
+    // Inverse of the guide's 3×3 covariance (+ eps), stored in inv_lo (i11, i12, i13) and inv_hi (i22, i23, i33).
+    inv_lo
+        .par_chunks_mut(CHUNK_PX * 3)
+        .zip(inv_hi.par_chunks_mut(CHUNK_PX * 3))
+        .zip(means.par_chunks(CHUNK_PX * 3))
+        .zip(buf4_b.par_chunks(CHUNK_PX * 4))
+        .zip(buf4_a[..n2].par_chunks(CHUNK_PX * 2))
+        .for_each(|((((lo_c, hi_c), m_c), p_c), q_c)| {
+            for ((((lo, hi), m), p), q) in lo_c
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(hi_c.as_chunks_mut::<3>().0.iter_mut())
+                .zip(m_c.as_chunks::<3>().0)
+                .zip(p_c.as_chunks::<4>().0)
+                .zip(q_c.as_chunks::<2>().0)
+            {
+                let (m0, m1, m2) = (m[0], m[1], m[2]);
+                let a11 = p[0] - m0 * m0 + eps;
+                let a12 = p[1] - m0 * m1;
+                let a13 = p[2] - m0 * m2;
+                let a22 = p[3] - m1 * m1 + chroma_eps;
+                let a23 = q[0] - m1 * m2;
+                let a33 = q[1] - m2 * m2 + chroma_eps;
+                let i11 = a22 * a33 - a23 * a23;
+                let i12 = a13 * a23 - a12 * a33;
+                let i13 = a12 * a23 - a13 * a22;
+                let i22 = a11 * a33 - a13 * a13;
+                let i23 = a13 * a12 - a11 * a23;
+                let i33 = a11 * a22 - a12 * a12;
+                let det = a11 * i11 + a12 * i12 + a13 * i13;
+                lo[0] = i11 / det;
+                lo[1] = i12 / det;
+                lo[2] = i13 / det;
+                hi[0] = i22 / det;
+                hi[1] = i23 / det;
+                hi[2] = i33 / det;
             }
-        },
-    );
-    box_into_3(&buf3_a, &mut buf3_c, k, &mut scratch);
-
-    // The inverse of the guide's 3×3 covariance (+ eps), split into inv_lo (buf3_a: i11, i12, i13)
-    // and inv_hi (i22, i23, i33) to reuse buf3_a without allocating a 6-channel frame.
-    let mut inv_hi = Image::zeros((h, w, 3));
-    {
-        let lo_s = buf3_a.as_slice_mut().expect("contiguous inv_lo");
-        let hi_s = inv_hi.as_slice_mut().expect("contiguous inv_hi");
-        let m_s = means.as_slice().expect("contiguous means");
-        let p_s = buf3_b.as_slice().expect("contiguous products");
-        let q_s = buf3_c.as_slice().expect("contiguous squares");
-        lo_s.par_chunks_mut(CHUNK_PX * 3)
-            .zip(hi_s.par_chunks_mut(CHUNK_PX * 3))
-            .zip(m_s.par_chunks(CHUNK_PX * 3))
-            .zip(p_s.par_chunks(CHUNK_PX * 3))
-            .zip(q_s.par_chunks(CHUNK_PX * 3))
-            .for_each(|((((lo_c, hi_c), m_c), p_c), q_c)| {
-                for ((((lo, hi), m), p), q) in lo_c
-                    .as_chunks_mut::<3>()
-                    .0
-                    .iter_mut()
-                    .zip(hi_c.as_chunks_mut::<3>().0.iter_mut())
-                    .zip(m_c.as_chunks::<3>().0)
-                    .zip(p_c.as_chunks::<3>().0)
-                    .zip(q_c.as_chunks::<3>().0)
-                {
-                    let (m0, m1, m2) = (m[0], m[1], m[2]);
-                    let a11 = p[0] - m0 * m0 + eps;
-                    let a12 = p[1] - m0 * m1;
-                    let a13 = p[2] - m0 * m2;
-                    let a22 = q[0] - m1 * m1 + chroma_eps;
-                    let a23 = q[1] - m1 * m2;
-                    let a33 = q[2] - m2 * m2 + chroma_eps;
-                    let i11 = a22 * a33 - a23 * a23;
-                    let i12 = a13 * a23 - a12 * a33;
-                    let i13 = a12 * a23 - a13 * a22;
-                    let i22 = a11 * a33 - a13 * a13;
-                    let i23 = a13 * a12 - a11 * a23;
-                    let i33 = a11 * a22 - a12 * a12;
-                    let det = a11 * i11 + a12 * i12 + a13 * i13;
-                    lo[0] = i11 / det;
-                    lo[1] = i12 / det;
-                    lo[2] = i13 / det;
-                    hi[0] = i22 / det;
-                    hi[1] = i23 / det;
-                    hi[2] = i33 / det;
-                }
-            });
-    }
-
-    let inv_lo_s = buf3_a.as_slice().expect("contiguous inv_lo");
-    let inv_hi_s = inv_hi.as_slice().expect("contiguous inv_hi");
-    let means_s = means.as_slice().expect("contiguous means");
+        });
 
     for c in 1..3 {
         {
             let lab_s = lab.as_slice().expect("contiguous Lab");
-            let stack_s = buf3_b.as_slice_mut().expect("contiguous stack");
-            let gbp_s = p1_a.as_slice_mut().expect("contiguous gbp");
-            stack_s
-                .par_chunks_mut(CHUNK_PX * 3)
-                .zip(gbp_s.par_chunks_mut(CHUNK_PX))
+            buf4_a
+                .par_chunks_mut(CHUNK_PX * 4)
                 .zip(lab_s.par_chunks(CHUNK_PX * 3))
-                .zip(guide_s.par_chunks(CHUNK_PX * 3))
-                .for_each(|(((st, gb_c), lb), gd)| {
-                    for (((o, e), l), g) in st
-                        .as_chunks_mut::<3>()
-                        .0
-                        .iter_mut()
-                        .zip(gb_c.iter_mut())
-                        .zip(lb.as_chunks::<3>().0)
-                        .zip(gd.as_chunks::<3>().0)
+                .zip(guide.par_chunks(CHUNK_PX * 3))
+                .for_each(|((st, lb), gd)| {
+                    for ((o, l), g) in
+                        st.as_chunks_mut::<4>().0.iter_mut().zip(lb.as_chunks::<3>().0).zip(gd.as_chunks::<3>().0)
                     {
                         let p = l[c];
                         o[0] = p;
                         o[1] = g[0] * p;
                         o[2] = g[1] * p;
-                        *e = g[2] * p;
+                        o[3] = g[2] * p;
                     }
                 });
         }
-        box_into_3(&buf3_b, &mut buf3_c, k, &mut scratch);
-        box_into_1(&p1_a, &mut p1_b, k, &mut scratch);
+        box_filter_slice_into(buf4_a, buf4_b, (h, w, 4), (k, k), None, true, Border::Reflect101, box_scratch)
+            .expect("box_filter gp4");
 
-        // k (3 channels in buf3_b) and b (1 channel in p1_a) of the guided filter, then their box means.
-        {
-            let kb_s = buf3_b.as_slice_mut().expect("contiguous kb");
-            let b_s = p1_a.as_slice_mut().expect("contiguous b");
-            let d_s = buf3_c.as_slice().expect("contiguous d");
-            let e_s = p1_b.as_slice().expect("contiguous e");
-            kb_s.par_chunks_mut(CHUNK_PX * 3)
-                .zip(b_s.par_chunks_mut(CHUNK_PX))
-                .zip(d_s.par_chunks(CHUNK_PX * 3))
-                .zip(e_s.par_chunks(CHUNK_PX))
-                .zip(means_s.par_chunks(CHUNK_PX * 3))
-                .zip(inv_lo_s.par_chunks(CHUNK_PX * 3))
-                .zip(inv_hi_s.par_chunks(CHUNK_PX * 3))
-                .for_each(|((((((kb_c, b_c), d_c), e_c), m_c), lo_c), hi_c)| {
-                    for ((((((kv, bv), d), &ev), m), lo), hi) in kb_c
-                        .as_chunks_mut::<3>()
-                        .0
-                        .iter_mut()
-                        .zip(b_c.iter_mut())
-                        .zip(d_c.as_chunks::<3>().0)
-                        .zip(e_c)
-                        .zip(m_c.as_chunks::<3>().0)
-                        .zip(lo_c.as_chunks::<3>().0)
-                        .zip(hi_c.as_chunks::<3>().0)
-                    {
-                        let (m0, m1, m2) = (m[0], m[1], m[2]);
-                        let c0 = d[1] - m0 * d[0];
-                        let c1 = d[2] - m1 * d[0];
-                        let c2 = ev - m2 * d[0];
-                        let (i11, i12, i13) = (lo[0], lo[1], lo[2]);
-                        let (i22, i23, i33) = (hi[0], hi[1], hi[2]);
-                        kv[0] = i11 * c0 + i12 * c1 + i13 * c2;
-                        kv[1] = i12 * c0 + i22 * c1 + i23 * c2;
-                        kv[2] = i13 * c0 + i23 * c1 + i33 * c2;
-                        *bv = d[0] - (kv[0] * m0 + kv[1] * m1 + kv[2] * m2);
-                    }
-                });
-        }
-        box_into_3(&buf3_b, &mut buf3_c, k, &mut scratch);
-        box_into_1(&p1_a, &mut p1_b, k, &mut scratch);
+        // k (channels 0..3) and b (channel 3) packed in one 4-ch frame, then their box means.
+        buf4_a
+            .par_chunks_mut(CHUNK_PX * 4)
+            .zip(buf4_b.par_chunks(CHUNK_PX * 4))
+            .zip(means.par_chunks(CHUNK_PX * 3))
+            .zip(inv_lo.par_chunks(CHUNK_PX * 3))
+            .zip(inv_hi.par_chunks(CHUNK_PX * 3))
+            .for_each(|((((kb_c, d_c), m_c), lo_c), hi_c)| {
+                for ((((kb, d), m), lo), hi) in kb_c
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(d_c.as_chunks::<4>().0)
+                    .zip(m_c.as_chunks::<3>().0)
+                    .zip(lo_c.as_chunks::<3>().0)
+                    .zip(hi_c.as_chunks::<3>().0)
+                {
+                    let (m0, m1, m2) = (m[0], m[1], m[2]);
+                    let c0 = d[1] - m0 * d[0];
+                    let c1 = d[2] - m1 * d[0];
+                    let c2 = d[3] - m2 * d[0];
+                    let (i11, i12, i13) = (lo[0], lo[1], lo[2]);
+                    let (i22, i23, i33) = (hi[0], hi[1], hi[2]);
+                    let k0 = i11 * c0 + i12 * c1 + i13 * c2;
+                    let k1 = i12 * c0 + i22 * c1 + i23 * c2;
+                    let k2 = i13 * c0 + i23 * c1 + i33 * c2;
+                    kb[0] = k0;
+                    kb[1] = k1;
+                    kb[2] = k2;
+                    kb[3] = d[0] - (k0 * m0 + k1 * m1 + k2 * m2);
+                }
+            });
+        box_filter_slice_into(buf4_a, buf4_b, (h, w, 4), (k, k), None, true, Border::Reflect101, box_scratch)
+            .expect("box_filter kb4");
 
         {
             let lab_s = lab.as_slice_mut().expect("contiguous Lab");
-            let k_s = buf3_c.as_slice().expect("contiguous k");
-            let b_s = p1_b.as_slice().expect("contiguous b_mean");
             lab_s
                 .par_chunks_mut(CHUNK_PX * 3)
-                .zip(k_s.par_chunks(CHUNK_PX * 3))
-                .zip(b_s.par_chunks(CHUNK_PX))
-                .zip(guide_s.par_chunks(CHUNK_PX * 3))
-                .for_each(|(((lb, kc), bc), gd)| {
-                    for (((l, kv), &bv), g) in lb
-                        .as_chunks_mut::<3>()
-                        .0
-                        .iter_mut()
-                        .zip(kc.as_chunks::<3>().0)
-                        .zip(bc)
-                        .zip(gd.as_chunks::<3>().0)
+                .zip(buf4_b.par_chunks(CHUNK_PX * 4))
+                .zip(guide.par_chunks(CHUNK_PX * 3))
+                .for_each(|((lb, kb_c), gd)| {
+                    for ((l, kb), g) in
+                        lb.as_chunks_mut::<3>().0.iter_mut().zip(kb_c.as_chunks::<4>().0).zip(gd.as_chunks::<3>().0)
                     {
                         let p = l[c];
-                        let q = kv[0] * g[0] + kv[1] * g[1] + kv[2] * g[2] + bv;
+                        let q = kb[0] * g[0] + kb[1] * g[1] + kb[2] * g[2] + kb[3];
                         l[c] = p + (q - p) * blend;
                     }
                 });
@@ -476,4 +744,33 @@ pub fn luma_noise_reduction(lightness: &Plane, amount: f64, pixel_scale: f64) ->
     let mut out = lightness.to_owned();
     Zip::from(&mut out).and(&filtered).par_for_each(|o, &f| *o = *o * keep + f * take);
     out
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+    use ndarray::Array3;
+
+    #[test]
+    fn chroma_guided_streaming_matches_full_bit_for_bit() {
+        for &(h, w, amount, scale) in &[(64, 73, 25.0, 0.5), (95, 117, 25.0, 1.0), (120, 131, 60.0, 0.75)] {
+            let src = Array3::from_shape_fn((h, w, 3), |(y, x, c)| {
+                let base = ((y * 53 + x * 19 + c * 31) % 257) as f32;
+                if c == 0 { base * (100.0 / 256.0) } else { base - 128.0 }
+            });
+            let mut streamed = src.clone();
+            let mut full = src.clone();
+            let mut ss = StreamingChromaScratch::default();
+            let mut fs = FullChromaScratch::default();
+            chroma_guided_streaming(&mut streamed, amount, scale, &mut ss);
+            chroma_guided_full(&mut full, amount, scale, &mut fs);
+            for (idx, (&a, &b)) in streamed.iter().zip(full.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "streaming vs full mismatch at elem {idx} for {h}x{w} amount={amount} scale={scale}: {a} vs {b}"
+                );
+            }
+        }
+    }
 }

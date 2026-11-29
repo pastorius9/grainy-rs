@@ -55,6 +55,7 @@ pub(crate) fn box_filter(src: &Mat, k: usize) -> Mat {
 pub(crate) fn bilateral_filter(src: &Plane, d: i32, color: f64, space: f64) -> Plane {
     cv::bilateral_filter(src, d, color, space, Border::Reflect101).unwrap_or_else(|_| src.clone())
 }
+#[cfg(test)]
 pub(crate) fn median_blur5(src: &Plane) -> Plane {
     cv::median_blur(src, 5).unwrap_or_else(|_| src.clone())
 }
