@@ -104,10 +104,12 @@ pub fn compare(a: &Descriptor, b: &Descriptor) -> bool {
     if !ratio.is_finite() || !other.is_finite() || other <= 0.0 || (ratio / other - 1.0).abs() > 0.015 {
         return false;
     }
-    if !(std_f32(&as_slice(x)) >= 0.055_f32) {
+    let std = std_f32(&as_slice(x));
+    if !std.is_finite() || std < 0.055_f32 {
         return false;
     }
-    if !(mean_f32(&diff_abs(x, 0)) + mean_f32(&diff_abs(x, 1)) >= 0.008_f32) {
+    let grad = mean_f32(&diff_abs(x, 0)) + mean_f32(&diff_abs(x, 1));
+    if !grad.is_finite() || grad < 0.008_f32 {
         return false;
     }
     let (bx, by) = (gaussian_blur5(x, 0.8), gaussian_blur5(y, 0.8));

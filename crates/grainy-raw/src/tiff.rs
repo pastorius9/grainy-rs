@@ -94,6 +94,7 @@ fn header<R: Read + Seek>(r: &mut R, len: u64, dcp: bool) -> Result<(bool, u64, 
 const MAX_DCP_DECODED_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DNG_DECODED_BYTES: usize = 32 * 1024 * 1024;
 
+#[allow(clippy::too_many_arguments)]
 fn directory<R: Read + Seek>(
     r: &mut R,
     len: u64,
