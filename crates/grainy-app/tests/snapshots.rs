@@ -490,8 +490,10 @@ fn library_on_disk() {
     let id = harness.state().document().current_id() as i64;
     assert!(id > 0);
     // Rating key 3 on the open photo, stored.
+    grainy_app::commands::labels::set_caps_lock_override(&mut harness.state_mut().cx, Some(false));
     harness.key_press(egui::Key::Num3);
     settle(&mut harness);
+    assert_eq!(harness.state().document().current_id() as i64, id);
     let library = dir.join("Library");
     let catalog = grainy_catalog::Catalog::open_reader(&library).expect("reader");
     assert_eq!(catalog.photo(id).unwrap().unwrap()["rating"], json!(3));
@@ -533,6 +535,7 @@ fn read_only_library_badge() {
     assert_eq!(harness.state().document().len(), 8);
     harness.state_mut().edit_state_mut().set("exposure", 1.0);
     harness.state_mut().edit_state_mut().commit("보정 변경");
+    grainy_app::commands::labels::set_caps_lock_override(&mut harness.state_mut().cx, Some(false));
     harness.key_press(egui::Key::Num5);
     settle(&mut harness);
     // The golden library's photos are on Z:, which no machine has: the status line says the open photo cannot
