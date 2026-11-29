@@ -51,7 +51,15 @@ impl Profile {
     /// Port of the file branch of luma/colorio.py `profile`: reads the file, checks that LittleCMS opens it
     /// (`imagecodecs.cms_profile_validate`) and that it is an RGB profile.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self> {
-        let data = std::fs::read(path.as_ref()).map_err(|error| CmsError::Io(error.to_string()))?;
+        use std::io::Read;
+        let file = std::fs::File::open(path.as_ref()).map_err(|error| CmsError::Io(error.to_string()))?;
+        let mut data = Vec::new();
+        file.take(crate::MAX_PROFILE_SIZE as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(|error| CmsError::Io(error.to_string()))?;
+        if data.len() > crate::MAX_PROFILE_SIZE {
+            return Err(CmsError::InvalidProfileSize);
+        }
         let profile = Self::from_bytes(data);
         if profile.info()?.colorspace != Some("rgb") {
             return Err(CmsError::ChooseRgbProfile);
@@ -252,22 +260,38 @@ pub enum TransferFunction<'a> {
     Tables([&'a [f32]; 3]),
 }
 
+const MAX_TONE_CURVE_ENTRIES: usize = 65536;
+
 fn build_curve(transfer: TransferFunction<'_>, channel: usize) -> Result<Option<ToneCurve>> {
     let table = match transfer {
         TransferFunction::None => return Ok(None),
         TransferFunction::Gamma(gamma) => {
-            return ToneCurve::gamma(gamma).map(Some).ok_or(CmsError::ProfileCreation("cmsBuildGamma returned NULL"))
+            if !gamma.is_finite() || gamma <= 0.0 || gamma > 1000.0 {
+                return Err(CmsError::ProfileCreation("invalid gamma value"));
+            }
+            return ToneCurve::gamma(gamma).map(Some).ok_or(CmsError::ProfileCreation("cmsBuildGamma returned NULL"));
         }
         TransferFunction::Table(table) => table,
         TransferFunction::Tables(tables) => tables[channel],
     };
+    if table.is_empty() || table.len() > MAX_TONE_CURVE_ENTRIES || table.iter().any(|v| !v.is_finite()) {
+        return Err(CmsError::ProfileCreation("invalid transferfunction table"));
+    }
     ToneCurve::table_f32(table)
         .map(Some)
         .ok_or(CmsError::ProfileCreation("cmsBuildTabulatedToneCurveFloat returned NULL"))
 }
 
-fn xy(white: Option<[f64; 2]>) -> Option<CIExyY> {
-    white.map(|[x, y]| CIExyY { x, y, Y: 1.0 })
+fn valid_xy(point: [f64; 2]) -> Result<CIExyY> {
+    let [x, y] = point;
+    if !x.is_finite() || !y.is_finite() || y <= 1e-6 || x.abs() > 100.0 || y > 100.0 {
+        return Err(CmsError::ProfileCreation("invalid chromaticity coordinate"));
+    }
+    Ok(CIExyY { x, y, Y: 1.0 })
+}
+
+fn xy(white: Option<[f64; 2]>) -> Result<Option<CIExyY>> {
+    white.map(valid_xy).transpose()
 }
 
 /// Port of `imagecodecs.cms_profile('rgb', whitepoint=(x, y), primaries=(6 values), gamma=... |
@@ -279,12 +303,16 @@ pub fn rgb_profile(
     primaries: Option<[f64; 6]>,
     transfer: TransferFunction<'_>,
 ) -> Result<Profile> {
-    let white = xy(whitepoint);
-    let primaries = primaries.map(|p| CIExyYTriple {
-        red: CIExyY { x: p[0], y: p[1], Y: 1.0 },
-        green: CIExyY { x: p[2], y: p[3], Y: 1.0 },
-        blue: CIExyY { x: p[4], y: p[5], Y: 1.0 },
-    });
+    let white = xy(whitepoint)?;
+    let primaries = primaries
+        .map(|p| -> Result<CIExyYTriple> {
+            Ok(CIExyYTriple {
+                red: valid_xy([p[0], p[1]])?,
+                green: valid_xy([p[2], p[3]])?,
+                blue: valid_xy([p[4], p[5]])?,
+            })
+        })
+        .transpose()?;
     let curves = [build_curve(transfer, 0)?, build_curve(transfer, 1)?, build_curve(transfer, 2)?];
     let curves = match &curves {
         [Some(r), Some(g), Some(b)] => Some([r, g, b]),
@@ -301,7 +329,7 @@ pub fn gray_profile(whitepoint: Option<[f64; 2]>, transfer: TransferFunction<'_>
     if matches!(transfer, TransferFunction::Tables(_)) {
         return Err(CmsError::ProfileCreation("invalid transferfunction shape or dtype"));
     }
-    let white = xy(whitepoint);
+    let white = xy(whitepoint)?;
     let curve = build_curve(transfer, 0)?;
     let handle = sys::create_gray_opt(white.as_ref(), curve.as_ref())
         .ok_or(CmsError::ProfileCreation("cmsCreateGrayProfile returned NULL"))?;
@@ -312,7 +340,7 @@ pub fn gray_profile(whitepoint: Option<[f64; 2]>, transfer: TransferFunction<'_>
 /// `whitepoint=(x, y)`: `cmsCreateLab4Profile` / `cmsCreateLab2Profile` (NULL is D50). `rasterio._linear`
 /// converts untagged CIELAB TIFFs from `cms_profile('lab4')`.
 pub fn lab_profile(version4: bool, whitepoint: Option<[f64; 2]>) -> Result<Profile> {
-    let white = xy(whitepoint);
+    let white = xy(whitepoint)?;
     let handle = sys::create_lab(version4, white.as_ref()).ok_or(CmsError::ProfileCreation(if version4 {
         "cmsCreateLab4Profile returned NULL"
     } else {
@@ -345,5 +373,78 @@ mod tests {
         assert_eq!(decode_description(b"  sRGB built-in\0"), Some("sRGB built-in".into()));
         assert_eq!(decode_description(b"\0"), None);
         assert_eq!(decode_description(b"a\xffb\0"), Some("a\u{FFFD}b".into()));
+    }
+
+    #[test]
+    fn calibrated_profiles_reject_bad_chromaticities_gamma_and_curves() {
+        // Zero y, NaN, Inf, and out-of-range chromaticities must fail before LittleCMS.
+        assert!(rgb_profile(Some([0.3, 0.0]), None, TransferFunction::None).is_err());
+        assert!(rgb_profile(Some([f64::NAN, 0.3]), None, TransferFunction::None).is_err());
+        assert!(rgb_profile(Some([0.3127, 0.329]), Some([0.64, 0.0, 0.3, 0.6, 0.15, 0.06]), TransferFunction::None).is_err());
+        assert!(gray_profile(Some([1e6, 1.0]), TransferFunction::None).is_err());
+        assert!(lab_profile(true, Some([0.3, -0.1])).is_err());
+        // Invalid gamma and non-finite/oversized transfer curves.
+        assert!(rgb_profile(None, None, TransferFunction::Gamma(0.0)).is_err());
+        assert!(rgb_profile(None, None, TransferFunction::Gamma(-2.2)).is_err());
+        assert!(rgb_profile(None, None, TransferFunction::Gamma(f64::NAN)).is_err());
+        assert!(gray_profile(None, TransferFunction::Table(&[0.0, f32::NAN, 1.0])).is_err());
+        assert!(gray_profile(None, TransferFunction::Table(&[])).is_err());
+        let oversized = vec![0.5f32; MAX_TONE_CURVE_ENTRIES + 1];
+        assert!(gray_profile(None, TransferFunction::Table(&oversized)).is_err());
+    }
+
+    #[test]
+    fn from_path_rejects_oversized_profile_without_full_read() {
+        let dir = std::env::temp_dir().join(format!("grainy-cms-oversized-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("huge.icc");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(crate::MAX_PROFILE_SIZE as u64 + 1024).unwrap();
+        drop(file);
+        assert_eq!(Profile::from_path(&path).unwrap_err(), CmsError::InvalidProfileSize);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn convert8_planar_rejects_oversized_stride_before_allocating() {
+        let srgb = profile("sRGB").unwrap();
+        let linear = profile("Linear sRGB").unwrap();
+        // Broadcast a 1-pixel array to 40000x40000x3 (6.4 GiB float plane stride > u32::MAX) with zero heap cost.
+        let pixel = [128u8, 64, 32];
+        let view = ndarray::ArrayView3::from_shape((1, 1, 3), &pixel).unwrap();
+        let huge = view.broadcast((40_000, 40_000, 3)).unwrap();
+        assert_eq!(crate::convert8_planar(huge, &srgb, &linear).unwrap_err(), CmsError::PlaneStrideTooLarge);
+    }
+
+    #[test]
+    fn fuzz_malformed_icc_profiles_fail_cleanly() {
+        let srgb = profile("sRGB").unwrap();
+        let linear = profile("Linear sRGB").unwrap();
+        let base = srgb.bytes().to_vec();
+        let sample = [0.25f32, 0.5, 0.75];
+        let start = std::time::Instant::now();
+        let mut seed: u64 = 0x1cc0_f00d_dead_beef;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed
+        };
+        for cut in [0, 1, 16, 127, 128, base.len() / 2, base.len().saturating_sub(1)] {
+            let p = Profile::from_bytes(base[..cut.min(base.len())].to_vec());
+            let _ = p.info();
+            let _ = crate::convert_samples::<f32, f32>(&sample, &p, &linear);
+        }
+        for _ in 0..120 {
+            let mut mutated = base.clone();
+            let edits = (next() % 6 + 1) as usize;
+            for _ in 0..edits {
+                let idx = (next() as usize) % mutated.len();
+                mutated[idx] ^= 1u8 << ((next() % 8) as u8);
+            }
+            let p = Profile::from_bytes(mutated);
+            let _ = p.info();
+            let _ = crate::convert_samples::<f32, f32>(&sample, &p, &linear);
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

@@ -257,6 +257,9 @@ pub fn native_convert(rgb: &[f32], source: &Profile, destination: &Profile) -> R
 /// outcolorspace='rgb', intent=1)`): profiles opened in the global context, a fresh transform with flags 0,
 /// one `cmsDoTransform` over the whole buffer.
 fn imagecodecs_convert<I: Sample, O: Sample>(rgb: &[I], source: &Profile, destination: &Profile) -> Result<Vec<O>> {
+    if source.bytes().len() > MAX_PROFILE_BYTES || destination.bytes().len() > MAX_PROFILE_BYTES {
+        return Err(CmsError::InvalidProfileSize);
+    }
     let incoming = ProfileHandle::open(source.bytes()).ok_or(CmsError::OpenFailed)?;
     let outgoing = ProfileHandle::open(destination.bytes()).ok_or(CmsError::OpenFailed)?;
     let mut transform =
@@ -335,6 +338,9 @@ pub fn cms_transform<I: Sample, O: Sample>(
     if !samples.len().is_multiple_of(colorspace.channels()) {
         return Err(CmsError::SamplesShape);
     }
+    if source.bytes().len() > MAX_PROFILE_BYTES || destination.bytes().len() > MAX_PROFILE_BYTES {
+        return Err(CmsError::InvalidProfileSize);
+    }
     let incoming = ProfileHandle::open(source.bytes()).ok_or(CmsError::OpenFailed)?;
     let outgoing = ProfileHandle::open(destination.bytes()).ok_or(CmsError::OpenFailed)?;
     let mut transform =
@@ -342,7 +348,8 @@ pub fn cms_transform<I: Sample, O: Sample>(
             .ok_or(CmsError::CreateTransformFailed)?;
     drop((incoming, outgoing));
     let pixels = samples.len() / colorspace.channels();
-    let mut result = vec![O::default(); pixels * outcolorspace.channels()];
+    let out_len = pixels.checked_mul(outcolorspace.channels()).ok_or(CmsError::PlaneStrideTooLarge)?;
+    let mut result = vec![O::default(); out_len];
     if pixels > 0 {
         transform.apply(samples, &mut result);
     }
@@ -387,13 +394,14 @@ pub fn convert8_planar(rgb8: ArrayView3<'_, u8>, source: &Profile, destination: 
     if c != 3 {
         return Err(CmsError::Rgb8Required);
     }
-    let mut result = Array3::<f32>::zeros((3, h, w));
-    if h * w == 0 {
-        return Ok(result);
+    let pixels = h.checked_mul(w).ok_or(CmsError::PlaneStrideTooLarge)?;
+    if pixels == 0 {
+        return Ok(Array3::<f32>::zeros((3, h, w)));
     }
-    if h * w * 4 > u32::MAX as usize {
+    if pixels.checked_mul(4).is_none_or(|bytes| bytes > u32::MAX as usize) {
         return Err(CmsError::PlaneStrideTooLarge);
     }
+    let mut result = Array3::<f32>::zeros((3, h, w));
     let transform = CACHE.get(source, destination, true)?;
     let input = rgb8.as_standard_layout();
     let samples = input.as_slice().expect("standard layout");
