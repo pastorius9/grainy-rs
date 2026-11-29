@@ -102,9 +102,16 @@ fn encode_png(
         let mut encoder = png::Encoder::new(&mut data, w, h);
         encoder.set_color(if gray { png::ColorType::Grayscale } else { png::ColorType::Rgb });
         encoder.set_depth(if sixteen { png::BitDepth::Sixteen } else { png::BitDepth::Eight });
-        // PNG export is a lossless pixel contract, not a compressed-byte contract.
-        // Fast (fdeflate) avoids the dominant balanced-DEFLATE cost on camera exports.
-        encoder.set_compression(png::Compression::Fast);
+        if sixteen {
+            // PNG16 export is a lossless pixel contract, not a compressed-byte contract.
+            // Fast (fdeflate) avoids the dominant balanced-DEFLATE cost on camera exports.
+            encoder.set_compression(png::Compression::Fast);
+        } else {
+            // Adaptive filtering with DEFLATE level 4 keeps 8-bit PNG sizes within ~1.4% of
+            // Balanced (level 6) while avoiding most of level 6's encoding cost.
+            encoder.set_filter(png::Filter::Adaptive);
+            encoder.set_deflate_compression(png::DeflateCompression::Level(4));
+        }
         let mut writer = encoder.write_header().map_err(codec)?;
         let mut zip = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::new(6));
         zip.write_all(icc)?;
