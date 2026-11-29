@@ -319,7 +319,11 @@ fn run(
         }
     }
     let color_key = format!("{tone_key}|{}", key_of(&COLOR_KEYS));
-    let coloured = stage(&mut cache, "color", &color_key, || Ok(grainy_colorgrade::develop_color(&toned, &s)?))?;
+    let coloured = if !caching && !s.bool("hdr") && grainy_colorgrade::is_identity(&s)? {
+        Arc::clone(&toned)
+    } else {
+        stage(&mut cache, "color", &color_key, || Ok(grainy_colorgrade::develop_color(&toned, &s)?))?
+    };
     let detail_key = format!("{color_key}|{scale}|{}", key_of(&DETAIL_KEYS));
     let detailed =
         stage(&mut cache, "detail", &detail_key, || Ok(grainy_detail::develop_detail(&coloured, &s, scale)?))?;

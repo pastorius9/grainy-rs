@@ -3,6 +3,7 @@
 
 use grainy_core::{parallel, Image};
 use ndarray::Axis;
+use rayon::prelude::*;
 
 use crate::convert::{
     clip01, dot3, f, gemm3, hls_to_rgb_pixel, hsl_to_rgb_pixel, hsv_to_rgb_pixel, np_max, np_min, py_mod, py_mod64,
@@ -21,7 +22,20 @@ where
     F: Fn(usize, usize, [f32; 3]) -> [f32; 3] + Sync,
 {
     let width = image.dim().1;
+    let row_len = width * 3;
     parallel::map_rows(image, |band, mut out| {
+        if row_len > 0 {
+            if let (Some(src), Some(dst)) = (band.as_slice(), out.as_slice_mut()) {
+                for (dst_row, src_row) in dst.chunks_exact_mut(row_len).zip(src.chunks_exact(row_len)) {
+                    for (x, (o, p)) in
+                        dst_row.as_chunks_mut::<3>().0.iter_mut().zip(src_row.as_chunks::<3>().0).enumerate()
+                    {
+                        *o = f(x, width, *p);
+                    }
+                }
+                return;
+            }
+        }
         for (row, mut row_out) in band.axis_iter(Axis(0)).zip(out.axis_iter_mut(Axis(0))) {
             for (x, (p, mut o)) in row.axis_iter(Axis(0)).zip(row_out.axis_iter_mut(Axis(0))).enumerate() {
                 let result = f(x, width, [p[0], p[1], p[2]]);
@@ -264,6 +278,14 @@ pub fn color_tools(image: &Image, p: &ColorParams, on_point_input: Option<PointH
     if let Some(matrix) = &p.camera_matrix {
         a = camera_matrix(&a, matrix);
     }
-    a.mapv_inplace(clip01);
+    if let Some(slice) = a.as_slice_mut() {
+        slice.par_chunks_mut(65536 * 3).for_each(|chunk| {
+            for v in chunk {
+                *v = clip01(*v);
+            }
+        });
+    } else {
+        a.mapv_inplace(clip01);
+    }
     Ok(a)
 }
