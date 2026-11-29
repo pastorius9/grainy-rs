@@ -91,6 +91,9 @@ fn header<R: Read + Seek>(r: &mut R, len: u64, dcp: bool) -> Result<(bool, u64, 
     }
     Ok((le, u64::from(u32_at(&h[4..], le)), false))
 }
+const MAX_DCP_DECODED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DNG_DECODED_BYTES: usize = 32 * 1024 * 1024;
+
 fn directory<R: Read + Seek>(
     r: &mut R,
     len: u64,
@@ -99,6 +102,7 @@ fn directory<R: Read + Seek>(
     wanted: Option<&[u16]>,
     dcp: bool,
     big: bool,
+    budget: &mut usize,
 ) -> Result<(Tags, u64)> {
     if offset < 8 {
         return Err(invalid("invalid TIFF directory"));
@@ -110,7 +114,12 @@ fn directory<R: Read + Seek>(
         return Err(invalid("too many TIFF tags"));
     }
     let n = n as usize;
-    let entries = get(r, offset + count_size as u64, n * entry_size + slot_size, len)?;
+    let table_offset = offset.checked_add(count_size as u64).ok_or_else(|| invalid("TIFF directory offset overflow"))?;
+    let table_bytes = n
+        .checked_mul(entry_size)
+        .and_then(|v| v.checked_add(slot_size))
+        .ok_or_else(|| invalid("TIFF directory size overflow"))?;
+    let entries = get(r, table_offset, table_bytes, len)?;
     let mut tags = Tags::new();
     let mut seen = HashSet::new();
     for i in 0..n {
@@ -139,7 +148,9 @@ fn directory<R: Read + Seek>(
         };
         let size = count.checked_mul(width).ok_or_else(|| invalid("TIFF tag size overflow"))?;
         let pos = if size <= slot_size {
-            offset + count_size as u64 + (i * entry_size + slot_at) as u64
+            table_offset
+                .checked_add((i * entry_size + slot_at) as u64)
+                .ok_or_else(|| invalid("TIFF inline offset overflow"))?
         } else if big {
             u64_at(&e[slot_at..], le)
         } else {
@@ -151,7 +162,7 @@ fn directory<R: Read + Seek>(
         if !selected {
             continue;
         }
-        let max_count = if tag == crate::proraw::TAG_PROFILE_GAIN_TABLE_MAP {
+        let max_count = if tag == crate::proraw::TAG_PROFILE_GAIN_TABLE_MAP && kind == 7 {
             4 * 1024 * 1024
         } else if (52533..=52535).contains(&tag) {
             8022
@@ -161,10 +172,18 @@ fn directory<R: Read + Seek>(
         if !dcp && count > max_count {
             return Err(invalid("DNG color tag too large"));
         }
+        let is_text = kind == 2 || (kind == 1 && [50708, 50932, 50936, 50942, 52552].contains(&tag));
+        let decoded_bytes = if kind == 7 || is_text {
+            size
+        } else {
+            count.checked_mul(std::mem::size_of::<f64>()).ok_or_else(|| invalid("TIFF decoded size overflow"))?
+        };
+        let cost = size.checked_add(decoded_bytes).ok_or_else(|| invalid("TIFF budget overflow"))?;
+        *budget = budget.checked_sub(cost).ok_or_else(|| invalid("TIFF metadata exceeds memory limit"))?;
         let data = get(r, pos, size, len)?;
         let value = if kind == 7 {
             Tag::Bytes(data)
-        } else if kind == 2 || (kind == 1 && [50708, 50932, 50936, 50942, 52552].contains(&tag)) {
+        } else if is_text {
             let end = data.iter().rposition(|x| *x != 0).map_or(0, |i| i + 1);
             Tag::Text(String::from_utf8_lossy(&data[..end]).into_owned())
         } else {
@@ -218,7 +237,8 @@ pub(crate) fn standalone(data: &[u8], wanted: Option<&[u16]>) -> Result<(Tags, b
     }
     let mut r = std::io::Cursor::new(data);
     let (le, offset, big) = header(&mut r, data.len() as u64, true)?;
-    Ok((directory(&mut r, data.len() as u64, offset, le, wanted, true, big)?.0, le))
+    let mut budget = MAX_DCP_DECODED_BYTES;
+    Ok((directory(&mut r, data.len() as u64, offset, le, wanted, true, big, &mut budget)?.0, le))
 }
 pub(crate) fn dng(path: &Path, wanted: &[u16], all_roots: bool) -> Result<(Vec<Tags>, bool)> {
     let mut r = std::fs::File::open(path)?;
@@ -229,16 +249,20 @@ pub(crate) fn dng(path: &Path, wanted: &[u16], all_roots: bool) -> Result<(Vec<T
     let mut todo = vec![(first, 0)];
     let mut seen = HashSet::new();
     let mut result = Vec::new();
+    let mut budget = MAX_DNG_DECODED_BYTES;
     while let Some((offset, depth)) = todo.pop() {
         if result.len() > 1024 || !seen.insert(offset) {
             return Err(invalid("cyclic or oversized TIFF directories"));
         }
-        let (tags, next) = directory(&mut r, len, offset, le, Some(&request), false, big)?;
+        let (tags, next) = directory(&mut r, len, offset, le, Some(&request), false, big, &mut budget)?;
         if all_roots && depth == 0 && next != 0 {
             todo.push((next, 0));
         }
         if let Some(Tag::Numbers(sub)) = tags.get(&330).filter(|_| depth == 0) {
             for n in sub.iter().rev() {
+                if !n.is_finite() || *n < 0. || n.fract() != 0. {
+                    return Err(invalid("invalid SubIFD offset"));
+                }
                 todo.push((*n as u64, 1));
             }
         }

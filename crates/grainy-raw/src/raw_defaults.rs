@@ -384,11 +384,33 @@ pub fn resolve(
             }
             let a = number(&lo["iso"]).unwrap_or(1.);
             let b = number(&hi["iso"]).unwrap_or(1.);
-            let f = if a == b { 0. } else { (iso / a).log2() / (b / a).log2() };
+            let f = if a == b {
+                0.
+            } else {
+                let raw = (iso / a).log2() / (b / a).log2();
+                if raw.is_finite() {
+                    raw
+                } else {
+                    let denom = b.log2() - a.log2();
+                    if denom.is_finite() && denom != 0. {
+                        ((iso.log2() - a.log2()) / denom).clamp(0., 1.)
+                    } else {
+                        0.
+                    }
+                }
+            };
             for k in ISO_KEYS {
-                let a = number(&lo["values"][k]).ok_or_else(|| invalid("missing ISO adjustment"))?;
-                let b = number(&hi["values"][k]).ok_or_else(|| invalid("missing ISO adjustment"))?;
-                s.set(k, a * (1. - f) + b * f);
+                let a = number(&lo["values"][k])
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid("missing ISO adjustment"))?;
+                let b = number(&hi["values"][k])
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| invalid("missing ISO adjustment"))?;
+                let v = a * (1. - f) + b * f;
+                if !v.is_finite() {
+                    return Err(invalid("non-finite ISO adjustment"));
+                }
+                s.set(k, v);
             }
             notes.push(format!("ISO {} 디테일·검정 보정", format_iso(iso)));
         } else {

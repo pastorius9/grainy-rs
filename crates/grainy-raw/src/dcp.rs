@@ -319,11 +319,13 @@ pub fn parse_tags(tags: &BTreeMap<u16, Tag>, little_endian: bool) -> Result<Prof
 }
 /// Port of dcp.load_profile: JSON-safe pinned profile with original bytes and digest.
 pub fn load_profile(path: impl AsRef<Path>) -> Result<Value> {
-    let path = path.as_ref();
-    if std::fs::metadata(path)?.len() > MAX_PROFILE_BYTES as u64 {
+    use std::io::Read;
+    let file = std::fs::File::open(path.as_ref())?;
+    let mut data = Vec::new();
+    file.take(MAX_PROFILE_BYTES as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > MAX_PROFILE_BYTES {
         return Err(invalid("DCP exceeds 4 MB"));
     }
-    let data = std::fs::read(path)?;
     let p = parse(&data)?;
     Ok(
         serde_json::json!({"name":p.name,"camera":p.camera,"copyright":p.copyright,"sha256":format!("{:x}",Sha256::digest(&data)),"data":STANDARD.encode(&data)}),
@@ -395,7 +397,7 @@ pub fn weight(p: &Profile, temperature: f64, white: Option<[f64; 3]>) -> Result<
         temperature
     };
     let (t1, t2) = (p.t1.ok_or_else(|| invalid("missing t1"))?, p.t2.ok_or_else(|| invalid("missing t2"))?);
-    if t1 <= 0. || t2 <= 0. || t1 == t2 {
+    if !t1.is_finite() || !t2.is_finite() || t1 <= 0. || t2 <= 0. || t1 == t2 {
         return Err(invalid("invalid dual temperatures"));
     }
     Ok(Weight::Dual(((1. / t - 1. / t2) / (1. / t1 - 1. / t2)).clamp(0., 1.)))
@@ -432,6 +434,7 @@ pub fn interpolate(p: &Profile, name: &str, w: Weight) -> Result<Option<Mat>> {
 /// Port of dcp.interpolate for hue/saturation tables, retaining NumPy promotion rules.
 pub fn interpolate_table(p: &Profile, w: Weight) -> Result<Option<Table>> {
     let Some(a) = &p.hs1 else { return Ok(None) };
+    a.validate()?;
     if matches!(w, Weight::Dual(_)) && p.hs2.is_none() {
         return Ok(Some(a.clone()));
     }
@@ -520,16 +523,27 @@ pub fn camera_to_xyz(
             return Err(invalid("invalid camera neutral"));
         }
         let sum = mv(fm, [1.; 3]);
-        if sum.contains(&0.) {
+        if sum.iter().any(|v| !v.is_finite() || v.abs() < 1e-300) {
             return Err(invalid("invalid ForwardMatrix white"));
         }
         let fm = mm(diag(std::array::from_fn(|i| D50[i] / sum[i])), fm);
-        return Ok(mm(mm(fm, diag(reference.map(|v| 1. / v))), inv));
+        let out = mm(mm(fm, diag(reference.map(|v| 1. / v))), inv);
+        if out.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(invalid("nonfinite ForwardMatrix transform"));
+        }
+        return Ok(out);
     }
     let inv = inverse(mm(individual, cm))?;
     let white = mv(inv, neutral);
+    if !white[1].is_finite() || white[1].abs() < 1e-300 {
+        return Err(invalid("invalid adapted camera white"));
+    }
     let a = mm(adapt_white(white, D50)?, inv);
-    Ok(a.map(|r| r.map(|v| v / white[1])))
+    let out = a.map(|r| r.map(|v| v / white[1]));
+    if out.iter().flatten().any(|v| !v.is_finite()) {
+        return Err(invalid("nonfinite camera_to_xyz transform"));
+    }
+    Ok(out)
 }
 pub(crate) fn xyz_prophoto() -> Result<Mat> {
     let p = grainy_color::primaries::PROPHOTO_PRIMARIES;
@@ -647,6 +661,7 @@ fn curve_lut(p: &[[f64; 2]]) -> Vec<f32> {
     for i in (0..n - 1).rev() {
         second[i] = (rhs[i] - upper[i] * second[i + 1]) / diag[i];
     }
+    let spline_ok = second.iter().all(|v| v.is_finite());
     (0..65536)
         .map(|j| {
             let v = (j as f64 / 65535.).clamp(p[0][0], p[n - 1][0]);
@@ -654,10 +669,15 @@ fn curve_lut(p: &[[f64; 2]]) -> Vec<f32> {
             let width = h[i];
             let a = (p[i + 1][0] - v) / width;
             let b = (v - p[i][0]) / width;
-            (a * p[i][1]
-                + b * p[i + 1][1]
-                + ((a * a * a - a) * second[i] + (b * b * b - b) * second[i + 1]) * width * width / 6.)
-                .clamp(0., 1.) as f32
+            let linear = a * p[i][1] + b * p[i + 1][1];
+            let val = if spline_ok {
+                let cubic = linear
+                    + ((a * a * a - a) * second[i] + (b * b * b - b) * second[i + 1]) * width * width / 6.;
+                if cubic.is_finite() { cubic } else { linear }
+            } else {
+                linear
+            };
+            val.clamp(0., 1.) as f32
         })
         .collect()
 }

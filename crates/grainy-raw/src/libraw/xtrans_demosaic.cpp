@@ -99,8 +99,12 @@ void LibRaw::xtrans_interpolate(int passes)
     throw LIBRAW_EXCEPTION_IO_CORRUPT; // too small image
                                        /* Check against right pattern */
   for (int row = 0; row < 6; row++)
-    for (int col = 0; col < 6; col++)
-      cstat[(unsigned)fcol(row, col)]++;
+    for (int col = 0; col < 6; col++) {
+      unsigned color = (unsigned)fcol(row, col);
+      if (color >= 4)
+        throw LIBRAW_EXCEPTION_IO_CORRUPT;
+      cstat[color]++;
+    }
 
   if (cstat[0] < 6 || cstat[0] > 10 || cstat[1] < 16 || cstat[1] > 24 ||
       cstat[2] < 6 || cstat[2] > 10 || cstat[3])
