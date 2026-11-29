@@ -149,6 +149,12 @@ impl Gpu {
         p[11] = radius as f32;
         p[14] = stride as f32;
         p[31] = mode as f32;
+        if let Some(stage) = self
+            .preview_box
+            .filter(|_| stride == 1 && radius <= 3 && matches!(mode, 2 | 3) && source.width.max(source.height) <= 2048)
+        {
+            return batch.dispatch_with_table(source, stage, &p, table, [None; 4]);
+        }
         let tmp = self.detail_pass_table(batch, source, &p, 0, table, [None; 4])?;
         self.detail_pass_table(batch, &tmp, &p, 1, table, [None; 4])
     }
@@ -619,6 +625,51 @@ fn noise_profile(residual: &Image) -> [f32; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_preview_boxes_match_separate_float_passes_at_edges() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        })) else {
+            return;
+        };
+        let (device, queue) = pollster::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() }),
+        )
+        .unwrap();
+        let gpu = Gpu::from_shared(&adapter, device, queue).unwrap();
+        assert!(gpu.preview_box.is_some());
+        for (w, h) in [(1, 2), (35, 19)] {
+            let image =
+                Image::from_shape_fn((h, w, 3), |(y, x, c)| ((x * 379 + y * 271 + c * 43) % 997) as f32 / 27.3 - 18.);
+            let input = gpu.upload(&image).unwrap();
+            for radius in 1..=3 {
+                for mode in [2, 3] {
+                    let mut batch = gpu.batch();
+                    let mut p = [0.; 32];
+                    p[0] = w as f32;
+                    p[1] = h as f32;
+                    p[11] = radius as f32;
+                    p[14] = 1.;
+                    p[31] = mode as f32;
+                    let table = batch.stage_table(&[[1. / (2 * radius + 1) as f32, 0.]]).unwrap();
+                    let rows = gpu.detail_pass_table(&mut batch, &input, &p, 0, &table, [None; 4]).unwrap();
+                    let reference = gpu.detail_pass_table(&mut batch, &rows, &p, 1, &table, [None; 4]).unwrap();
+                    let fused = gpu.filter_with_table(&mut batch, &input, &p, radius, 1, mode, &table).unwrap();
+                    batch.submit().unwrap();
+                    let expected = gpu.readback(&reference).unwrap();
+                    let actual = gpu.readback(&fused).unwrap();
+                    for ((y, x, c), value) in expected.indexed_iter() {
+                        if mode == 2 || c == 0 {
+                            assert_eq!(actual[[y, x, c]].to_bits(), value.to_bits(), "{w}x{h} r={radius} mode={mode}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn gaussian_matches_oracle() {
