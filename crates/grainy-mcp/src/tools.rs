@@ -268,6 +268,25 @@ fn edit_entry() -> Value {
     json!({"type": "object", "additionalProperties": false, "properties": properties})
 }
 
+/// The native editor accepts modern Develop values in addition to the Python-compatible schema.
+pub(crate) fn develop_definitions() -> &'static [Value] {
+    static NATIVE: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    NATIVE.get_or_init(|| {
+        let mut tools = definitions().to_vec();
+        let apply = tools.iter_mut().find(|v| v["name"] == "apply_edits").expect("registered apply_edits");
+        let properties = &mut apply["inputSchema"]["properties"]["edits"]["items"]["properties"];
+        for key in ["dcp_amount", "profile_amount"] {
+            properties["set"]["properties"][key] = json!({"type":"number","minimum":0,"maximum":200});
+            properties["add"]["properties"][key] = json!({"type":"number"});
+        }
+        properties["set"]["properties"]["embedded_gain_map"] = json!({"type":"boolean"});
+        properties["set"]["properties"]["creative_profile"] = json!({"type":["null","object"], "properties":{
+            "name":{"type":"string"}, "cube":{"type":"string"}, "wide_cube":{"type":"string"}
+        }, "additionalProperties":false});
+        tools
+    })
+}
+
 fn destination() -> Map<String, Value> {
     object(json!({
         "destination": {"type": "string", "enum": ["default", "last", "path"]},
@@ -760,6 +779,14 @@ pub enum ErrorKind<'a> {
 /// returns the content blocks. An unknown `name` is a fault (the protocol layer has checked it already).
 pub fn call_checked(name: &str, arguments: &Value, run: impl FnOnce() -> Result<Vec<Value>, ToolError>) -> ToolResult {
     let Some(schema) = schema(name) else { return Err(ToolFault(format!("no such tool: {name}"))) };
+    call_with_schema(schema, arguments, run)
+}
+
+pub(crate) fn call_with_schema(
+    schema: &Value,
+    arguments: &Value,
+    run: impl FnOnce() -> Result<Vec<Value>, ToolError>,
+) -> ToolResult {
     let outcome = match check(schema, arguments, "arguments") {
         Err(ServiceError(text)) => Err(ToolError::Service(text)),
         Ok(()) => run(),

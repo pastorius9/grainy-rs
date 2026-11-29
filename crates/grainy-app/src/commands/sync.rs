@@ -164,10 +164,12 @@ fn take_over(
     source: &Map<String, Value>,
     keys: &BTreeSet<String>,
 ) {
+    let selected = grainy_core::settings::copy_keys_with_extensions(keys);
+    let keys = &selected;
     for key in keys {
         if let Some(v) = source.get(key) {
             value.insert(key.clone(), v.clone());
-        } else if key == "ai_denoise" {
+        } else if key == "ai_denoise" || grainy_core::settings::OPTIONAL_KEYS.contains(&key.as_str()) {
             value.remove(key);
         }
     }
@@ -212,6 +214,8 @@ pub fn synced(values: &Settings, target: &Settings, info: &Value, keys: &BTreeSe
 /// What one commit changed for Auto Sync (`after_commit`): the changed values of the copy set and the panels that
 /// follow them (the changed values' panels and the switched panels the copy set owns).
 pub fn auto_changes(commit: &Commit, keys: &BTreeSet<String>) -> (Map<String, Value>, Vec<&'static str>) {
+    let selected = grainy_core::settings::copy_keys_with_extensions(keys);
+    let keys = &selected;
     let (previous, live) = (&commit.previous.0, &commit.settings.0);
     let mut changes: Map<String, Value> = live
         .iter()
@@ -220,6 +224,11 @@ pub fn auto_changes(commit: &Commit, keys: &BTreeSet<String>) -> (Map<String, Va
         .collect();
     if keys.contains("ai_denoise") && previous.contains_key("ai_denoise") && !live.contains_key("ai_denoise") {
         changes.insert("ai_denoise".into(), 0.into());
+    }
+    for &key in grainy_core::settings::OPTIONAL_KEYS {
+        if keys.contains(key) && previous.contains_key(key) && !live.contains_key(key) {
+            changes.insert(key.into(), commit.settings.value(key).clone());
+        }
     }
     let off = |s: &Map<String, Value>| -> BTreeSet<String> {
         s.get("panels_off")
@@ -481,6 +490,9 @@ pub fn reset_photos(cx: &mut AppContext) -> Result<usize, String> {
     for id in &ids {
         let mut value = cx.doc.stored_settings_of(*id)?;
         value.0.remove("ai_denoise");
+        for key in grainy_core::settings::OPTIONAL_KEYS {
+            value.0.remove(*key);
+        }
         for (key, v) in &defaults.0 {
             value.0.insert(key.clone(), v.clone());
         }

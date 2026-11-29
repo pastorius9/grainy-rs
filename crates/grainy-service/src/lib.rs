@@ -25,7 +25,10 @@ pub use grainy_catalog;
 use serde_json::{Map, Value};
 
 /// Port of `photo_service.FIELDS` (the edit values the AI connection takes): key, lowest and highest value.
-pub const FIELDS: [(&str, i64, i64); 28] = [
+pub const FIELDS: [(&str, i64, i64); 31] = [
+    ("embedded_gain_map", 0, 1),
+    ("dcp_amount", 0, 200),
+    ("profile_amount", 0, 200),
     ("exposure", -5, 5),
     ("contrast", -100, 100),
     ("highlights", -100, 100),

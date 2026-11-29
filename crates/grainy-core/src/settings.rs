@@ -83,9 +83,31 @@ pub fn panels() -> &'static Panels {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings(pub Map<String, Value>);
 
+/// Optional settings use the defaults table for reads but take no space in a legacy edit.
+pub const OPTIONAL_KEYS: &[&str] = &["creative_profile", "profile_amount", "dcp_amount", "embedded_gain_map"];
+
+pub fn copy_keys_with_extensions(keys: &std::collections::BTreeSet<String>) -> std::collections::BTreeSet<String> {
+    let mut selected = keys.clone();
+    if keys.contains("dcp_profile") {
+        selected.extend(["creative_profile", "profile_amount", "dcp_amount", "embedded_gain_map"].map(str::to_owned));
+    }
+    selected
+}
+
 /// Port of `engine.defaults()`: a fresh copy of the default settings.
 pub fn defaults() -> Settings {
-    Settings(default_map().clone())
+    static LEGACY: OnceLock<Map<String, Value>> = OnceLock::new();
+    Settings(
+        LEGACY
+            .get_or_init(|| {
+                let mut map = default_map().clone();
+                for key in OPTIONAL_KEYS {
+                    map.remove(*key);
+                }
+                map
+            })
+            .clone(),
+    )
 }
 
 /// Python truthiness of a JSON value (`bool(value)`).
@@ -217,6 +239,9 @@ pub fn normalized(stored: &Map<String, Value>) -> Settings {
     let known = default_map();
     let mut result = defaults();
     for (key, value) in stored {
+        if OPTIONAL_KEYS.contains(&key.as_str()) && known.get(key).is_some_and(|d| equivalent(value, d)) {
+            continue;
+        }
         if known.contains_key(key) {
             result.0.insert(key.clone(), value.clone());
         } else if key == "ai_denoise" {
@@ -275,7 +300,9 @@ pub fn effective(settings: &Settings) -> Settings {
     for panel in &off {
         if let Some((_, keys)) = panels().keys.iter().find(|(name, _)| name == panel) {
             for key in keys {
-                if let Some(value) = known.get(key) {
+                if OPTIONAL_KEYS.contains(&key.as_str()) {
+                    result.0.remove(key);
+                } else if let Some(value) = known.get(key) {
                     result.0.insert(key.clone(), value.clone());
                 }
             }

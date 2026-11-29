@@ -9,7 +9,9 @@ use std::sync::Arc;
 use grainy_core::{Image, Settings};
 
 /// Settings of the RAW camera colour stage (`rawcolor.RAW_KEYS` and `negative`).
-pub const RAW_KEYS: [&str; 11] = [
+pub const RAW_KEYS: [&str; 13] = [
+    "embedded_gain_map",
+    "dcp_amount",
     "raw_mode",
     "raw_kelvin",
     "raw_tint",
@@ -77,7 +79,9 @@ pub const TONE_KEYS: [&str; 23] = [
     "drt_white",
 ];
 /// Settings of the colour stage (`engine.COLOR_KEYS`).
-pub const COLOR_KEYS: [&str; 16] = [
+pub const COLOR_KEYS: [&str; 18] = [
+    "creative_profile",
+    "profile_amount",
     "saturation",
     "vibrance",
     "mixer_mode",
@@ -135,7 +139,7 @@ pub fn settings_key(s: &Settings, keys: &[&str]) -> String {
         out.push_str(key);
         out.push_str("\":");
         let value = s.value(key);
-        if *key == "dcp_profile" && value.is_object() {
+        if matches!(*key, "dcp_profile" | "creative_profile") && value.is_object() {
             // Hash the actual record, never trust its self-reported digest. Later stages nest this key.
             use sha2::{Digest, Sha256};
             let mut hash = Sha256::new();

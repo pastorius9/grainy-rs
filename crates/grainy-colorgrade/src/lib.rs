@@ -7,6 +7,7 @@
 
 pub mod auto_color;
 pub mod convert;
+pub mod lut;
 pub mod params;
 pub mod photo_filter;
 pub mod point_color;
@@ -52,7 +53,18 @@ pub fn develop_color_with(image: &Image, s: &Settings, on_point_input: Option<Po
         return color_operation(image, |bounded| develop_color_with(bounded, &bounded_settings, on_point_input));
     }
     let a = color_tools(&develop_color_mix(image, &params), &params, on_point_input)?;
-    Ok(if s.bool("photo_filter_enabled") { photo_filter::apply(&a, s) } else { a })
+    let mut a = if s.bool("photo_filter_enabled") { photo_filter::apply(&a, s) } else { a };
+    if let Some((lut, amount)) = lut::active(s)? {
+        use ndarray::{Axis, Zip};
+        Zip::from(a.lanes_mut(Axis(2))).par_for_each(|mut pixel| {
+            let input = [pixel[0], pixel[1], pixel[2]];
+            let mapped = lut.sample(input);
+            for c in 0..3 {
+                pixel[c] = input[c] + (mapped[c] - input[c]) * amount;
+            }
+        });
+    }
+    Ok(a)
 }
 
 /// Port of `luma/hdr.py color_operation`: runs a bounded colour operation on pixels divided by their per-pixel

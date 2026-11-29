@@ -104,5 +104,9 @@
  "drt_toe",
  "drt_shoulder",
  "drt_white",
- "panels_off"
+ "panels_off",
+ "embedded_gain_map",
+ "dcp_amount",
+ "creative_profile",
+ "profile_amount"
 ]

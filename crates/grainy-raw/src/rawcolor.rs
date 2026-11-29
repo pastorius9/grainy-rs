@@ -128,7 +128,7 @@ impl CameraSource {
 }
 /// Port of rawcolor.enabled, including negatives that force camera-space decode.
 pub fn enabled(s: &Settings) -> bool {
-    s.str("raw_mode") != "legacy" || s.bool("dcp_profile") || s.bool("negative")
+    s.str("raw_mode") != "legacy" || s.bool("dcp_profile") || s.bool("embedded_gain_map") || s.bool("negative")
 }
 /// Port of rawcolor.xyz_temperature; preserves the oracle's 325-mired .24792 entry.
 pub fn xyz_temperature(xyz: [f64; 3]) -> Result<(f64, f64)> {
@@ -259,6 +259,19 @@ pub fn develop_camera(source: &CameraSource, s: &Settings) -> Result<Image> {
     let info = &source.info;
     let record = s.value("dcp_profile");
     let has_record = grainy_core::settings::truthy(record);
+    let amount = s.f32("dcp_amount").clamp(0., 200.) / 100.;
+    if has_record && amount != 1.0 {
+        let mut base = s.clone();
+        base.set("dcp_profile", Value::Null);
+        let mut original = develop_camera(source, &base)?;
+        if amount != 0.0 {
+            let mut full = s.clone();
+            full.set("dcp_amount", 100.);
+            let mapped = develop_camera(source, &full)?;
+            ndarray::Zip::from(&mut original).and(&mapped).par_for_each(|a, b| *a += (*b - *a) * amount);
+        }
+        return Ok(original);
+    }
     let p = if has_record { dcp::compiled(record)? } else { default_profile(info)? };
     if has_record && !dcp::camera_matches(&p, &Value::Object(info.metadata.clone())) {
         return Err(invalid("DCP camera model does not match RAW"));
@@ -287,7 +300,17 @@ pub fn develop_camera(source: &CameraSource, s: &Settings) -> Result<Image> {
         let flip = info.metadata.get("gain_map_flip").and_then(Value::as_i64).unwrap_or(0);
         gain_map.apply_oriented(&mut a, flip as i32);
     }
+    if !has_record && s.bool("embedded_gain_map") {
+        if let Some(map) = &p.gain_map {
+            let flip = info.metadata.get("gain_map_flip").and_then(Value::as_i64).unwrap_or(0);
+            map.apply_oriented(&mut a, flip as i32);
+        }
+    }
     if has_record {
+        if let Some(map) = &p.gain_map {
+            let flip = info.metadata.get("gain_map_flip").and_then(Value::as_i64).unwrap_or(0);
+            map.apply_oriented(&mut a, flip as i32);
+        }
         let hs = dcp::interpolate_table(&p, dcp::weight(&p, t, Some(white))?)?;
         if s.bool("dcp_huesat") {
             if let Some(hs) = hs {
@@ -418,6 +441,7 @@ pub fn read_dng_calibration(path: impl AsRef<Path>, info: &mut CameraInfo) -> Re
         52529,
         52530,
         52531,
+        52544,
         52532,
         52533,
         52534,
@@ -570,7 +594,7 @@ pub fn decode(
     }
     if let Some(path) = path {
         read_dng_calibration(path, &mut info)?;
-        if info.gain_table_map.is_some() {
+        if info.gain_table_map.is_some() || info.base_profile.as_ref().is_some_and(|p| p.gain_map.is_some()) {
             info.metadata.insert("gain_map_flip".into(), m.flip.into());
         }
     }

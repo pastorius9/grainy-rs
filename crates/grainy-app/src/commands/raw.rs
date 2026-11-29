@@ -86,6 +86,9 @@ pub fn apply_dcp_record(edit: &mut EditState, path: &Path, info: &Value, record:
     }
     edit.commit("보정 변경");
     edit.set("dcp_profile", record);
+    if edit.settings().f64("dcp_amount") != 100.0 {
+        edit.set("dcp_amount", 100.0);
+    }
     if edit.settings().str("raw_mode") == "legacy" {
         edit.set("raw_mode", "as_shot");
     }
