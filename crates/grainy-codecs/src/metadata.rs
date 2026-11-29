@@ -17,23 +17,15 @@ struct ExifSchema {
 fn exif_schema() -> &'static ExifSchema {
     static SCHEMA: OnceLock<ExifSchema> = OnceLock::new();
     SCHEMA.get_or_init(|| {
-        let raw: Value = serde_json::from_str(include_str!("../assets/exif-types.json"))
-            .expect("valid bundled exif-types.json");
+        let raw: Value =
+            serde_json::from_str(include_str!("../assets/exif-types.json")).expect("valid bundled exif-types.json");
         let parse_table = |name: &str| -> HashMap<u16, u16> {
             raw[name]
                 .as_object()
-                .map(|m| {
-                    m.iter()
-                        .filter_map(|(k, v)| Some((k.parse::<u16>().ok()?, v.as_u64()? as u16)))
-                        .collect()
-                })
+                .map(|m| m.iter().filter_map(|(k, v)| Some((k.parse::<u16>().ok()?, v.as_u64()? as u16))).collect())
                 .unwrap_or_default()
         };
-        ExifSchema {
-            root: parse_table("0th"),
-            exif: parse_table("Exif"),
-            gps: parse_table("GPS"),
-        }
+        ExifSchema { root: parse_table("0th"), exif: parse_table("Exif"), gps: parse_table("GPS") }
     })
 }
 
@@ -275,8 +267,7 @@ fn read_source_exif(source: &Path, ext: &str, schema: &ExifSchema) -> Option<Exi
             Ifd::new()
         };
         let gps = if let Some(e) = root.get(&34853) {
-            parse_ifd_file(&mut file, file_len, e.offset()?, le, |tag| schema.gps.contains_key(&tag), false)
-                .ok()?
+            parse_ifd_file(&mut file, file_len, e.offset()?, le, |tag| schema.gps.contains_key(&tag), false).ok()?
         } else {
             Ifd::new()
         };
@@ -844,7 +835,8 @@ pub fn export_exif(
     let mut data = read_source_exif(source, &ext, schema).unwrap_or_default();
     // piexif.load drops unknown tags; dump chooses schema types rather than copying wire types.
     data.exif.remove(&37500);
-    for (allowed, table) in [(&schema.root, &mut data.root), (&schema.exif, &mut data.exif), (&schema.gps, &mut data.gps)]
+    for (allowed, table) in
+        [(&schema.root, &mut data.root), (&schema.exif, &mut data.exif), (&schema.gps, &mut data.gps)]
     {
         table.retain(|tag, _| allowed.contains_key(tag));
         let mut drop_tags = Vec::new();
@@ -1008,10 +1000,7 @@ pub fn jpeg_iptc(path: impl AsRef<Path>, metadata: &Metadata, keywords: &str) ->
     Ok(())
 }
 fn escape(s: &str, attr: bool) -> String {
-    let cleaned: String = s
-        .chars()
-        .filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control())
-        .collect();
+    let cleaned: String = s.chars().filter(|&c| matches!(c, '\t' | '\n' | '\r') || !c.is_control()).collect();
     let mut s = cleaned.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     if attr {
         s = s.replace('"', "&quot;").replace('\t', "&#09;").replace('\n', "&#10;").replace('\r', "&#13;");
@@ -1243,7 +1232,8 @@ pub fn append_tiff_exif(handle: &mut (impl Read + Write + Seek), exif: &[u8]) ->
     let mut nbuf = [0u8; 2];
     read_exact_meta(handle, &mut nbuf)?;
     let n = if le { u16::from_le_bytes(nbuf) } else { u16::from_be_bytes(nbuf) } as usize;
-    let dir_tail = n.checked_mul(12).and_then(|v| v.checked_add(4)).ok_or_else(|| invalid("metadata offset overflow"))?;
+    let dir_tail =
+        n.checked_mul(12).and_then(|v| v.checked_add(4)).ok_or_else(|| invalid("metadata offset overflow"))?;
     if root.checked_add(2).and_then(|v| v.checked_add(dir_tail)).is_none_or(|end| end > file_len) {
         return Err(invalid("truncated metadata"));
     }

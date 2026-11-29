@@ -112,8 +112,7 @@ impl Dialog for MessageBox {
                             ui.add_space(8.0);
                             let info = crate::text::tr_dynamic(&self.informative);
                             if self.id == "about" {
-                                let (body, notice) =
-                                    info.rsplit_once("\n\n").unwrap_or((&info, ""));
+                                let (body, notice) = info.rsplit_once("\n\n").unwrap_or((&info, ""));
                                 widgets::label(ui, body, t::TEXT, t::FONT_SIZE);
                                 ui.add_space(8.0);
                                 ui.hyperlink_to(notice, "https://lensfun.github.io/");

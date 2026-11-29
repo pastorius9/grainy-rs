@@ -484,61 +484,60 @@ fn chroma_guided_streaming(lab: &mut Image, amount: f64, pixel_scale: f64, s: &m
 
         if n0 > 0 {
             let lab_ro: &[f32] = &*lab_s;
-            let fill_row =
-                |dy: usize,
-                 g_row: &mut [f32],
-                 c4_row: &mut [f32],
-                 c2_row: &mut [f32],
-                 gpa_row: &mut [f32],
-                 gpb_row: &mut [f32],
-                 ms: &mut Median5RowScratch,
-                 ma_row: &mut Vec<f32>,
-                 mb_row: &mut Vec<f32>| {
-                    let y = y_start + dy;
-                    if ma_row.len() < w {
-                        ma_row.resize(w, 0.0);
-                        mb_row.resize(w, 0.0);
-                    }
-                    let ma = &mut ma_row[..w];
-                    let mb = &mut mb_row[..w];
-                    median5_row_channel(lab_ro, ma, y, h, w, 3, 1, ms);
-                    median5_row_channel(lab_ro, mb, y, h, w, 3, 2, ms);
-                    let lab_row = &lab_ro[y * w3..(y + 1) * w3];
-                    for ((((((g, c4), c2), gpa), gpb), l), (&av, &bv)) in g_row
-                        .as_chunks_mut::<3>()
-                        .0
-                        .iter_mut()
-                        .zip(c4_row.as_chunks_mut::<4>().0.iter_mut())
-                        .zip(c2_row.as_chunks_mut::<2>().0.iter_mut())
-                        .zip(gpa_row.as_chunks_mut::<4>().0.iter_mut())
-                        .zip(gpb_row.as_chunks_mut::<4>().0.iter_mut())
-                        .zip(lab_row.as_chunks::<3>().0)
-                        .zip(ma.iter().zip(mb.iter()))
-                    {
-                        let g0 = l[0] / hundred;
-                        let g1 = av / hundred;
-                        let g2 = bv / hundred;
-                        g[0] = g0;
-                        g[1] = g1;
-                        g[2] = g2;
-                        c4[0] = g0 * g0;
-                        c4[1] = g1 * g0;
-                        c4[2] = g2 * g0;
-                        c4[3] = g1 * g1;
-                        c2[0] = g1 * g2;
-                        c2[1] = g2 * g2;
-                        let pa = l[1];
-                        gpa[0] = pa;
-                        gpa[1] = g0 * pa;
-                        gpa[2] = g1 * pa;
-                        gpa[3] = g2 * pa;
-                        let pb = l[2];
-                        gpb[0] = pb;
-                        gpb[1] = g0 * pb;
-                        gpb[2] = g1 * pb;
-                        gpb[3] = g2 * pb;
-                    }
-                };
+            let fill_row = |dy: usize,
+                            g_row: &mut [f32],
+                            c4_row: &mut [f32],
+                            c2_row: &mut [f32],
+                            gpa_row: &mut [f32],
+                            gpb_row: &mut [f32],
+                            ms: &mut Median5RowScratch,
+                            ma_row: &mut Vec<f32>,
+                            mb_row: &mut Vec<f32>| {
+                let y = y_start + dy;
+                if ma_row.len() < w {
+                    ma_row.resize(w, 0.0);
+                    mb_row.resize(w, 0.0);
+                }
+                let ma = &mut ma_row[..w];
+                let mb = &mut mb_row[..w];
+                median5_row_channel(lab_ro, ma, y, h, w, 3, 1, ms);
+                median5_row_channel(lab_ro, mb, y, h, w, 3, 2, ms);
+                let lab_row = &lab_ro[y * w3..(y + 1) * w3];
+                for ((((((g, c4), c2), gpa), gpb), l), (&av, &bv)) in g_row
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(c4_row.as_chunks_mut::<4>().0.iter_mut())
+                    .zip(c2_row.as_chunks_mut::<2>().0.iter_mut())
+                    .zip(gpa_row.as_chunks_mut::<4>().0.iter_mut())
+                    .zip(gpb_row.as_chunks_mut::<4>().0.iter_mut())
+                    .zip(lab_row.as_chunks::<3>().0)
+                    .zip(ma.iter().zip(mb.iter()))
+                {
+                    let g0 = l[0] / hundred;
+                    let g1 = av / hundred;
+                    let g2 = bv / hundred;
+                    g[0] = g0;
+                    g[1] = g1;
+                    g[2] = g2;
+                    c4[0] = g0 * g0;
+                    c4[1] = g1 * g0;
+                    c4[2] = g2 * g0;
+                    c4[3] = g1 * g1;
+                    c2[0] = g1 * g2;
+                    c2[1] = g2 * g2;
+                    let pa = l[1];
+                    gpa[0] = pa;
+                    gpa[1] = g0 * pa;
+                    gpa[2] = g1 * pa;
+                    gpa[3] = g2 * pa;
+                    let pb = l[2];
+                    gpb[0] = pb;
+                    gpb[1] = g0 * pb;
+                    gpb[2] = g1 * pb;
+                    gpb[3] = g2 * pb;
+                }
+            };
 
             if parallel && n0 > 1 {
                 guide_chunk[..n0 * w3]
@@ -1092,7 +1091,11 @@ mod streaming_tests {
         for &(h, w, amount, scale) in &[(64, 73, 25.0, 0.5), (95, 117, 25.0, 1.0), (120, 131, 60.0, 0.75)] {
             let src = Array3::from_shape_fn((h, w, 3), |(y, x, c)| {
                 let base = ((y * 53 + x * 19 + c * 31) % 257) as f32;
-                if c == 0 { base * (100.0 / 256.0) } else { base - 128.0 }
+                if c == 0 {
+                    base * (100.0 / 256.0)
+                } else {
+                    base - 128.0
+                }
             });
             let mut streamed = src.clone();
             let mut full = src.clone();

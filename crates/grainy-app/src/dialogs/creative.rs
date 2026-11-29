@@ -71,7 +71,8 @@ fn choose(cx: &mut AppContext, existing: Option<PathBuf>) {
                     cx.before = false;
                 }
                 Err(message) => {
-                    cx.status = crate::text::ENGLISH.iter()
+                    cx.status = crate::text::ENGLISH
+                        .iter()
                         .find(|(_, english)| *english == message)
                         .map(|(source, _)| tr(source))
                         .unwrap_or(message);

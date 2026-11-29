@@ -56,19 +56,19 @@ static AUTO_ADVANCE: &[Shortcut] = &[
         "",
         true,
     ),
-    extra_row("분류", &["Shift+6", "Shift+7", "Shift+8", "Shift+9"], "색 라벨 후 다음 사진", "cull.color_label", "", false),
+    extra_row(
+        "분류",
+        &["Shift+6", "Shift+7", "Shift+8", "Shift+9"],
+        "색 라벨 후 다음 사진",
+        "cull.color_label",
+        "",
+        false,
+    ),
 ];
 
 /// Informational rows shown in the Shortcuts Help dialog for non-table keys (Auto-Advance, selection).
 static HELP_ONLY: &[Shortcut] = &[
-    extra_row(
-        "분류",
-        &[],
-        "자동 이동: 별점·표시·라벨 지정 후 다음 사진으로",
-        "",
-        "Caps Lock / Shift+P·X·U·0–9",
-        false,
-    ),
+    extra_row("분류", &[], "자동 이동: 별점·표시·라벨 지정 후 다음 사진으로", "", "Caps Lock / Shift+P·X·U·0–9", false),
     extra_row("분류", &[], "전체 선택 · 선택 해제", "", "Ctrl+A / Ctrl+D", false),
 ];
 

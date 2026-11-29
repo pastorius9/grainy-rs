@@ -98,14 +98,7 @@ fn sep_filter_2d_impl<D: Dimension>(
     let symmetric_y = symmetry(kernel_y, ay);
     if exact && symmetric_x == 1 && symmetric_y == 1 && border == Border::Reflect101 && delta == 0.0 {
         let std_src = src3.as_standard_layout();
-        let data = crate::exact::separable_slice(
-            std_src.as_slice().unwrap_or(&[]),
-            h,
-            w,
-            c,
-            kernel_x,
-            kernel_y,
-        );
+        let data = crate::exact::separable_slice(std_src.as_slice().unwrap_or(&[]), h, w, c, kernel_x, kernel_y);
         let out = Array3::from_shape_vec((h, w, c), data).map_err(|_| Error::Shape("separable output shape"))?;
         return finish(out, src.ndim());
     }
@@ -263,8 +256,10 @@ fn box_row_general(src_row: &[f32], dst_row: &mut [f64], spec: &BoxRowSpec<'_>) 
                     let b = (x - ax) * 3;
                     let o = x * 3;
                     dst_row[o] = ((0.0_f64 + src_row[b] as f64) + src_row[b + 3] as f64) + src_row[b + 6] as f64;
-                    dst_row[o + 1] = ((0.0_f64 + src_row[b + 1] as f64) + src_row[b + 4] as f64) + src_row[b + 7] as f64;
-                    dst_row[o + 2] = ((0.0_f64 + src_row[b + 2] as f64) + src_row[b + 5] as f64) + src_row[b + 8] as f64;
+                    dst_row[o + 1] =
+                        ((0.0_f64 + src_row[b + 1] as f64) + src_row[b + 4] as f64) + src_row[b + 7] as f64;
+                    dst_row[o + 2] =
+                        ((0.0_f64 + src_row[b + 2] as f64) + src_row[b + 5] as f64) + src_row[b + 8] as f64;
                 }
             } else {
                 for x in interior_start..interior_end {
@@ -368,12 +363,8 @@ fn box_row_general(src_row: &[f32], dst_row: &mut [f64], spec: &BoxRowSpec<'_>) 
             let add_s = &src_row[(left_end + kw - ax) * 3..(right_start + kw - ax) * 3];
             let rem_s = &src_row[(left_end - ax) * 3..(right_start - ax) * 3];
             let out_s = &mut dst_row[left_end * 3..right_start * 3];
-            for ((d, a), r) in out_s
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(add_s.as_chunks::<3>().0)
-                .zip(rem_s.as_chunks::<3>().0)
+            for ((d, a), r) in
+                out_s.as_chunks_mut::<3>().0.iter_mut().zip(add_s.as_chunks::<3>().0).zip(rem_s.as_chunks::<3>().0)
             {
                 d[0] = s0;
                 d[1] = s1;
@@ -418,12 +409,8 @@ fn box_row_general(src_row: &[f32], dst_row: &mut [f64], spec: &BoxRowSpec<'_>) 
             let add_s = &src_row[(left_end + kw - ax) * 2..(right_start + kw - ax) * 2];
             let rem_s = &src_row[(left_end - ax) * 2..(right_start - ax) * 2];
             let out_s = &mut dst_row[left_end * 2..right_start * 2];
-            for ((d, a), r) in out_s
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(add_s.as_chunks::<2>().0)
-                .zip(rem_s.as_chunks::<2>().0)
+            for ((d, a), r) in
+                out_s.as_chunks_mut::<2>().0.iter_mut().zip(add_s.as_chunks::<2>().0).zip(rem_s.as_chunks::<2>().0)
             {
                 d[0] = s0;
                 d[1] = s1;
@@ -469,12 +456,8 @@ fn box_row_general(src_row: &[f32], dst_row: &mut [f64], spec: &BoxRowSpec<'_>) 
             let add_s = &src_row[(left_end + kw - ax) * 4..(right_start + kw - ax) * 4];
             let rem_s = &src_row[(left_end - ax) * 4..(right_start - ax) * 4];
             let out_s = &mut dst_row[left_end * 4..right_start * 4];
-            for ((d, a), r) in out_s
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(add_s.as_chunks::<4>().0)
-                .zip(rem_s.as_chunks::<4>().0)
+            for ((d, a), r) in
+                out_s.as_chunks_mut::<4>().0.iter_mut().zip(add_s.as_chunks::<4>().0).zip(rem_s.as_chunks::<4>().0)
             {
                 d[0] = s0;
                 d[1] = s1;
@@ -1213,12 +1196,7 @@ impl StreamingBoxFilter {
         debug_assert!(src_y < self.h && src_row.len() == self.row_len);
         let slot = src_y % self.ring_rows;
         let spec = BoxRowSpec { w: self.w, c: self.c, kw: self.k, ax: self.r, border: Border::Reflect101, cvals: &[] };
-        dispatch_box_row(
-            self.use_avx2,
-            src_row,
-            &mut self.ring[slot * self.row_len..(slot + 1) * self.row_len],
-            &spec,
-        );
+        dispatch_box_row(self.use_avx2, src_row, &mut self.ring[slot * self.row_len..(slot + 1) * self.row_len], &spec);
         self.pushed += 1;
         if self.pushed == self.r + 1 {
             let sums = &mut self.sums[..self.row_len];
@@ -1322,13 +1300,7 @@ fn sort5_i32(mut a: i32, mut b: i32, mut c: i32, mut d: i32, mut e: i32) -> [i32
 }
 
 #[inline(always)]
-fn median5_from_sorted_cols(
-    c0: [i32; 5],
-    c1: [i32; 5],
-    c2: [i32; 5],
-    c3: [i32; 5],
-    c4: [i32; 5],
-) -> i32 {
+fn median5_from_sorted_cols(c0: [i32; 5], c1: [i32; 5], c2: [i32; 5], c3: [i32; 5], c4: [i32; 5]) -> i32 {
     let r0 = sort5_i32(c0[0], c1[0], c2[0], c3[0], c4[0]);
     let r1 = sort5_i32(c0[1], c1[1], c2[1], c3[1], c4[1]);
     let r2 = sort5_i32(c0[2], c1[2], c2[2], c3[2], c4[2]);
@@ -1343,12 +1315,7 @@ fn median5_from_sorted_cols(
     let (a3, b3) = sort2_i32(u[3], l[0]);
     let a = sort4_i32(a0, a1, a2, a3);
     let b = sort4_i32(b0, b1, b2, b3);
-    a[1]
-        .max(a[2].min(m[4]))
-        .max(a[3].min(m[3]))
-        .max(b[0].min(m[2]))
-        .max(b[1].min(m[1]))
-        .max(b[2].min(m[0]))
+    a[1].max(a[2].min(m[4])).max(a[3].min(m[3])).max(b[0].min(m[2])).max(b[1].min(m[1])).max(b[2].min(m[0]))
 }
 
 #[inline(always)]
@@ -2034,9 +2001,8 @@ mod tests {
             (160, 600, 4, 19),
             (160, 600, 2, 19),
         ] {
-            let src = Array3::from_shape_fn((h, w, c), |(y, x, ch)| {
-                ((y * 37 + x * 13 + ch * 7) % 251) as f32 * 0.01 - 1.2
-            });
+            let src =
+                Array3::from_shape_fn((h, w, c), |(y, x, ch)| ((y * 37 + x * 13 + ch * 7) % 251) as f32 * 0.01 - 1.2);
             let src_slice = src.as_slice().unwrap();
             for &border in &[Border::Reflect101, Border::Replicate, Border::Constant(0.25)] {
                 let expected = box_filter(&src, (k, k), None, true, border).unwrap();

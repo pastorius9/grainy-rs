@@ -6,13 +6,13 @@ pub mod curve;
 
 use std::sync::Arc;
 
+use crate::adjustments::Spec;
+use crate::text::tr;
+use crate::theme as t;
 use eframe::egui::{
     self, text::LayoutJob, Align2, Color32, CornerRadius, FontId, Galley, Id, Pos2, Rect, Response, Role, Sense, Shape,
     Stroke, StrokeKind, TextFormat, Ui, Vec2, WidgetInfo,
 };
-use crate::adjustments::Spec;
-use crate::text::tr;
-use crate::theme as t;
 
 /// Lays out one line of text.
 pub fn galley(ui: &Ui, text: impl Into<String>, font: FontId, color: Color32) -> Arc<Galley> {

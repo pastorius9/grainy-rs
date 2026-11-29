@@ -232,14 +232,8 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let out = dir.join("out.jpg").to_string_lossy().into_owned();
         for bad_q in ["NaN", "inf", "-1", "101"] {
-            let args = vec![
-                "render".into(),
-                "input.jpg".into(),
-                "-o".into(),
-                out.clone(),
-                "--quality".into(),
-                bad_q.into(),
-            ];
+            let args =
+                vec!["render".into(), "input.jpg".into(), "-o".into(), out.clone(), "--quality".into(), bad_q.into()];
             assert!(run(&args).is_err(), "quality {bad_q} should fail");
         }
         let zero_longest =

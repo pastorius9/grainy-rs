@@ -8,7 +8,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "develop.rotate", label: "90° 회전 (왼쪽 · 오른쪽)", enabled: photo_open, run: rotate },
     Command { id: "develop.crop", label: "크롭", enabled: always_develop, run: crop },
     Command { id: "develop.heal", label: "힐링 브러시", enabled: always_develop, run: heal },
-    Command { id: "develop.toggle_monochrome", label: "흑백 · 컬러 전환", enabled: photo_open, run: toggle_monochrome },
+    Command {
+        id: "develop.toggle_monochrome", label: "흑백 · 컬러 전환", enabled: photo_open, run: toggle_monochrome
+    },
 ];
 
 fn always_develop(_: &AppContext) -> bool {

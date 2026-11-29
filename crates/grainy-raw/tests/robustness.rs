@@ -108,8 +108,8 @@ fn huge_singular_calibration_matrix_is_rejected() {
 
 #[test]
 fn subnormal_dcp_tone_curve_produces_finite_pixels() {
-    let img = Image::from_shape_vec((2, 2, 3), vec![0.0, 0.25, 0.5, 0.75, 1.0, 0.1, 0.2, 0.3, 0.4, 0.6, 0.8, 0.9])
-        .unwrap();
+    let img =
+        Image::from_shape_vec((2, 2, 3), vec![0.0, 0.25, 0.5, 0.75, 1.0, 0.1, 0.2, 0.3, 0.4, 0.6, 0.8, 0.9]).unwrap();
     let curve = [[0.0, 0.0], [1e-320, 1.0], [1.0, 1.0]];
     let out = dcp::tone_map(&img, &curve).unwrap();
     assert!(out.iter().all(|v| v.is_finite()), "subnormal tone curve must not produce NaN/Inf");
@@ -337,7 +337,9 @@ fn fuzz_external_raw_sample_dir_from_env() {
         let len = orig.len();
         // Verify each untouched real sample still opens and decodes cleanly.
         let mut raw = RawFile::open(sample).unwrap_or_else(|e| panic!("valid sample {name} failed open: {e}"));
-        let decoded = raw.postprocess(DecodeMode::Camera, true).unwrap_or_else(|e| panic!("valid sample {name} failed decode: {e}"));
+        let decoded = raw
+            .postprocess(DecodeMode::Camera, true)
+            .unwrap_or_else(|e| panic!("valid sample {name} failed decode: {e}"));
         assert!(decoded.dim().0 > 0 && decoded.dim().1 > 0, "valid sample {name} empty");
 
         let mut cases: Vec<(String, Vec<u8>)> = Vec::new();

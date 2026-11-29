@@ -23,7 +23,9 @@ fn setup(name: &str) -> (AppContext, Vec<Vec<serde_json::Value>>) {
     let p3 = source.join("a_copy2.png");
     let p4 = source.join("b_orig.png");
     let p5 = source.join("b_copy.png");
-    for (p, data) in [(&p1, payload_a.as_slice()), (&p2, payload_a), (&p3, payload_a), (&p4, payload_b), (&p5, payload_b)] {
+    for (p, data) in
+        [(&p1, payload_a.as_slice()), (&p2, payload_a), (&p3, payload_a), (&p4, payload_b), (&p5, payload_b)]
+    {
         std::fs::write(p, data).unwrap();
     }
     let library = dir.join("Library");
@@ -33,7 +35,8 @@ fn setup(name: &str) -> (AppContext, Vec<Vec<serde_json::Value>>) {
         ids.push(catalog.add(&p.to_string_lossy(), None, None, false).unwrap());
     }
     let photos = catalog.photos().unwrap();
-    let groups = grainy_library::library::duplicate_groups(grainy_catalog::folders::Platform::native(), &photos).unwrap();
+    let groups =
+        grainy_library::library::duplicate_groups(grainy_catalog::folders::Platform::native(), &photos).unwrap();
     assert_eq!(groups.len(), 2);
 
     let mut doc = CatalogDocument::with_catalog(catalog).unwrap();

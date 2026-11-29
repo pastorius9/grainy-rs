@@ -160,10 +160,8 @@ fn verify_outputs(actual_dir: &Path, ref_dir: &Path, only: Option<&str>) -> Resu
         .filter(|p| only.is_none_or(|sub| p.file_name().unwrap_or_default().to_string_lossy().contains(sub)))
         .collect();
     ref_files.sort();
-    let mut actual_files: Vec<PathBuf> = fs::read_dir(actual_dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file())
-        .collect();
+    let mut actual_files: Vec<PathBuf> =
+        fs::read_dir(actual_dir)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_file()).collect();
     actual_files.sort();
     if ref_files.len() != actual_files.len() {
         return Err(format!("file count mismatch: ref={} actual={}", ref_files.len(), actual_files.len()).into());

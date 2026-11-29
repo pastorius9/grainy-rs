@@ -445,7 +445,7 @@ fn load_raw(
             max_size.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
             Some(path),
         )
-            .map_err(|e| raw_error(path, e));
+        .map_err(|e| raw_error(path, e));
         if let Value::Object(map) = dictionary {
             metadata = map;
         }

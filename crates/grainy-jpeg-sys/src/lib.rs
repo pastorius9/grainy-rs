@@ -114,7 +114,7 @@ mod tests {
             out.extend_from_slice(&[c, 0x00]);
         }
         out.extend_from_slice(&[0, 0, 0]); // Ss=0, Se=0, Ah/Al=0
-        // Single zero byte suffices for a tiny 8x8 image; huge images fail before reading scan data.
+                                           // Single zero byte suffices for a tiny 8x8 image; huge images fail before reading scan data.
         out.push(0x00);
         // Repeated single-component AC refinement / spectral scans
         for _ in 1..scan_count {
@@ -155,11 +155,9 @@ mod tests {
     #[test]
     fn fuzz_corrupted_jpegs_fail_cleanly() {
         let pixels: Vec<u8> = (0..16 * 16 * 3).map(|i| (i * 37 % 251) as u8).collect();
-        let valid = encode(
-            &pixels,
-            &EncodeOptions { width: 16, height: 16, channels: 3, quality: 85, icc: &[], exif: &[] },
-        )
-        .unwrap();
+        let valid =
+            encode(&pixels, &EncodeOptions { width: 16, height: 16, channels: 3, quality: 85, icc: &[], exif: &[] })
+                .unwrap();
         assert_eq!(decode(&valid, None).unwrap().pixels.len(), pixels.len());
 
         let start = Instant::now();

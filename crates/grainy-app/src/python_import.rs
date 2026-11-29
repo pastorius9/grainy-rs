@@ -215,7 +215,10 @@ pub fn prepare(source: &Path, data: &Path, library: &Path, cancelled: &dyn Fn() 
                 if kind.is_file()
                     && !kind.is_symlink()
                     && p.extension().is_some_and(|x| x == "npz")
-                    && p.file_stem().and_then(|x| x.to_str()).and_then(|x| x.parse::<i64>().ok()).is_some_and(|id| id > 0)
+                    && p.file_stem()
+                        .and_then(|x| x.to_str())
+                        .and_then(|x| x.parse::<i64>().ok())
+                        .is_some_and(|id| id > 0)
                 {
                     std::fs::copy(&p, previews.join(entry.file_name())).map_err(|e| e.to_string())?;
                 }
@@ -315,7 +318,8 @@ fn copy_tree_bounded(
         let name = entry.file_name();
         let target = to.join(&name);
         if kind.is_dir() && deep {
-            copied += copy_tree_bounded(&entry.path(), &target, deep, thumbnails_only, cancelled, depth + 1, remaining)?;
+            copied +=
+                copy_tree_bounded(&entry.path(), &target, deep, thumbnails_only, cancelled, depth + 1, remaining)?;
         } else if kind.is_file() {
             let wanted = !thumbnails_only
                 || Path::new(&name)

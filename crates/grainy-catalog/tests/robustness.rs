@@ -100,9 +100,7 @@ fn corrupt_metadata_row_does_not_jam_browser_index_and_deep_rules_fail_cleanly()
     let img = dir.path().join("a.jpg");
     std::fs::write(&img, b"fake").unwrap();
     let id = cat.add(&img.to_string_lossy(), None, None, false).unwrap();
-    cat.connection()
-        .execute("UPDATE photos SET metadata='{corrupt' WHERE id=?", [id])
-        .unwrap();
+    cat.connection().execute("UPDATE photos SET metadata='{corrupt' WHERE id=?", [id]).unwrap();
     cat.connection().execute("INSERT OR REPLACE INTO browser_dirty VALUES(?)", [id]).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     query::sync_index(cat.connection(), &cancel).expect("sync_index must survive one corrupt metadata row");

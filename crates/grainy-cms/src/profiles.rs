@@ -380,7 +380,8 @@ mod tests {
         // Zero y, NaN, Inf, and out-of-range chromaticities must fail before LittleCMS.
         assert!(rgb_profile(Some([0.3, 0.0]), None, TransferFunction::None).is_err());
         assert!(rgb_profile(Some([f64::NAN, 0.3]), None, TransferFunction::None).is_err());
-        assert!(rgb_profile(Some([0.3127, 0.329]), Some([0.64, 0.0, 0.3, 0.6, 0.15, 0.06]), TransferFunction::None).is_err());
+        assert!(rgb_profile(Some([0.3127, 0.329]), Some([0.64, 0.0, 0.3, 0.6, 0.15, 0.06]), TransferFunction::None)
+            .is_err());
         assert!(gray_profile(Some([1e6, 1.0]), TransferFunction::None).is_err());
         assert!(lab_profile(true, Some([0.3, -0.1])).is_err());
         // Invalid gamma and non-finite/oversized transfer curves.

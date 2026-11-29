@@ -45,7 +45,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "settings.ui_scale", label: "화면 배율", enabled: always, run: ui_scale_command },
     Command { id: "settings.ui_scale_up", label: "화면 배율 크게", enabled: always, run: ui_scale_up },
     Command { id: "settings.ui_scale_down", label: "화면 배율 작게", enabled: always, run: ui_scale_down },
-    Command { id: "settings.ui_scale_reset", label: "화면 배율 원래대로 (100%)", enabled: always, run: ui_scale_reset },
+    Command {
+        id: "settings.ui_scale_reset", label: "화면 배율 원래대로 (100%)", enabled: always, run: ui_scale_reset
+    },
     Command { id: "settings.update_auto", label: "새 버전 자동 확인", enabled: always, run: update_auto },
     Command { id: "settings.update_check", label: "업데이트 확인…", enabled: always, run: update_check },
     Command {

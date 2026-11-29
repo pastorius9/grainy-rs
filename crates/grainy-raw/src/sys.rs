@@ -418,7 +418,12 @@ impl RawFile {
     /// Direct LibRaw postprocess to normalized linear f32 RGB (`[0, 1]`), optionally fusing
     /// 3x3 false-color median suppression without allocating an intermediate 16-bit copy.
     /// Produces bit-identical output to `postprocess` -> `v as f32 / 65535.0` -> `reduce_false_color`.
-    pub fn postprocess_f32(&mut self, mode: DecodeMode, half_size: bool, reduce_fc: bool) -> Result<grainy_core::Image> {
+    pub fn postprocess_f32(
+        &mut self,
+        mode: DecodeMode,
+        half_size: bool,
+        reduce_fc: bool,
+    ) -> Result<grainy_core::Image> {
         use rayon::prelude::*;
         ensure_parallel_hooks();
         let timing = grainy_core::timing::Span::new("load.raw_postprocess");
@@ -883,13 +888,7 @@ unsafe fn false_color_interior_avx2(
     x
 }
 
-pub(crate) fn false_color_row(
-    rg: [&[i32]; 3],
-    bg: [&[i32]; 3],
-    green: &[f32],
-    out_row: &mut [f32],
-    use_avx2: bool,
-) {
+pub(crate) fn false_color_row(rg: [&[i32]; 3], bg: [&[i32]; 3], green: &[f32], out_row: &mut [f32], use_avx2: bool) {
     let w = green.len();
     debug_assert!(w >= 3 && out_row.len() == w * 3);
     // Left border (x = 0, replicated x = 0).
@@ -916,11 +915,25 @@ pub(crate) fn false_color_row(
     while x < end {
         let g = green[x];
         let r = sortable_to_f32(median9_i32([
-            rg[0][x - 1], rg[0][x], rg[0][x + 1], rg[1][x - 1], rg[1][x], rg[1][x + 1], rg[2][x - 1], rg[2][x],
+            rg[0][x - 1],
+            rg[0][x],
+            rg[0][x + 1],
+            rg[1][x - 1],
+            rg[1][x],
+            rg[1][x + 1],
+            rg[2][x - 1],
+            rg[2][x],
             rg[2][x + 1],
         ]));
         let b = sortable_to_f32(median9_i32([
-            bg[0][x - 1], bg[0][x], bg[0][x + 1], bg[1][x - 1], bg[1][x], bg[1][x + 1], bg[2][x - 1], bg[2][x],
+            bg[0][x - 1],
+            bg[0][x],
+            bg[0][x + 1],
+            bg[1][x - 1],
+            bg[1][x],
+            bg[1][x + 1],
+            bg[2][x - 1],
+            bg[2][x],
             bg[2][x + 1],
         ]));
         let o = x * 3;
@@ -934,12 +947,26 @@ pub(crate) fn false_color_row(
     let last = w - 1;
     let gl = green[last];
     let rl = sortable_to_f32(median9_i32([
-        rg[0][last - 1], rg[0][last], rg[0][last], rg[1][last - 1], rg[1][last], rg[1][last], rg[2][last - 1],
-        rg[2][last], rg[2][last],
+        rg[0][last - 1],
+        rg[0][last],
+        rg[0][last],
+        rg[1][last - 1],
+        rg[1][last],
+        rg[1][last],
+        rg[2][last - 1],
+        rg[2][last],
+        rg[2][last],
     ]));
     let bl = sortable_to_f32(median9_i32([
-        bg[0][last - 1], bg[0][last], bg[0][last], bg[1][last - 1], bg[1][last], bg[1][last], bg[2][last - 1],
-        bg[2][last], bg[2][last],
+        bg[0][last - 1],
+        bg[0][last],
+        bg[0][last],
+        bg[1][last - 1],
+        bg[1][last],
+        bg[1][last],
+        bg[2][last - 1],
+        bg[2][last],
+        bg[2][last],
     ]));
     let o = last * 3;
     out_row[o] = rl + gl;

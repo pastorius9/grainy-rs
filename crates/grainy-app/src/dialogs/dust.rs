@@ -665,10 +665,7 @@ impl DustReview {
         let Some(result) = &self.result else { return };
         let mut tail = String::new();
         if truthy(result.get("truncated")) {
-            tail.push_str(&tr_with(
-                " · 자동 후보는 최대 {0}개까지 확인할 수 있습니다.",
-                &[&thousands(MAX_CANDIDATES)],
-            ));
+            tail.push_str(&tr_with(" · 자동 후보는 최대 {0}개까지 확인할 수 있습니다.", &[&thousands(MAX_CANDIDATES)]));
         }
         let o = &self.detect_options;
         if truthy(o.get("suppress_grain")) && truthy(o.get("soft")) && truthy(o.get("detailed")) {

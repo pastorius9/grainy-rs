@@ -548,12 +548,8 @@ pub fn reduce_false_color(rgb: &Image) -> Result<Image> {
         let mut diff_rg = vec![0i32; halo_len];
         let mut diff_bg = vec![0i32; halo_len];
         let mut green = vec![0.0_f32; w];
-        for ((p, rg), bg) in input[top * w * 3..bottom * w * 3]
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .zip(diff_rg.iter_mut())
-            .zip(diff_bg.iter_mut())
+        for ((p, rg), bg) in
+            input[top * w * 3..bottom * w * 3].as_chunks::<3>().0.iter().zip(diff_rg.iter_mut()).zip(diff_bg.iter_mut())
         {
             *rg = crate::sys::f32_to_sortable(p[0] - p[1]);
             *bg = crate::sys::f32_to_sortable(p[2] - p[1]);

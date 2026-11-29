@@ -685,9 +685,13 @@ fn curve_lut(p: &[[f64; 2]]) -> Vec<f32> {
             let b = (v - p[i][0]) / width;
             let linear = a * p[i][1] + b * p[i + 1][1];
             let val = if spline_ok {
-                let cubic = linear
-                    + ((a * a * a - a) * second[i] + (b * b * b - b) * second[i + 1]) * width * width / 6.;
-                if cubic.is_finite() { cubic } else { linear }
+                let cubic =
+                    linear + ((a * a * a - a) * second[i] + (b * b * b - b) * second[i + 1]) * width * width / 6.;
+                if cubic.is_finite() {
+                    cubic
+                } else {
+                    linear
+                }
             } else {
                 linear
             };

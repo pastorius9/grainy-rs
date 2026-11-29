@@ -368,42 +368,45 @@ pub fn develop_tone(a: &Image, s: &Settings, film: Option<FilmRender<'_>>) -> Re
             let mut out = Array3::<f32>::zeros((height, width, 3));
             let dst_slice = out.as_slice_mut().expect("contiguous tone output");
             const CHUNK_PX: usize = 65536;
-            dst_slice.par_chunks_mut(CHUNK_PX * 3).zip(src_slice.par_chunks(CHUNK_PX * 3)).for_each(|(dst_c, src_c)| {
-                for (dst, src) in dst_c.as_chunks_mut::<3>().0.iter_mut().zip(src_c.as_chunks::<3>().0) {
-                    let mut px = [
-                        (src[0] * exposure) * gain[0],
-                        (src[1] * exposure) * gain[1],
-                        (src[2] * exposure) * gain[2],
-                    ];
-                    if v4_mode {
-                        let shouldered = v4::filmic_shoulder_pixel(px);
-                        dst[0] = finish.value(to_srgb_value(shouldered[0]));
-                        dst[1] = finish.value(to_srgb_value(shouldered[1]));
-                        dst[2] = finish.value(to_srgb_value(shouldered[2]));
-                    } else {
-                        if let Some(white) = rolloff {
-                            for v in &mut px {
-                                *v = rolloff_value(*v, white, SHOULDER_KNEE);
+            dst_slice.par_chunks_mut(CHUNK_PX * 3).zip(src_slice.par_chunks(CHUNK_PX * 3)).for_each(
+                |(dst_c, src_c)| {
+                    for (dst, src) in dst_c.as_chunks_mut::<3>().0.iter_mut().zip(src_c.as_chunks::<3>().0) {
+                        let mut px = [
+                            (src[0] * exposure) * gain[0],
+                            (src[1] * exposure) * gain[1],
+                            (src[2] * exposure) * gain[2],
+                        ];
+                        if v4_mode {
+                            let shouldered = v4::filmic_shoulder_pixel(px);
+                            dst[0] = finish.value(to_srgb_value(shouldered[0]));
+                            dst[1] = finish.value(to_srgb_value(shouldered[1]));
+                            dst[2] = finish.value(to_srgb_value(shouldered[2]));
+                        } else {
+                            if let Some(white) = rolloff {
+                                for v in &mut px {
+                                    *v = rolloff_value(*v, white, SHOULDER_KNEE);
+                                }
                             }
-                        }
-                        for v in &mut px {
-                            *v = to_srgb_value(*v);
-                        }
-                        if old_sh_hl {
-                            let l = luma(&px);
-                            let low = clip(1.0 - l, 0.0, 1.0).powf(3.0);
-                            let high = clip(l, 0.0, 1.0).powf(3.0);
-                            let add = sh * low * clip(l * 4.0, 0.0, 1.0) + hl * high * clip((1.0 - l) * 4.0, 0.0, 1.0);
                             for v in &mut px {
-                                *v += add;
+                                *v = to_srgb_value(*v);
                             }
+                            if old_sh_hl {
+                                let l = luma(&px);
+                                let low = clip(1.0 - l, 0.0, 1.0).powf(3.0);
+                                let high = clip(l, 0.0, 1.0).powf(3.0);
+                                let add =
+                                    sh * low * clip(l * 4.0, 0.0, 1.0) + hl * high * clip((1.0 - l) * 4.0, 0.0, 1.0);
+                                for v in &mut px {
+                                    *v += add;
+                                }
+                            }
+                            dst[0] = finish.value(px[0]);
+                            dst[1] = finish.value(px[1]);
+                            dst[2] = finish.value(px[2]);
                         }
-                        dst[0] = finish.value(px[0]);
-                        dst[1] = finish.value(px[1]);
-                        dst[2] = finish.value(px[2]);
                     }
-                }
-            });
+                },
+            );
             return Ok(out);
         }
     }

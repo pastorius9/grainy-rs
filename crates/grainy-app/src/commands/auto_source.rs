@@ -2,8 +2,8 @@
 //! preparation can join the same decode. Only the current slot stays in the context.
 
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use grainy_core::Settings;
 use grainy_engine::files::{load_photo, AnalysisSeed, Photo, RAW_EXTENSIONS};
@@ -34,7 +34,11 @@ impl LoadSettings {
             .extension()
             .and_then(|v| v.to_str())
             .is_some_and(|ext| RAW_EXTENSIONS.iter().any(|raw| raw.eq_ignore_ascii_case(ext)));
-        Self { stamp: file_stamp(path), space: s.str("working_space").to_owned(), camera: raw && grainy_raw::rawcolor::enabled(s) }
+        Self {
+            stamp: file_stamp(path),
+            space: s.str("working_space").to_owned(),
+            camera: raw && grainy_raw::rawcolor::enabled(s),
+        }
     }
 }
 
@@ -196,8 +200,12 @@ mod tests {
         let before = first.load(&s).unwrap().pixels().clone();
         let stamp = path.metadata().unwrap().modified().unwrap();
         image::RgbImage::from_pixel(4, 4, image::Rgb([0, 255, 0])).save(&path).unwrap();
-        std::fs::File::options().write(true).open(&path).unwrap()
-            .set_modified(stamp + std::time::Duration::from_secs(2)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp + std::time::Duration::from_secs(2))
+            .unwrap();
         let second = sources.slot(&path, &s, true);
         assert!(!Arc::ptr_eq(&first, &second));
         assert_ne!(second.load(&s).unwrap().pixels(), &before);

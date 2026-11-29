@@ -626,10 +626,8 @@ fn test(rule: &Value, cx: &Context, depth: usize) -> Result<bool> {
             return Ok(actual.ends_with(&value));
         }
         let mut seen = HashSet::new();
-        let words: Vec<&str> = value
-            .split(|c: char| is_space(c) || c == ',')
-            .filter(|w| !w.is_empty() && seen.insert(*w))
-            .collect();
+        let words: Vec<&str> =
+            value.split(|c: char| is_space(c) || c == ',').filter(|w| !w.is_empty() && seen.insert(*w)).collect();
         if words.is_empty() {
             return Ok(false);
         }

@@ -163,8 +163,10 @@ pub fn copy_original(record: &Value, destination: &Path) -> Result<(Value, Value
                     true,
                 ));
             }
-            let parent_dir = target_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-            let mut staged = tempfile::NamedTempFile::new_in(parent_dir).map_err(|e| Error::os(&e, target_path, true))?;
+            let parent_dir =
+                target_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let mut staged =
+                tempfile::NamedTempFile::new_in(parent_dir).map_err(|e| Error::os(&e, target_path, true))?;
             io::copy(&mut incoming, staged.as_file_mut()).map_err(|e| Error::os(&e, target_path, true))?;
             staged.as_file().sync_all().map_err(|e| Error::os(&e, target_path, true))?;
             staged.persist_noclobber(target_path).map_err(|e| Error::os(&e.error, target_path, true))?;

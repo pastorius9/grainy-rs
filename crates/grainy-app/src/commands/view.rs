@@ -11,7 +11,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "view.develop", label: "현상", enabled: always, run: develop },
     Command { id: "view.library", label: "라이브러리", enabled: always, run: library },
     Command { id: "view.loupe", label: "크게 보기 (루페)", enabled: always, run: loupe },
-    Command { id: "view.soft_proof", label: "소프트 프루핑 켜기·끄기", enabled: soft_proof_available, run: soft_proof },
+    Command {
+        id: "view.soft_proof", label: "소프트 프루핑 켜기·끄기", enabled: soft_proof_available, run: soft_proof
+    },
     Command { id: "view.sides", label: "양옆 패널 숨기기·보이기", enabled: always, run: sides },
     Command { id: "view.bars", label: "모든 패널 숨기기·보이기", enabled: always, run: bars },
     Command { id: "view.full_screen", label: "전체 화면", enabled: always, run: full_screen },

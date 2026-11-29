@@ -22,8 +22,12 @@ fn ascii(v: &ExifValue) -> String {
             .unwrap_or_default();
     }
     let values: Vec<String> = match v {
-        ExifValue::Rational(v) => v.iter().take(MAX_ARRAY_ITEMS).map(|v| rational(i64::from(v.num), i64::from(v.denom))).collect(),
-        ExifValue::SRational(v) => v.iter().take(MAX_ARRAY_ITEMS).map(|v| rational(i64::from(v.num), i64::from(v.denom))).collect(),
+        ExifValue::Rational(v) => {
+            v.iter().take(MAX_ARRAY_ITEMS).map(|v| rational(i64::from(v.num), i64::from(v.denom))).collect()
+        }
+        ExifValue::SRational(v) => {
+            v.iter().take(MAX_ARRAY_ITEMS).map(|v| rational(i64::from(v.num), i64::from(v.denom))).collect()
+        }
         ExifValue::Byte(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
         ExifValue::Short(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
         ExifValue::Long(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),

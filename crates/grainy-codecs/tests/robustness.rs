@@ -19,7 +19,11 @@ impl DeterministicRng {
         self.0
     }
     fn usize(&mut self, upper: usize) -> usize {
-        if upper == 0 { 0 } else { (self.next_u64() as usize) % upper }
+        if upper == 0 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
     }
 }
 
@@ -290,7 +294,7 @@ fn jxl_brob_brotli_bomb_is_bounded() {
     }
     let mut bw = BitWriter::new();
     bw.put(0, 1); // WBITS = 16
-    // Emit 3 meta-blocks, each expanding to 16,777,216 bytes (16 MiB) -> 48 MiB total (> 32 MiB cap).
+                  // Emit 3 meta-blocks, each expanding to 16,777,216 bytes (16 MiB) -> 48 MiB total (> 32 MiB cap).
     for block in 0..3 {
         let is_last = u32::from(block == 2);
         bw.put(is_last, 1); // ISLAST
@@ -310,42 +314,42 @@ fn jxl_brob_brotli_bomb_is_bounded() {
         bw.put(0, 2); // ContextMode = 0
         bw.put(0, 1); // NTREESL = 1
         bw.put(0, 1); // NTREESD = 1
-        // Literal prefix code: simple 1 symbol = 0x00
+                      // Literal prefix code: simple 1 symbol = 0x00
         bw.put(1, 2); // HSkip = 1 (simple)
         bw.put(0, 2); // NSYM - 1 = 0 (1 symbol)
         bw.put(0, 8); // symbol 0
-        // Insert-and-copy prefix code: simple 2 symbols:
-        //   sym 64 = insert 1, copy 2 (uses implicit distance 0 = last distance 4)
-        //   sym 255 = insert 0, copy 2118 + 24 extra bits (implicit distance 0)
-        //Wait: simpler! sym 128 = insert 0, copy 2 (implicit distance 0 -> distance 4, wait: initial ring is [4,11,15,16]!)
-        // For distance 4 to be valid we need 4 literals first -> use sym 96 (insert 4, copy 2, implicit dist 0):
-        // Actually in RFC 7932 Table 4:
-        //   0..63: insert 0..5, copy 2..9, implicit distance 0 (last distance = 4)
-        //   sym 32 (row 4, col 0): insert=4, copy=2, implicit dist 0!
-        //   sym 703 (row 10, col 7 -> wait, 64..127: insert 0..5, copy 10..2118+24bits, implicit dist 0!):
-        //     Actually 0..127 use implicit dist 0:
-        //     0..63: insert 0..5 (div 8 = 0..7 -> insert 0,1,2,3,4,5,6..7,8..9), copy 2..9 (mod 8)
-        //     sym 32 = (4*8 + 0): insert=4, copy=2! (Writes 4 zero literals, then copies 2 -> 6 bytes)
-        //     sym 127 = (7*8 + 7 + 64 = 127): insert 8..9? Better: sym 71 (64 + 0*8 + 7): insert=0, copy_code=15 (70..133, 6 extra bits)!
-        //     Even better: sym 191? Let's use sym 32 (insert 4, copy 2) + sym 71 (insert 0, copy 70 + 6 extra bits = up to 133).
-        //     Or sym 511? No, simple prefix code takes 10-bit symbol IDs for insert-and-copy (0..703):
-        //     Wait: insert_code=0 (0 literals), copy_code=23 (2118 + 24 extra bits) with implicit dist 0 is symbol 64 + 2*8 + 7? No,
-        //     let's use 2 symbols: sym 32 (1-bit code 0: insert 4, copy 2) and sym 71 (1-bit code 1: insert 0, copy 70 + 6 extra bits = 133).
-        //     Even bigger copy: sym 199 (insert 0, copy_code=23 -> 2118 + 24 extra bits, explicit dist code)!
-        //     Distance code: simple 1 symbol = 0 (last distance = 4, 0 bits!).
-        //     In RFC 7932 section 4:
-        //       Range 128..191: insert 0..7, copy 2..9 (explicit dist)
-        //       Range 192..255: insert 0..7, copy 10..17 (explicit dist)
-        //       Range 384..447: insert 0..7, copy 18..23 (explicit dist) -> insert=0, copy=23 is 384 + 0*8 + 7 = 391 (wait: 384..447 has insert_base 0, copy_base 16 -> copy_code = 16+7 = 23 = 2118 + 24 extra bits!!).
+                      // Insert-and-copy prefix code: simple 2 symbols:
+                      //   sym 64 = insert 1, copy 2 (uses implicit distance 0 = last distance 4)
+                      //   sym 255 = insert 0, copy 2118 + 24 extra bits (implicit distance 0)
+                      //Wait: simpler! sym 128 = insert 0, copy 2 (implicit distance 0 -> distance 4, wait: initial ring is [4,11,15,16]!)
+                      // For distance 4 to be valid we need 4 literals first -> use sym 96 (insert 4, copy 2, implicit dist 0):
+                      // Actually in RFC 7932 Table 4:
+                      //   0..63: insert 0..5, copy 2..9, implicit distance 0 (last distance = 4)
+                      //   sym 32 (row 4, col 0): insert=4, copy=2, implicit dist 0!
+                      //   sym 703 (row 10, col 7 -> wait, 64..127: insert 0..5, copy 10..2118+24bits, implicit dist 0!):
+                      //     Actually 0..127 use implicit dist 0:
+                      //     0..63: insert 0..5 (div 8 = 0..7 -> insert 0,1,2,3,4,5,6..7,8..9), copy 2..9 (mod 8)
+                      //     sym 32 = (4*8 + 0): insert=4, copy=2! (Writes 4 zero literals, then copies 2 -> 6 bytes)
+                      //     sym 127 = (7*8 + 7 + 64 = 127): insert 8..9? Better: sym 71 (64 + 0*8 + 7): insert=0, copy_code=15 (70..133, 6 extra bits)!
+                      //     Even better: sym 191? Let's use sym 32 (insert 4, copy 2) + sym 71 (insert 0, copy 70 + 6 extra bits = up to 133).
+                      //     Or sym 511? No, simple prefix code takes 10-bit symbol IDs for insert-and-copy (0..703):
+                      //     Wait: insert_code=0 (0 literals), copy_code=23 (2118 + 24 extra bits) with implicit dist 0 is symbol 64 + 2*8 + 7? No,
+                      //     let's use 2 symbols: sym 32 (1-bit code 0: insert 4, copy 2) and sym 71 (1-bit code 1: insert 0, copy 70 + 6 extra bits = 133).
+                      //     Even bigger copy: sym 199 (insert 0, copy_code=23 -> 2118 + 24 extra bits, explicit dist code)!
+                      //     Distance code: simple 1 symbol = 0 (last distance = 4, 0 bits!).
+                      //     In RFC 7932 section 4:
+                      //       Range 128..191: insert 0..7, copy 2..9 (explicit dist)
+                      //       Range 192..255: insert 0..7, copy 10..17 (explicit dist)
+                      //       Range 384..447: insert 0..7, copy 18..23 (explicit dist) -> insert=0, copy=23 is 384 + 0*8 + 7 = 391 (wait: 384..447 has insert_base 0, copy_base 16 -> copy_code = 16+7 = 23 = 2118 + 24 extra bits!!).
         bw.put(1, 2); // HSkip = 1 (simple)
         bw.put(1, 2); // NSYM - 1 = 1 (2 symbols)
         bw.put(32, 10); // sym A (code '0'): insert 4, copy 2, implicit dist 0
         bw.put(391, 10); // sym B (code '1'): insert 0, copy 2118 + 24 extra bits, explicit dist
-        // Distance prefix code: simple 1 symbol = 0 (last distance = 4)
+                         // Distance prefix code: simple 1 symbol = 0 (last distance = 4)
         bw.put(1, 2);
         bw.put(0, 2);
         bw.put(0, 6); // alphabet size 16 -> 4 bits? Wait: NDIRECT=0, NPOSTFIX=0 -> dist alphabet = 16 + 0 + (48<<0) = 64 -> 6 bits!
-        // Emit command A (code 0): 4 zero literals (0 bits each) + copy 2 -> 6 bytes emitted
+                      // Emit command A (code 0): 4 zero literals (0 bits each) + copy 2 -> 6 bytes emitted
         bw.put(0, 1);
         // Emit command B (code 1): copy 16,777,210 bytes -> 2118 + 16,775,092 (24 extra bits) + dist 0 (0 bits)
         bw.put(1, 1);

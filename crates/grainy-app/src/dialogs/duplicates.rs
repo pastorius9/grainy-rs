@@ -29,9 +29,9 @@ pub struct DuplicatesDialog {
 }
 
 fn photo_id(row: &Value) -> Option<u64> {
-    row.get("id").and_then(Value::as_u64).or_else(|| {
-        row.get("id").and_then(Value::as_i64).and_then(|v| u64::try_from(v).ok())
-    })
+    row.get("id")
+        .and_then(Value::as_u64)
+        .or_else(|| row.get("id").and_then(Value::as_i64).and_then(|v| u64::try_from(v).ok()))
 }
 
 impl DuplicatesDialog {
@@ -312,41 +312,38 @@ impl Dialog for DuplicatesDialog {
                 // Scrollable duplicate groups with checkboxes
                 let footer_height = 46.0;
                 let scroll_height = (ui.available_height() - footer_height).max(160.0);
-                egui::ScrollArea::vertical()
-                    .max_height(scroll_height)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (group_idx, rows) in self.groups.iter().enumerate() {
-                            let branch = Self::group_text(group_idx + 1, rows.len());
-                            widgets::label(ui, &branch, t::SECTION, t::FONT_SIZE);
-                            for row in rows {
-                                let id = photo_id(row);
-                                let name = row["name"].as_str().unwrap_or("");
-                                let path = row["path"].as_str().unwrap_or("");
-                                let rejected = row.get("flag").and_then(Value::as_i64) == Some(-1);
-                                let shown_name = if rejected { format!("× {name}") } else { name.to_owned() };
-                                let mut checked = id.is_some_and(|i| self.selected.contains(&i));
-                                ui.horizontal(|ui| {
-                                    ui.add_space(8.0);
-                                    if let Some(id) = id {
-                                        let cb = ui.checkbox(&mut checked, "");
-                                        cb.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, checked, name));
-                                        if cb.changed() {
-                                            toggled_id = Some(id);
-                                        }
-                                    } else {
-                                        ui.add_space(20.0);
+                egui::ScrollArea::vertical().max_height(scroll_height).auto_shrink([false, false]).show(ui, |ui| {
+                    for (group_idx, rows) in self.groups.iter().enumerate() {
+                        let branch = Self::group_text(group_idx + 1, rows.len());
+                        widgets::label(ui, &branch, t::SECTION, t::FONT_SIZE);
+                        for row in rows {
+                            let id = photo_id(row);
+                            let name = row["name"].as_str().unwrap_or("");
+                            let path = row["path"].as_str().unwrap_or("");
+                            let rejected = row.get("flag").and_then(Value::as_i64) == Some(-1);
+                            let shown_name = if rejected { format!("× {name}") } else { name.to_owned() };
+                            let mut checked = id.is_some_and(|i| self.selected.contains(&i));
+                            ui.horizontal(|ui| {
+                                ui.add_space(8.0);
+                                if let Some(id) = id {
+                                    let cb = ui.checkbox(&mut checked, "");
+                                    cb.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, checked, name));
+                                    if cb.changed() {
+                                        toggled_id = Some(id);
                                     }
-                                    let name_color = if rejected { t::MUTED } else { t::TEXT };
-                                    ui.add_sized(
-                                        [name_width - 18.0, 18.0],
-                                        egui::Label::new(egui::RichText::new(&shown_name).color(name_color)).truncate(),
-                                    );
-                                    ui.add(egui::Label::new(egui::RichText::new(path).color(t::VALUE)).truncate());
-                                });
-                            }
+                                } else {
+                                    ui.add_space(20.0);
+                                }
+                                let name_color = if rejected { t::MUTED } else { t::TEXT };
+                                ui.add_sized(
+                                    [name_width - 18.0, 18.0],
+                                    egui::Label::new(egui::RichText::new(&shown_name).color(name_color)).truncate(),
+                                );
+                                ui.add(egui::Label::new(egui::RichText::new(path).color(t::VALUE)).truncate());
+                            });
                         }
-                    });
+                    }
+                });
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -355,16 +352,14 @@ impl Dialog for DuplicatesDialog {
                 let has_sel = !self.selected.is_empty();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if Button::new(&tr("라이브러리에서 선택")).kind(Kind::Primary).enabled(has_sel).show(ui).clicked() {
+                    if Button::new(&tr("라이브러리에서 선택")).kind(Kind::Primary).enabled(has_sel).show(ui).clicked()
+                    {
                         do_select = true;
                     }
                     if Button::new(&tr("제외 표시")).enabled(has_sel).show(ui).clicked() {
                         do_reject = true;
                     }
-                    if Button::new(&tr("컬렉션에 추가…"))
-                        .enabled(has_sel && can_collection)
-                        .show(ui)
-                        .clicked()
+                    if Button::new(&tr("컬렉션에 추가…")).enabled(has_sel && can_collection).show(ui).clicked()
                     {
                         do_collection = true;
                     }

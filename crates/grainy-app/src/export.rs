@@ -508,13 +508,8 @@ impl Exporter for AppExporter {
         };
         let path = get("path");
         let settings = get("settings").as_object().cloned().unwrap_or_default();
-        let (w, h) = export_photo(
-            path.as_str().unwrap_or_default(),
-            job.destination,
-            &settings,
-            &request,
-        )
-        .map_err(|e| failure_of(&e))?;
+        let (w, h) = export_photo(path.as_str().unwrap_or_default(), job.destination, &settings, &request)
+            .map_err(|e| failure_of(&e))?;
         Ok(json!([w, h]))
     }
 

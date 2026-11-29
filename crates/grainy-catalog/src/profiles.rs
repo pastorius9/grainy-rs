@@ -152,11 +152,7 @@ pub(crate) fn map_profiles_bounded<E>(
 
 /// Port of profile_store recursive profile traversal, preserving dictionary order.
 pub fn map_profiles<E>(value: &Value, transform: ProfileTransform<'_, E>) -> std::result::Result<Value, E> {
-    fn step<E>(
-        value: &Value,
-        transform: ProfileTransform<'_, E>,
-        depth: usize,
-    ) -> std::result::Result<Value, E> {
+    fn step<E>(value: &Value, transform: ProfileTransform<'_, E>, depth: usize) -> std::result::Result<Value, E> {
         if depth > 128 {
             return Ok(value.clone());
         }

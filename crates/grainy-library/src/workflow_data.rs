@@ -120,10 +120,9 @@ pub fn capture_exposure(info: &Value) -> Result<f64> {
 
 fn exposure_of(settings: &Value) -> Result<f64> {
     match settings.get("exposure") {
-        Some(Value::Number(n)) => n
-            .as_f64()
-            .filter(|v| v.is_finite())
-            .ok_or_else(|| Error::Type("exposure is not a number".into())),
+        Some(Value::Number(n)) => {
+            n.as_f64().filter(|v| v.is_finite()).ok_or_else(|| Error::Type("exposure is not a number".into()))
+        }
         Some(Value::Bool(b)) => Ok(f64::from(u8::from(*b))),
         Some(_) => Err(Error::Type("unsupported operand type(s) for +: 'float' and a non-number".into())),
         None => Err(Error::Type("KeyError: 'exposure'".into())),

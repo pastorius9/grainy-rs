@@ -162,7 +162,9 @@ impl ProfileGainTableMap {
         if nv == 0 {
             return 1.0;
         }
-        let Some(base) = r.checked_mul(self.map_points_h as usize).and_then(|v| v.checked_add(c)).and_then(|v| v.checked_mul(nv)) else {
+        let Some(base) =
+            r.checked_mul(self.map_points_h as usize).and_then(|v| v.checked_add(c)).and_then(|v| v.checked_mul(nv))
+        else {
             return 1.0;
         };
         if nv == 1 {
@@ -224,7 +226,11 @@ impl ProfileGainTableMap {
         let top = g00 * (1.0 - fc) + g01 * fc;
         let bot = g10 * (1.0 - fc) + g11 * fc;
         let gain = top * (1.0 - fr) + bot * fr;
-        if gain.is_finite() { gain } else { 1.0 }
+        if gain.is_finite() {
+            gain
+        } else {
+            1.0
+        }
     }
 
     /// Applies the spatially-varying linear gain table map in-place across an H×W×3 linear image.

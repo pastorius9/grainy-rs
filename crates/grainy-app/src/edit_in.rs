@@ -49,7 +49,9 @@ const MAX_WATCH_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub const COMMANDS: &[Command] = &[
     Command { id: "photo.edit_in", label: "외부 편집기로 편집", enabled: can_edit_in, run: edit_in_command },
-    Command { id: "edit_in.settings", label: "외부 편집기 설정…", enabled: always, run: open_settings_command },
+    Command {
+        id: "edit_in.settings", label: "외부 편집기 설정…", enabled: always, run: open_settings_command
+    },
 ];
 
 fn can_edit_in(cx: &AppContext) -> bool {
@@ -565,9 +567,13 @@ fn import_and_stack_in_catalog(library: &Path, source_id: u64, output: &Path) ->
     if new_id.is_none() {
         let roots: Vec<PathBuf> = output.parent().map(Path::to_path_buf).into_iter().collect();
         let file = output.to_path_buf();
-        let report =
-            import::import_files(&catalog, std::slice::from_ref(&file), &roots, &AtomicBool::new(false), &|_, _, _| {
-            })?;
+        let report = import::import_files(
+            &catalog,
+            std::slice::from_ref(&file),
+            &roots,
+            &AtomicBool::new(false),
+            &|_, _, _| {},
+        )?;
         if !report.errors.is_empty() {
             return Err(report.errors.join("\n"));
         }
@@ -714,10 +720,7 @@ mod tests {
         let file = Path::new("/tmp/photo-Edit.tif");
         assert_eq!(
             launch_command(System::MacOs, &ps, file),
-            (
-                "/usr/bin/open".to_owned(),
-                vec!["-a".to_owned(), ps.path.clone(), "/tmp/photo-Edit.tif".to_owned()],
-            )
+            ("/usr/bin/open".to_owned(), vec!["-a".to_owned(), ps.path.clone(), "/tmp/photo-Edit.tif".to_owned()],)
         );
         let gimp = ExternalEditor {
             name: "GIMP".into(),

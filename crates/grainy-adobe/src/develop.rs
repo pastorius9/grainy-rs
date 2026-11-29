@@ -186,7 +186,9 @@ pub fn curve(value: &Lua) -> Result<Vec<[f64; 2]>> {
             let mut out = Vec::with_capacity(list.len());
             for v in &list {
                 match v {
-                    Lua::Str(s) => out.push(Pair::Items(s.split(',').take(3).map(|p| Lua::Str(p.to_owned())).collect())),
+                    Lua::Str(s) => {
+                        out.push(Pair::Items(s.split(',').take(3).map(|p| Lua::Str(p.to_owned())).collect()))
+                    }
                     other => {
                         return Err(Error::attribute(format!(
                             "'{}' object has no attribute 'split'",

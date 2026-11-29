@@ -76,9 +76,7 @@ pub fn import_source(path: &Path, settings: &Settings) -> Result<Loaded> {
     let (loaded, seed) = load_preview(path, 240, AUTO_SIZE, settings)?;
     let Some(seed) = seed else { return Ok(loaded) };
     // The visible source has the seed's calibration. Large gain maps use the ordinary loader.
-    if loaded.photo.has_spatial_gain_map()
-        || content_hash(path) != Some(hash)
-    {
+    if loaded.photo.has_spatial_gain_map() || content_hash(path) != Some(hash) {
         return Ok(loaded);
     }
     let Ok(photo) = seed.finish() else { return Ok(loaded) };
@@ -107,10 +105,9 @@ pub fn auto_source(path: &Path, settings: &Settings) -> Result<Photo> {
     }
     let _miss = grainy_core::timing::Span::new("library.auto.decoded");
     let photo = load_photo(path, Some(AUTO_SIZE), settings)?.photo;
-    if let Some((key, hash)) = original.filter(|(_, hash)| {
-        !photo.has_spatial_gain_map()
-            && content_hash(path) == Some(*hash)
-    }) {
+    if let Some((key, hash)) =
+        original.filter(|(_, hash)| !photo.has_spatial_gain_map() && content_hash(path) == Some(*hash))
+    {
         remember(key, hash, Arc::new(photo.clone()));
     }
     Ok(photo)

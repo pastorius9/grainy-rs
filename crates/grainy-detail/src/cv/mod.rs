@@ -9,9 +9,9 @@ use grainy_imgproc as cv;
 use ndarray::Array2;
 use ndarray::Array3;
 
+pub(crate) use sep::gaussian_blur;
 #[cfg(test)]
 pub(crate) use sep::sep_filter;
-pub(crate) use sep::gaussian_blur;
 
 /// A contiguous float32 image of `cn` interleaved channels (a numpy array's memory layout).
 #[derive(Clone, Debug)]

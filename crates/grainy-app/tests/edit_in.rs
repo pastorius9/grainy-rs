@@ -14,9 +14,7 @@ use grainy_app::commands::photo_actions::{FolderOpener, PhotoActions};
 use grainy_app::commands::Invocation;
 use grainy_app::context::memory_document;
 use grainy_app::document::catalog::CatalogDocument;
-use grainy_app::edit_in::{
-    self, EditColorSpace, EditFormat, EditorLauncher, ExternalEditor,
-};
+use grainy_app::edit_in::{self, EditColorSpace, EditFormat, EditorLauncher, ExternalEditor};
 use grainy_app::folder_watch::{self, WatchState};
 use grainy_app::render::TestCard;
 use grainy_app::{AppContext, GrainyApp};
@@ -48,7 +46,11 @@ impl FolderOpener for FakeFolderOpener {
 fn wait_until(cx: &mut AppContext, mut done: impl FnMut(&AppContext) -> bool) {
     let start = Instant::now();
     while !done(cx) {
-        assert!(start.elapsed() < Duration::from_secs(30), "timed out waiting for background job; status={}", cx.status());
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "timed out waiting for background job; status={}",
+            cx.status()
+        );
         folder_watch::poll(cx);
         cx.jobs.poll().into_iter().for_each(|finish| finish(cx));
         if let Some(job) = cx.document_mut().listing_job() {
@@ -234,11 +236,7 @@ fn edit_in_exports_watches_imports_and_stacks_with_original() {
     let catalog2 = Catalog::open_reader(&library_dir).unwrap();
     let members3 = workflow::stack_members(&catalog2, original_id as i64).unwrap();
     assert_eq!(members3.len(), 3, "second external edit must preserve existing stack members");
-    let edit2_id = members3
-        .iter()
-        .copied()
-        .find(|&id| id != original_id as i64 && id != edit1_id)
-        .unwrap();
+    let edit2_id = members3.iter().copied().find(|&id| id != original_id as i64 && id != edit1_id).unwrap();
     let order3 = workflow::stack_order(&catalog2, edit2_id, None).unwrap();
     assert_eq!(order3[0], edit2_id, "latest external edit should sit at top of stack");
 }

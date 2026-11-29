@@ -205,13 +205,8 @@ fn decode_png(data: &[u8]) -> Result<DecodedBitmap> {
         if !valid_chromaticities(white, primaries) {
             return Err(invalid("invalid PNG chromaticities"));
         }
-        out.profile = Some(Profile::Calibrated {
-            model,
-            white,
-            primaries,
-            gamma: gamma.map(|g| 1. / g),
-            transfer: vec![],
-        });
+        out.profile =
+            Some(Profile::Calibrated { model, white, primaries, gamma: gamma.map(|g| 1. / g), transfer: vec![] });
     }
     Ok(out)
 }
@@ -578,11 +573,8 @@ fn decode_tiff(data: &[u8]) -> Result<DecodedBitmap> {
             return Err(invalid("TIFF chromaticities"));
         }
         let white = [white[0], white[1]];
-        let primaries = if model == ColorModel::Rgb {
-            Some([prim[0], prim[1], prim[2], prim[3], prim[4], prim[5]])
-        } else {
-            None
-        };
+        let primaries =
+            if model == ColorModel::Rgb { Some([prim[0], prim[1], prim[2], prim[3], prim[4], prim[5]]) } else { None };
         if !valid_chromaticities(white, primaries) {
             return Err(invalid("TIFF chromaticities"));
         }

@@ -632,10 +632,9 @@ fn tr_dynamic_line(line: &str) -> String {
     if !contains_hangul(&exact) {
         return exact;
     }
-    for (marker, template) in [
-        (" (복구 실패: ", "{0} (복구 실패: {1})"),
-        (" (원래 폴더 복구 실패: ", "{0} (원래 폴더 복구 실패: {1})"),
-    ] {
+    for (marker, template) in
+        [(" (복구 실패: ", "{0} (복구 실패: {1})"), (" (원래 폴더 복구 실패: ", "{0} (원래 폴더 복구 실패: {1})")]
+    {
         if let Some((reason, cause)) = line.strip_suffix(')').and_then(|s| s.rsplit_once(marker)) {
             return tr_with(template, &[&tr_dynamic_line(reason), &tr_dynamic_line(cause)]);
         }

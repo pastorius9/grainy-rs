@@ -106,55 +106,53 @@ fn resize(a: &Image, longest: usize, lanczos: bool, hdr: bool, clip_input: bool)
     let in_row_len = w * c;
     let temp_row_len = ow * c;
     let mut temp = vec![0.0_f32; h * temp_row_len];
-    temp.par_chunks_mut(temp_row_len)
-        .zip(src_slice.par_chunks(in_row_len))
-        .for_each(|(out_row, in_row)| {
-            if c == 3 {
-                if clip_input {
-                    for (x, (start, ws)) in horizontal.iter().enumerate() {
-                        let (mut v0, mut v1, mut v2) = (0.0_f64, 0.0_f64, 0.0_f64);
-                        let base = *start * 3;
-                        for (i, &weight) in ws.iter().enumerate() {
-                            let p = base + i * 3;
-                            v0 += in_row[p].clamp(0.0, 1.0) as f64 * weight;
-                            v1 += in_row[p + 1].clamp(0.0, 1.0) as f64 * weight;
-                            v2 += in_row[p + 2].clamp(0.0, 1.0) as f64 * weight;
-                        }
-                        let o = x * 3;
-                        out_row[o] = v0 as f32;
-                        out_row[o + 1] = v1 as f32;
-                        out_row[o + 2] = v2 as f32;
+    temp.par_chunks_mut(temp_row_len).zip(src_slice.par_chunks(in_row_len)).for_each(|(out_row, in_row)| {
+        if c == 3 {
+            if clip_input {
+                for (x, (start, ws)) in horizontal.iter().enumerate() {
+                    let (mut v0, mut v1, mut v2) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    let base = *start * 3;
+                    for (i, &weight) in ws.iter().enumerate() {
+                        let p = base + i * 3;
+                        v0 += in_row[p].clamp(0.0, 1.0) as f64 * weight;
+                        v1 += in_row[p + 1].clamp(0.0, 1.0) as f64 * weight;
+                        v2 += in_row[p + 2].clamp(0.0, 1.0) as f64 * weight;
                     }
-                } else {
-                    for (x, (start, ws)) in horizontal.iter().enumerate() {
-                        let (mut v0, mut v1, mut v2) = (0.0_f64, 0.0_f64, 0.0_f64);
-                        let base = *start * 3;
-                        for (i, &weight) in ws.iter().enumerate() {
-                            let p = base + i * 3;
-                            v0 += in_row[p] as f64 * weight;
-                            v1 += in_row[p + 1] as f64 * weight;
-                            v2 += in_row[p + 2] as f64 * weight;
-                        }
-                        let o = x * 3;
-                        out_row[o] = v0 as f32;
-                        out_row[o + 1] = v1 as f32;
-                        out_row[o + 2] = v2 as f32;
-                    }
+                    let o = x * 3;
+                    out_row[o] = v0 as f32;
+                    out_row[o + 1] = v1 as f32;
+                    out_row[o + 2] = v2 as f32;
                 }
             } else {
                 for (x, (start, ws)) in horizontal.iter().enumerate() {
-                    for k in 0..c {
-                        let mut v = 0.0_f64;
-                        for (i, &weight) in ws.iter().enumerate() {
-                            let s = in_row[(*start + i) * c + k];
-                            let s = if clip_input { s.clamp(0.0, 1.0) } else { s };
-                            v += s as f64 * weight;
-                        }
-                        out_row[x * c + k] = v as f32;
+                    let (mut v0, mut v1, mut v2) = (0.0_f64, 0.0_f64, 0.0_f64);
+                    let base = *start * 3;
+                    for (i, &weight) in ws.iter().enumerate() {
+                        let p = base + i * 3;
+                        v0 += in_row[p] as f64 * weight;
+                        v1 += in_row[p + 1] as f64 * weight;
+                        v2 += in_row[p + 2] as f64 * weight;
                     }
+                    let o = x * 3;
+                    out_row[o] = v0 as f32;
+                    out_row[o + 1] = v1 as f32;
+                    out_row[o + 2] = v2 as f32;
                 }
             }
-        });
+        } else {
+            for (x, (start, ws)) in horizontal.iter().enumerate() {
+                for k in 0..c {
+                    let mut v = 0.0_f64;
+                    for (i, &weight) in ws.iter().enumerate() {
+                        let s = in_row[(*start + i) * c + k];
+                        let s = if clip_input { s.clamp(0.0, 1.0) } else { s };
+                        v += s as f64 * weight;
+                    }
+                    out_row[x * c + k] = v as f32;
+                }
+            }
+        }
+    });
     let mut out = vec![0.0_f32; oh * temp_row_len];
     let band_rows = (parallel::TILE_PIXELS / ow).max(1);
     out.par_chunks_mut(band_rows * temp_row_len).enumerate().for_each(|(band, out_band)| {
@@ -248,16 +246,13 @@ fn quantize_rows<T: Copy + Default + Send>(a: &Image, f: impl Fn(usize, usize, f
     let row_len = w * c;
     let mut out = vec![T::default(); h * row_len];
     if let Some(src) = a.as_slice() {
-        out.par_chunks_mut(row_len)
-            .zip(src.par_chunks(row_len))
-            .enumerate()
-            .for_each(|(y, (dst_row, src_row))| {
-                for (x, (dst_px, src_px)) in dst_row.chunks_exact_mut(c).zip(src_row.chunks_exact(c)).enumerate() {
-                    for (d, &v) in dst_px.iter_mut().zip(src_px) {
-                        *d = f(y, x, v);
-                    }
+        out.par_chunks_mut(row_len).zip(src.par_chunks(row_len)).enumerate().for_each(|(y, (dst_row, src_row))| {
+            for (x, (dst_px, src_px)) in dst_row.chunks_exact_mut(c).zip(src_row.chunks_exact(c)).enumerate() {
+                for (d, &v) in dst_px.iter_mut().zip(src_px) {
+                    *d = f(y, x, v);
                 }
-            });
+            }
+        });
     } else {
         out.par_chunks_mut(row_len).enumerate().for_each(|(y, dst_row)| {
             for (x, dst_px) in dst_row.chunks_exact_mut(c).enumerate() {
@@ -354,13 +349,13 @@ pub(crate) fn direct_quantize16_be_bytes(a: &Image) -> Vec<u8> {
     let mut out = vec![0u8; a.len() * 2];
     match a.as_slice() {
         Some(slice) => {
-            out.par_chunks_mut(parallel::TILE_PIXELS * 2)
-                .zip(slice.par_chunks(parallel::TILE_PIXELS))
-                .for_each(|(dst, src)| {
+            out.par_chunks_mut(parallel::TILE_PIXELS * 2).zip(slice.par_chunks(parallel::TILE_PIXELS)).for_each(
+                |(dst, src)| {
                     for (pair, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
                         *pair = clipped_u16(v).to_be_bytes();
                     }
-                });
+                },
+            );
         }
         None => {
             for (pair, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(a.iter()) {
@@ -377,13 +372,13 @@ pub(crate) fn direct_quantize16_ne_bytes(a: &Image) -> Vec<u8> {
     let mut out = vec![0u8; a.len() * 2];
     match a.as_slice() {
         Some(slice) => {
-            out.par_chunks_mut(parallel::TILE_PIXELS * 2)
-                .zip(slice.par_chunks(parallel::TILE_PIXELS))
-                .for_each(|(dst, src)| {
+            out.par_chunks_mut(parallel::TILE_PIXELS * 2).zip(slice.par_chunks(parallel::TILE_PIXELS)).for_each(
+                |(dst, src)| {
                     for (pair, &v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src) {
                         *pair = clipped_u16(v).to_ne_bytes();
                     }
-                });
+                },
+            );
         }
         None => {
             for (pair, &v) in out.as_chunks_mut::<2>().0.iter_mut().zip(a.iter()) {
@@ -529,9 +524,7 @@ mod tests {
             assert_eq!(direct_quantize16_be_bytes(frame), ref_be);
             assert_eq!(direct_quantize16_ne_bytes(frame), ref_ne);
         }
-        let big = Image::from_shape_fn((64, 96, 3), |(y, x, c)| {
-            ((y * 17 + x * 31 + c * 7) % 120) as f32 / 100.0 - 0.1
-        });
+        let big = Image::from_shape_fn((64, 96, 3), |(y, x, c)| ((y * 17 + x * 31 + c * 7) % 120) as f32 / 100.0 - 0.1);
         let expected = resize_export(&big.mapv(|v| v.clamp(0.0, 1.0)), 32, false).unwrap();
         let actual = resize_export_clipped(&big, 32, false).unwrap();
         assert_eq!(actual.mapv(f32::to_bits), expected.mapv(f32::to_bits));

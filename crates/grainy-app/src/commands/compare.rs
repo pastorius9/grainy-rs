@@ -12,7 +12,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "view.compare", label: "비교", enabled: always, run: toggle },
     Command { id: "view.compare_photos", label: "선택 사진 비교", enabled: always, run: photos },
     Command { id: "view.compare_before", label: "현재 사진 전·후 비교", enabled: always, run: before },
-    Command { id: "view.before_after", label: "보정 전·후 나란히 보기", enabled: photo_open, run: toggle_before_after },
+    Command {
+        id: "view.before_after", label: "보정 전·후 나란히 보기", enabled: photo_open, run: toggle_before_after
+    },
     Command { id: "view.survey", label: "선택 사진 모아보기", enabled: has_photos, run: survey_selected },
     Command {
         id: "workflow.reference", label: "현재 사진을 참조 사진으로 고정", enabled: photo_open, run: reference

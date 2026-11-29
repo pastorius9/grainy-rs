@@ -115,7 +115,8 @@ fn directory<R: Read + Seek>(
         return Err(invalid("too many TIFF tags"));
     }
     let n = n as usize;
-    let table_offset = offset.checked_add(count_size as u64).ok_or_else(|| invalid("TIFF directory offset overflow"))?;
+    let table_offset =
+        offset.checked_add(count_size as u64).ok_or_else(|| invalid("TIFF directory offset overflow"))?;
     let table_bytes = n
         .checked_mul(entry_size)
         .and_then(|v| v.checked_add(slot_size))

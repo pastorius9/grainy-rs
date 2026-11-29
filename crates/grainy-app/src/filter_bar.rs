@@ -6,7 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Panel, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo};
+use eframe::egui::{
+    self, Color32, CornerRadius, Frame, Margin, Panel, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
+};
 use grainy_catalog::Catalog;
 use serde_json::{json, Map, Value};
 
@@ -125,12 +127,8 @@ const LABEL_SWATCHES: [(&str, Color32); 5] = [
     ("보라", Color32::from_rgb(0xc6, 0xa2, 0xe2)),
 ];
 
-const ORIENTATIONS: [(&str, &str); 4] = [
-    ("전체", ""),
-    ("가로", "landscape"),
-    ("세로", "portrait"),
-    ("정사각", "square"),
-];
+const ORIENTATIONS: [(&str, &str); 4] =
+    [("전체", ""), ("가로", "landscape"), ("세로", "portrait"), ("정사각", "square")];
 
 /// Cached metadata facet values and counts from the open catalog.
 #[derive(Debug, Clone, Default)]
@@ -406,10 +404,8 @@ fn focus_search(cx: &mut AppContext, _: &Invocation) {
 /// Reads metadata facets from a SQLite catalog on a worker thread.
 pub fn scan_catalog_facets(folder: &std::path::Path) -> Result<Facets, String> {
     let catalog = Catalog::open_reader(folder).map_err(|e| e.to_string())?;
-    let mut stmt = catalog
-        .connection()
-        .prepare("SELECT path, metadata, extras FROM photos")
-        .map_err(|e| e.to_string())?;
+    let mut stmt =
+        catalog.connection().prepare("SELECT path, metadata, extras FROM photos").map_err(|e| e.to_string())?;
     let mut dates: BTreeMap<String, usize> = BTreeMap::new();
     let mut cameras: BTreeMap<String, usize> = BTreeMap::new();
     let mut lenses: BTreeMap<String, usize> = BTreeMap::new();
@@ -553,12 +549,12 @@ pub fn show(ui: &mut Ui, cx: &mut AppContext) {
         ensure_facets(cx);
     }
     Panel::top("library_filter_bar")
-        .frame(
-            Frame::new()
-                .fill(t::PANEL_BODY)
-                .stroke(Stroke::new(1.0, t::PANEL_HEADER_LINE))
-                .inner_margin(Margin { left: 15, right: 15, top: 3, bottom: 4 }),
-        )
+        .frame(Frame::new().fill(t::PANEL_BODY).stroke(Stroke::new(1.0, t::PANEL_HEADER_LINE)).inner_margin(Margin {
+            left: 15,
+            right: 15,
+            top: 3,
+            bottom: 4,
+        }))
         .show_separator_line(false)
         .resizable(false)
         .show(ui, |ui| draw_bar(ui, cx));
@@ -635,7 +631,12 @@ fn swatch_button(ui: &mut Ui, color: Color32, active: bool, accessible: &str) ->
     let dot = Rect::from_center_size(rect.center(), Vec2::splat(10.0));
     ui.painter().rect_filled(dot, CornerRadius::ZERO, color);
     if !active {
-        ui.painter().rect_stroke(dot, CornerRadius::ZERO, Stroke::new(1.0, Color32::from_black_alpha(120)), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            dot,
+            CornerRadius::ZERO,
+            Stroke::new(1.0, Color32::from_black_alpha(120)),
+            StrokeKind::Inside,
+        );
     }
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, accessible));
     response
@@ -657,12 +658,9 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
         ui.spacing_mut().item_spacing.x = 4.0;
         widgets::label(ui, &tr("필터"), t::SECTION, 11.0);
         ui.add_space(4.0);
-        for (tab, label) in [
-            (Tab::Text, "텍스트"),
-            (Tab::Attribute, "속성"),
-            (Tab::Metadata, "메타데이터"),
-            (Tab::None, "없음"),
-        ] {
+        for (tab, label) in
+            [(Tab::Text, "텍스트"), (Tab::Attribute, "속성"), (Tab::Metadata, "메타데이터"), (Tab::None, "없음")]
+        {
             let selected = state.tab == tab;
             if tab_button(ui, &tr(label), selected).clicked() {
                 if tab == Tab::None {
@@ -718,7 +716,9 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let fields: Vec<String> = TextField::ALL.iter().map(|f| tr(f.label())).collect();
                 let current = TextField::ALL.iter().position(|f| *f == state.text_field).unwrap_or(0);
-                if let Some(next) = crate::panels::controls::choice(ui, "filter_bar_text_field", "", &fields, current, 155.0) {
+                if let Some(next) =
+                    crate::panels::controls::choice(ui, "filter_bar_text_field", "", &fields, current, 155.0)
+                {
                     state.text_field = TextField::ALL[next];
                     state.enabled = true;
                     changed = true;
@@ -760,7 +760,9 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
                 // Flags: Picked / Unflagged / Rejected
                 widgets::label(ui, &tr("표시:"), t::MUTED, 11.0);
-                for (flag_val, glyph, name) in [(1i64, "✓", "선택 표시"), (0i64, "○", "미지정"), (-1i64, "×", "제외 표시")] {
+                for (flag_val, glyph, name) in
+                    [(1i64, "✓", "선택 표시"), (0i64, "○", "미지정"), (-1i64, "×", "제외 표시")]
+                {
                     let active = state.flags.contains(&flag_val);
                     let tip = tr(name);
                     if chip_button(ui, glyph, active, &tip).on_hover_text(tip).clicked() {
@@ -791,7 +793,13 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                     let glyph = if filled { "★" } else { "☆" };
                     let label = tr_with("별점 {0}개", &[&star.to_string()]);
                     let (rect, response) = ui.allocate_exact_size(Vec2::new(18.0, 21.0), Sense::click());
-                    let color = if filled { t::BRAND } else if response.hovered() { t::TEXT } else { t::MUTED };
+                    let color = if filled {
+                        t::BRAND
+                    } else if response.hovered() {
+                        t::TEXT
+                    } else {
+                        t::MUTED
+                    };
                     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, t::font(13.0), color);
                     response.widget_info(|| WidgetInfo::selected(Role::Button, true, filled, &label));
                     if response.on_hover_text(label).clicked() {
@@ -847,25 +855,45 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 // Date (YYYY-MM)
-                if let Some(next) = facet_picker(ui, "filter_bar_date", "날짜", "모든 날짜", &state.facets.dates, &state.date, 130.0) {
+                if let Some(next) =
+                    facet_picker(ui, "filter_bar_date", "날짜", "모든 날짜", &state.facets.dates, &state.date, 130.0)
+                {
                     state.date = next;
                     state.enabled = true;
                     changed = true;
                 }
                 // Camera
-                if let Some(next) = facet_picker(ui, "filter_bar_camera", "카메라", "모든 카메라", &state.facets.cameras, &state.camera, 165.0) {
+                if let Some(next) = facet_picker(
+                    ui,
+                    "filter_bar_camera",
+                    "카메라",
+                    "모든 카메라",
+                    &state.facets.cameras,
+                    &state.camera,
+                    165.0,
+                ) {
                     state.camera = next;
                     state.enabled = true;
                     changed = true;
                 }
                 // Lens
-                if let Some(next) = facet_picker(ui, "filter_bar_lens", "렌즈", "모든 렌즈", &state.facets.lenses, &state.lens, 165.0) {
+                if let Some(next) =
+                    facet_picker(ui, "filter_bar_lens", "렌즈", "모든 렌즈", &state.facets.lenses, &state.lens, 165.0)
+                {
                     state.lens = next;
                     state.enabled = true;
                     changed = true;
                 }
                 // File Type (extension)
-                if let Some(next) = facet_picker(ui, "filter_bar_ext", "형식", "모든 형식", &state.facets.extensions, &state.extension, 110.0) {
+                if let Some(next) = facet_picker(
+                    ui,
+                    "filter_bar_ext",
+                    "형식",
+                    "모든 형식",
+                    &state.facets.extensions,
+                    &state.extension,
+                    110.0,
+                ) {
                     state.extension = next;
                     state.enabled = true;
                     changed = true;
@@ -873,7 +901,9 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                 // ISO range
                 let iso_names: Vec<String> = IsoRange::ALL.iter().map(|r| r.label()).collect();
                 let iso_idx = IsoRange::ALL.iter().position(|r| *r == state.iso).unwrap_or(0);
-                if let Some(next) = crate::panels::controls::choice(ui, "filter_bar_iso", "", &iso_names, iso_idx, 110.0) {
+                if let Some(next) =
+                    crate::panels::controls::choice(ui, "filter_bar_iso", "", &iso_names, iso_idx, 110.0)
+                {
                     state.iso = IsoRange::ALL[next];
                     state.enabled = true;
                     changed = true;
@@ -911,11 +941,7 @@ fn facet_picker(
     for (value, count) in items {
         names.push(format!("{value} ({count})"));
     }
-    let index = if current.is_empty() {
-        0
-    } else {
-        items.iter().position(|(v, _)| v == current).map_or(0, |i| i + 1)
-    };
+    let index = if current.is_empty() { 0 } else { items.iter().position(|(v, _)| v == current).map_or(0, |i| i + 1) };
     let chosen = crate::panels::controls::choice(ui, id, &tr(accessible), &names, index, width)?;
     if chosen == 0 {
         Some(String::new())

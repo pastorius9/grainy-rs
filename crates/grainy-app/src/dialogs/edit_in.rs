@@ -168,10 +168,8 @@ impl Dialog for ExternalEditorsDialog {
                     resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, tr("이름")));
                 });
                 row(ui, &tr("프로그램 경로"), |ui| {
-                    let resp = ui.add_sized(
-                        Vec2::new(field_w - 96.0, 28.0),
-                        egui::TextEdit::singleline(&mut editor.path),
-                    );
+                    let resp =
+                        ui.add_sized(Vec2::new(field_w - 96.0, 28.0), egui::TextEdit::singleline(&mut editor.path));
                     resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, tr("프로그램 경로")));
                     let browse_label = tr("찾아보기…");
                     let browse_resp = Button::new(&browse_label).show(ui);

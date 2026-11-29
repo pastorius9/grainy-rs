@@ -698,12 +698,10 @@ fn estimated_work(record: &Value) -> u64 {
     let w = int_or_zero(get(info, "width")).max(0) as u64;
     let h = int_or_zero(get(info, "height")).max(0) as u64;
     let path = text(get(record, "path"));
-    let base = if w > 0 && h > 0 {
-        w.saturating_mul(h)
-    } else {
-        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
-    };
-    let is_xtrans = Path::new(&path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("raf"));
+    let base =
+        if w > 0 && h > 0 { w.saturating_mul(h) } else { std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) };
+    let is_xtrans =
+        Path::new(&path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("raf"));
     if is_xtrans {
         base.saturating_mul(2)
     } else {

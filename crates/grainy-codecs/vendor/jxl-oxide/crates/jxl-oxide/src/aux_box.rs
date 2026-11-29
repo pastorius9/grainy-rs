@@ -102,11 +102,7 @@ impl AuxBoxReader {
                 self.data = DataKind::Brotli(Box::new(writer));
             }
             DataKind::NoData | DataKind::Raw(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "invalid auxiliary box state",
-                )
-                .into());
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid auxiliary box state").into());
             }
             DataKind::Brotli(_) => {}
         }
@@ -132,7 +128,9 @@ impl AuxBoxReader {
                 self.data = DataKind::Raw(data.to_vec());
             }
             DataKind::NoData => {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unexpected auxiliary box data").into());
+                return Err(
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "unexpected auxiliary box data").into()
+                );
             }
             DataKind::Raw(ref mut buf) => {
                 if buf.len().checked_add(data.len()).is_none_or(|n| n > MAX_AUX_BOX_BYTES) {

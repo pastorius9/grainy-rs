@@ -21,7 +21,9 @@ pub const COMMANDS: &[Command] = &[
     Command { id: "cull.rating", label: "별점", enabled: has_photos, run: rating },
     Command { id: "cull.color_label", label: "색 라벨", enabled: has_photos, run: color_label },
     Command { id: "cull.virtual_copy", label: "가상 사본 만들기", enabled: has_photos, run: virtual_copy },
-    Command { id: "cull.auto_advance", label: "자동 이동 (Auto-Advance)", enabled: always, run: toggle_auto_advance },
+    Command {
+        id: "cull.auto_advance", label: "자동 이동 (Auto-Advance)", enabled: always, run: toggle_auto_advance
+    },
 ];
 
 /// Feature state for Lightroom-style Auto-Advance after rating, flagging or colour labelling.

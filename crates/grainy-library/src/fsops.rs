@@ -54,10 +54,7 @@ pub fn copy_new_verified(source: &Path, target: &Path) -> Result<()> {
     let mut input = File::open(source).map_err(|e| Error::os(&e, source, true))?;
     let source_meta = input.metadata().map_err(|e| Error::os(&e, source, true))?;
     if !source_meta.is_file() {
-        return Err(Error::Os {
-            message: "only regular files can be copied".into(),
-            kind: io::ErrorKind::Unsupported,
-        });
+        return Err(Error::Os { message: "only regular files can be copied".into(), kind: io::ErrorKind::Unsupported });
     }
     let mut publish = || -> io::Result<()> {
         let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -107,7 +104,12 @@ pub fn move_file(source: &Path, target: &Path) -> Result<()> {
 
 const MAX_DIR_DEPTH: usize = 128;
 
-fn tree(root: &Path, base: &Path, depth: usize, out: &mut Vec<(std::path::PathBuf, Option<[u8; 32]>)>) -> io::Result<()> {
+fn tree(
+    root: &Path,
+    base: &Path,
+    depth: usize,
+    out: &mut Vec<(std::path::PathBuf, Option<[u8; 32]>)>,
+) -> io::Result<()> {
     if depth > MAX_DIR_DEPTH {
         return Err(io::Error::other("directory tree nesting exceeds limit"));
     }

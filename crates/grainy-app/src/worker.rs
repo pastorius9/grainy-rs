@@ -592,9 +592,11 @@ impl PreviewState {
             self.zoom_source = None;
         }
 
-        if let Some(at) = self.sources.iter().position(|s| {
-            s.path == job.path && s.resolution == job.resolution && s.load_settings == key
-        }) {
+        if let Some(at) = self
+            .sources
+            .iter()
+            .position(|s| s.path == job.path && s.resolution == job.resolution && s.load_settings == key)
+        {
             // Most recently used last.
             let source = self.sources.remove(at);
             self.sources.push(source);
@@ -680,9 +682,8 @@ impl PreviewState {
     /// open photo's source stays). Errors are left for the real load to report.
     fn prefetch(&mut self, job: &PrefetchJob) -> bool {
         let key = LoadSettings::new(&job.path, &job.settings);
-        if self.sources.iter().any(|s| {
-            s.path == job.path && s.resolution == Resolution::Fit && s.load_settings == key
-        }) || !grainy_library::file_access::present(&job.path)
+        if self.sources.iter().any(|s| s.path == job.path && s.resolution == Resolution::Fit && s.load_settings == key)
+            || !grainy_library::file_access::present(&job.path)
         {
             return false;
         }
@@ -1165,9 +1166,7 @@ struct ThumbnailState {
 impl ThumbnailState {
     fn source(&mut self, path: &Path, settings: &Settings) -> Result<usize, String> {
         let key = LoadSettings::new(path, settings);
-        if let Some(at) = self.sources.iter().position(|s| {
-            s.path == path && s.load_settings == key
-        }) {
+        if let Some(at) = self.sources.iter().position(|s| s.path == path && s.load_settings == key) {
             let source = self.sources.remove(at);
             self.sources.push(source);
             return Ok(self.sources.len() - 1);
