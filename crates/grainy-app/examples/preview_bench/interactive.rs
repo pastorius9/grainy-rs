@@ -20,6 +20,24 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
 
     let (_, _, settings) = grainy_app::document::catalog::import::preview(path, &[]).expect("import settings");
     let settings = settings.expect("RAW import");
+    if case == "source-check" {
+        use grainy_engine::files::{load_full_preview, PreparedFull};
+        let (original, metadata) = load_full_preview(path, &settings).expect("foreground original");
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let prepared = pool.install(|| PreparedFull::load(path, &settings)).expect("read-ahead original");
+        let (decoded, validated) = prepared.take_matching(path, &settings).expect("original still matches");
+        assert_eq!(std::mem::discriminant(&*original), std::mem::discriminant(&*decoded));
+        assert_eq!(metadata, validated);
+        let (a, b) = (original.pixels(), decoded.pixels());
+        assert_eq!(a.dim(), b.dim());
+        assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "full-resolution decode differs");
+        println!("# {} source samples bit-identical", a.len());
+        drop(decoded);
+        let start = Instant::now();
+        drop(prepared);
+        println!("# release prepared original: {:.2} ms", elapsed(start));
+        return;
+    }
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -70,21 +88,35 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
         resolution: Resolution::Fit,
         crop: Crop::Cropped,
     };
-    let mut request = |job: &mut PreviewJob, roi: Option<[f32; 4]>| {
+    let mut request = |job: &mut PreviewJob, roi: Option<[f32; 4]>, queue_viewport: bool| {
         job.id += 1;
         worker.set_tile_roi(roi);
         worker.set_view_size((job.resolution == Resolution::Fit).then_some(1024));
+        let renders = worker.preview_renders();
         let start = Instant::now();
         worker.preview(job.clone());
+        if queue_viewport {
+            while worker.preview_renders() == renders {
+                assert!(elapsed(start) < 30_000.);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            job.id += 1;
+            worker.set_tile_roi(Some([0.35, 0.35, 0.65, 0.65]));
+            worker.preview(job.clone());
+        }
         loop {
             for reply in worker.poll() {
                 match reply {
                     Reply::Frame(frame) if frame.id == job.id => {
                         device.poll(wgpu::PollType::wait_indefinitely()).expect("GPU fence");
                         let ms = elapsed(start);
+                        if queue_viewport {
+                            println!("# completed viewport in {} worker render(s)", worker.preview_renders() - renders);
+                        }
                         if std::env::var_os("GRAINY_BENCH_HASH").is_some() {
                             let mut hash = DefaultHasher::new();
                             frame.rgba().hash(&mut hash);
+                            frame.clipping.hash(&mut hash);
                             frame.bins.hash(&mut hash);
                             frame.channels.hash(&mut hash);
                             println!("# frame {} {:016x}", job.id, hash.finish());
@@ -98,13 +130,13 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
             rx.recv_timeout(Duration::from_secs(180)).expect("worker timeout");
         }
     };
-    let (open, fit) = request(&mut job, None);
+    let (open, fit) = request(&mut job, None, false);
     assert!(fit.gpu.is_some(), "expected shared GPU fit frame");
     report("fit first", vec![open]);
     if case == "zoom-after-fallback" {
         drop(fit);
         job.resolution = Resolution::Full;
-        let (ms, whole) = request(&mut job, None);
+        let (ms, whole) = request(&mut job, None, false);
         println!("# first whole GPU={}", whole.gpu.is_some());
         report("first whole zoom", vec![ms]);
         drop(whole);
@@ -114,21 +146,40 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
         let (_, _, settings) = grainy_app::document::catalog::import::preview(&job.path, &[]).expect("second import");
         job.settings = settings.expect("second RAW settings");
         job.resolution = Resolution::Fit;
-        let (_, next_fit) = request(&mut job, None);
+        let (_, next_fit) = request(&mut job, None, false);
         println!("# next fit GPU={}", next_fit.gpu.is_some());
         job.resolution = Resolution::Full;
-        let (ms, next_full) = request(&mut job, None);
+        let (ms, next_full) = request(&mut job, None, false);
         assert_eq!(next_full.scale, 1.);
         println!("# next whole GPU={}", next_full.gpu.is_some());
         report("next photo whole zoom", vec![ms]);
-    } else if case == "zoom" {
+    } else if case == "fallback-replay" {
+        drop(fit);
+        job.resolution = Resolution::Full;
+        let (_, warm) = request(&mut job, None, false);
+        assert!(warm.gpu.is_none(), "requires a RAW that triggers full-frame CPU fallback");
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let (ms, frame) = request(&mut job, None, true);
+            assert!(frame.gpu.is_none() && frame.tile_uv.is_none());
+            assert!(
+                frame.preview.rgba == warm.preview.rgba
+                    && frame.clipping == warm.clipping
+                    && frame.bins == warm.bins
+                    && frame.channels == warm.channels,
+                "queued CPU viewport differs from the original whole frame"
+            );
+            times.push(ms);
+        }
+        report("cached whole plus queued viewport", times);
+    } else if matches!(case, "zoom" | "pan") {
         let (w, h) = fit.original;
         let (du, dv) = (512. / w as f32, 350. / h as f32);
         let roi = Some([0.5 - du, 0.5 - dv, 0.5 + du, 0.5 + dv]);
         let dwell = std::env::var("GRAINY_BENCH_DWELL_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         std::thread::sleep(Duration::from_millis(dwell));
         job.resolution = Resolution::Full;
-        let (time, full) = request(&mut job, roi);
+        let (time, full) = request(&mut job, roi, false);
         assert_eq!(full.scale, 1.);
         println!(
             "# sharp {}x{} gpu={} tile={:?}",
@@ -138,30 +189,28 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
             full.tile_uv
         );
         report("first sharp", vec![time]);
+        if case == "pan" {
+            assert!(full.tile_uv.is_some(), "requires a supported 1:1 viewport tile");
+            drop(full);
+            let mut times = Vec::new();
+            for i in 0..9 {
+                let x = 0.30 + 0.05 * i as f32;
+                let roi = Some([x - du, 0.5 - dv, x + du, 0.5 + dv]);
+                let (ms, tile) = request(&mut job, roi, false);
+                assert!(tile.tile_uv.is_some() && tile.gpu.is_some());
+                times.push(ms);
+                if std::env::var_os("GRAINY_BENCH_HASH").is_some() {
+                    println!("tile pixels {i} {}", gpu_digest(&tile));
+                }
+            }
+            report("pan to sharp tile", times);
+        }
     } else if case == "pixel-check" {
-        use sha2::{Digest, Sha256};
         let exposure = job.settings.f64("exposure");
         for delta in [0., -1.5, 0.37, 2.0] {
             job.settings.set("exposure", exposure + delta);
-            let (_, frame) = request(&mut job, None);
-            let gp = frame.gpu.as_ref().expect("shared GPU result");
-            let presented = &gp.presented;
-            let mut digest = Sha256::new();
-            digest.update(frame.rgba().as_ref());
-            for bin in frame.bins.iter().flatten() {
-                digest.update(bin.to_le_bytes());
-            }
-            for flag in frame.channels.0.into_iter().chain(frame.channels.1) {
-                digest.update([u8::from(flag)]);
-            }
-            for (low, high) in [(true, false), (false, true)] {
-                let (mask, _) = gp
-                    .gpu
-                    .render_clip_overlay(&presented.clip_bits, presented.width, presented.height, low, high)
-                    .expect("clipping overlay");
-                digest.update(gp.gpu.readback_texture_rgba(&mask, presented.width, presented.height).unwrap());
-            }
-            println!("pixels {delta:+} {:x}", digest.finalize());
+            let (_, frame) = request(&mut job, None, false);
+            println!("pixels {delta:+} {}", gpu_digest(&frame));
         }
     } else {
         let exposure = job.settings.f64("exposure");
@@ -170,12 +219,34 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
             for i in 0..count {
                 std::thread::sleep(Duration::from_millis(gap));
                 job.settings.set("exposure", exposure + (i + 1) as f64 * 0.03);
-                times.push(request(&mut job, None).0);
+                times.push(request(&mut job, None, false).0);
             }
             println!("# {label} throughput {:.2}/s", 1000. * count as f64 / times.iter().sum::<f64>());
             report(label, times);
         }
     }
+}
+
+fn gpu_digest(frame: &grainy_app::render::Frame) -> String {
+    use sha2::{Digest, Sha256};
+    let gp = frame.gpu.as_ref().expect("shared GPU result");
+    let presented = &gp.presented;
+    let mut digest = Sha256::new();
+    digest.update(frame.rgba().as_ref());
+    for bin in frame.bins.iter().flatten() {
+        digest.update(bin.to_le_bytes());
+    }
+    for flag in frame.channels.0.into_iter().chain(frame.channels.1) {
+        digest.update([u8::from(flag)]);
+    }
+    for (low, high) in [(true, false), (false, true)] {
+        let (mask, _) = gp
+            .gpu
+            .render_clip_overlay(&presented.clip_bits, presented.width, presented.height, low, high)
+            .expect("clipping overlay");
+        digest.update(gp.gpu.readback_texture_rgba(&mask, presented.width, presented.height).unwrap());
+    }
+    format!("{:x}", digest.finalize())
 }
 
 /// Run the production view layout and request scheduler against a 60 Hz clock without a window.
@@ -261,19 +332,26 @@ fn view_latency(
     app.renderer.set_monitor(Some(profile.clone()));
     let tick = Duration::from_secs_f64(1. / 60.);
     let mut next_tick = Instant::now();
-    let mut frame = |app: &mut GrainyApp, events| {
+    let mut frame = |app: &mut GrainyApp, events: Vec<egui::Event>| {
         let now = Instant::now();
         if now.saturating_duration_since(next_tick) >= tick {
             next_tick = now;
         }
         std::thread::sleep(next_tick.saturating_duration_since(now));
         next_tick += tick;
+        let pointer = events.iter().find_map(|e| match e {
+            egui::Event::PointerButton { pressed: true, .. } => Some("bench.pointer_press_ui"),
+            egui::Event::PointerButton { pressed: false, .. } => Some("bench.pointer_release_ui"),
+            _ => None,
+        });
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920., 1080.))),
             events,
             ..Default::default()
         };
+        let ui_span = pointer.map(grainy_core::timing::Span::new);
         let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        drop(ui_span);
         let zoom_button = (case == "view-button")
             .then(|| {
                 output.shapes.iter().find_map(|s| match &s.shape {
@@ -408,6 +486,7 @@ fn view_latency(
     let mut events = Vec::new();
     let mut start = Instant::now();
     if case == "view-switch" {
+        let _selection = grainy_core::timing::Span::new("bench.select_photo");
         app.select_photo(indices[1]);
     } else if case == "view-button" {
         let pos = opening.0.expect("visible 1:1 toolbar button");
@@ -420,6 +499,14 @@ fn view_latency(
         frame(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
         start = Instant::now();
         events.push(button(false));
+    } else if case == "view-key" {
+        events.push(egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: Some(egui::Key::Z),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        });
     } else {
         app.run("view.zoom_toggle");
     }
@@ -471,6 +558,9 @@ fn view_latency(
                     f.bins.hash(&mut hash);
                     f.channels.hash(&mut hash);
                     println!("# histogram and flags {:016x}", hash.finish());
+                    if f.gpu.is_some() {
+                        println!("# full photo, statistics and clipping {}", gpu_digest(f));
+                    }
                 }
                 return;
             }

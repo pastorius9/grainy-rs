@@ -11,6 +11,10 @@
 //! fence each frame of a 60 Hz simulated display. `view-step` holds the slider until it changes the picture,
 //! `view-click` releases it on the next tick, and `view-stroke` counts distinct photo strips during a drag.
 //! `GRAINY_BENCH_DWELL_MS` sets the time spent in Fit before zooming or switching.
+//! `fallback-replay` overlaps the whole and viewport requests on an already warm CPU fallback.
+//! `view-key` sends an egui Z key press through the editing view's shortcut handler.
+//! `source-check` compares every f32 channel in the foreground and read-ahead originals.
+//! `pan` fences nine distinct 1:1 tiles after the original has been loaded.
 //! `zoom-after-fallback <second RAW>` measures the second photo on the same worker after a whole-frame zoom.
 
 #[path = "preview_bench/interactive.rs"]
@@ -397,10 +401,14 @@ fn main() {
     if matches!(
         group,
         "zoom"
+            | "fallback-replay"
+            | "source-check"
+            | "pan"
             | "zoom-after-fallback"
             | "drag"
             | "pixel-check"
             | "view-zoom"
+            | "view-key"
             | "view-button"
             | "view-switch"
             | "view-step"

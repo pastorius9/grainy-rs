@@ -1018,9 +1018,30 @@ fn preview_loop(shared: &Shared) {
         }
         let mut zoom_candidate = None;
         let reply = match caught(|| state.render(&job, monitor.as_ref(), &soft_proof, hdr_view, view, tile_roi)) {
-            Ok(frame) => {
+            Ok(mut frame) => {
                 if view.is_some() && frame.gpu.is_some() {
                     zoom_candidate = Some(frame.original);
+                }
+                // A failed shared device leaves the worker on CPU. A viewport request arriving
+                // during the full CPU develop would develop and present this same whole image again.
+                if frame.resolution == Resolution::Full
+                    && frame.gpu.is_none()
+                    && state.gpu.as_ref().is_some_and(|gpu| gpu.failed())
+                    && !crate::basic_preview::eligible(&grainy_engine::working_settings(&job.settings.0))
+                {
+                    let mut queues = lock(&shared.queues);
+                    if let Some(next) = queues.preview.take_if(|next| {
+                        next.photo == job.photo
+                            && next.path == job.path
+                            && next.settings == job.settings
+                            && next.crop == job.crop
+                            && next.resolution == job.resolution
+                            && *lock(&shared.monitor) == monitor
+                            && *lock(&shared.soft_proof) == soft_proof
+                            && *lock(&shared.hdr_view) == hdr_view
+                    }) {
+                        frame.id = next.id;
+                    }
                 }
                 log::info!(
                     "render {}x{} ({:?}) in {:.0} ms, cache hits {} misses {}",

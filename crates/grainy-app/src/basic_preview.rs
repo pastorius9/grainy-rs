@@ -43,7 +43,7 @@ pub(crate) struct Picture {
     pub bins: Bins,
 }
 
-fn eligible(s: &Settings) -> bool {
+pub(crate) fn eligible(s: &Settings) -> bool {
     static DEFAULTS: LazyLock<Settings> = LazyLock::new(|| grainy_engine::working_settings(&Default::default()));
     s.0.iter().all(|(k, v)| {
         DEFAULTS.value(k) == v
