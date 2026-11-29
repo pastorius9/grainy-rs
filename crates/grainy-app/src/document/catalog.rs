@@ -1261,6 +1261,7 @@ fn unique_suffix() -> String {
 pub mod import {
     use super::*;
     use grainy_codecs::ColorManager;
+    use rayon::prelude::*;
 
     /// What an import did.
     #[derive(Debug, Clone, Default)]
@@ -1337,6 +1338,7 @@ pub mod import {
     /// files; `raw_defaults.import_preview(path, rules)` for RAW files (the built-in RAW development and the
     /// import rules, with the settings).
     pub fn preview(path: &Path, rules: &[Value]) -> Result<(ndarray::Array3<u8>, Value, Option<Settings>), String> {
+        let _timing = grainy_core::timing::Span::new("library.import.preview");
         if super::super::has_extension(path, &grainy_service::RAW_EXTENSIONS) {
             let mut info = match grainy_raw::metadata::read_metadata(path) {
                 Ok(Value::Object(map)) => map,
@@ -1396,6 +1398,7 @@ pub mod import {
         cancel: &AtomicBool,
         progress: &dyn Fn(usize, usize, &str),
     ) -> Result<Report, String> {
+        let _timing = grainy_core::timing::Span::new("library.import.files");
         let platform = catalog.platform();
         for root in roots {
             let root = root.to_string_lossy();
@@ -1415,13 +1418,20 @@ pub mod import {
         let mut sync = grainy_library::folder_sync::FolderSync::new(catalog, || 0.0).ok();
         let srgb =
             grainy_engine::files::Cms::for_loading().profile_bytes(&grainy_codecs::Profile::Named("sRGB".into())).ok();
-        for (done, file) in queue.iter().enumerate() {
+        // Each RAW needs its own LibRaw unpack and develop. Bound the number of live decodes;
+        // publish on the catalogue thread in scan order, retaining deterministic ids and errors.
+        let lanes = (rayon::current_num_threads() / 4).clamp(1, 4);
+        let previews = queue
+            .chunks(lanes)
+            .take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed))
+            .flat_map(|batch| batch.par_iter().map(|&file| (file, preview(file, &rules))).collect::<Vec<_>>());
+        for (done, (file, result)) in previews.enumerate() {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
             let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             progress(done, queue.len(), &name);
-            let (pixels, info, settings) = match preview(file, &rules) {
+            let (pixels, info, settings) = match result {
                 Ok(result) => result,
                 Err(reason) => {
                     report.errors.push(format!("{name}: {}", crate::session_state::import_reason(file, &reason)));
@@ -1430,9 +1440,12 @@ pub mod import {
             };
             // The oracle invalidates thumbnails after storing the import preview.
             // Prevent a worker from retaining an interim rebuild before that packet exists.
+            let _publish_timing = grainy_core::timing::Span::new("library.import.publish");
             let _publication = crate::thumbjpeg::publication();
+            let add = grainy_core::timing::Span::new("library.import.add");
             let id = retrying(|| catalog.add(&file.to_string_lossy(), settings.as_ref(), Some(&info), false))
                 .map_err(err)?;
+            drop(add);
             report.added.push(id);
             if let Some(sync) = sync.as_mut() {
                 if let Err(error) = sync.imported(catalog, &file.to_string_lossy(), false) {
@@ -1445,6 +1458,7 @@ pub mod import {
             match crate::thumbjpeg::encode(&pixels, icc) {
                 Ok(jpeg) => {
                     let source = info.get("file_fingerprint").cloned().unwrap_or(Value::Null);
+                    let _store = grainy_core::timing::Span::new("library.import.store");
                     let stored = grainy_catalog::preview::store_render(
                         catalog.directory(),
                         id,
