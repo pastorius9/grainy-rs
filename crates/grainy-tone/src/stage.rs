@@ -134,7 +134,14 @@ pub fn tone_encoded(a: ArrayView3<'_, f32>, s: &Settings, film: Option<FilmRende
     pixels_mut(&mut a, |p| p.iter_mut().for_each(|v| *v = to_srgb_value(*v)));
     if let Some(print) = film {
         let w = strength as f32;
-        ndarray::Zip::from(&mut a).and(&print).par_for_each(|plain, f| *plain += (f - *plain) * w);
+        if w > 1.0 {
+            // Overdriving a stock can extrapolate beyond the SDR range. Bound it before local tone analysis.
+            ndarray::Zip::from(&mut a)
+                .and(&print)
+                .par_for_each(|plain, f| *plain = (*plain + (f - *plain) * w).clamp(0., 1.));
+        } else {
+            ndarray::Zip::from(&mut a).and(&print).par_for_each(|plain, f| *plain += (f - *plain) * w);
+        }
     }
     Ok(a)
 }

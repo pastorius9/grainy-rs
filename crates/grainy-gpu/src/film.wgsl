@@ -225,5 +225,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let plain_srgb = vec3(srgb(plain.r), srgb(plain.g), srgb(plain.b));
-    store_rgb(index, plain_srgb + (film_srgb - plain_srgb) * strength);
+    let blended = plain_srgb + (film_srgb - plain_srgb) * strength;
+    store_rgb(index,select(blended,clip(blended),strength>1.0));
 }
