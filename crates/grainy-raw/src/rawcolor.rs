@@ -296,21 +296,17 @@ pub fn develop_camera(source: &CameraSource, s: &Settings) -> Result<Image> {
     } else {
         math::map(&source.pixels, |v| transform.map(|r| v[0] * r[0] + v[1] * r[1] + v[2] * r[2]))
     };
-    if let Some(gain_map) = &info.gain_table_map {
-        let flip = info.metadata.get("gain_map_flip").and_then(Value::as_i64).unwrap_or(0);
-        gain_map.apply_oriented(&mut a, flip as i32);
-    }
     if !has_record && s.bool("embedded_gain_map") {
-        if let Some(map) = &p.gain_map {
-            let flip = info.metadata.get("gain_map_flip").and_then(Value::as_i64).unwrap_or(0);
-            map.apply_oriented(&mut a, flip as i32);
+        if let Some(message) = info.metadata.get("gain_map_v2_error").and_then(Value::as_str) {
+            return Err(invalid(message));
         }
+    }
+    let profile_gain = (has_record || s.bool("embedded_gain_map")).then_some(p.gain_map.as_ref()).flatten();
+    if let Some(map) = profile_gain.or(info.gain_table_map.as_ref()) {
+        let flip = info.metadata.get("gain_map_flip").and_then(Value::as_i64).unwrap_or(0);
+        map.apply_oriented(&mut a, flip as i32);
     }
     if has_record {
-        if let Some(map) = &p.gain_map {
-            let flip = info.metadata.get("gain_map_flip").and_then(Value::as_i64).unwrap_or(0);
-            map.apply_oriented(&mut a, flip as i32);
-        }
         let hs = dcp::interpolate_table(&p, dcp::weight(&p, t, Some(white))?)?;
         if s.bool("dcp_huesat") {
             if let Some(hs) = hs {
@@ -453,8 +449,24 @@ pub fn read_dng_calibration(path: impl AsRef<Path>, info: &mut CameraInfo) -> Re
         tags.extend(page);
     }
     let gain_tag = tags.remove(&crate::proraw::TAG_PROFILE_GAIN_TABLE_MAP);
+    // Embedded v2 gain maps are opt-in. An unsupported encoding must still allow
+    // the ordinary colour matrices and legacy image to develop.
+    let gain_v2 = tags.remove(&52544);
     if let Some(cm) = dcp::matrix_tag(&tags, 50721, false)? {
-        info.base_profile = Some(dcp::parse_tags(&tags, le)?);
+        let mut profile = dcp::parse_tags(&tags, le)?;
+        if let Some(tag) = gain_v2 {
+            match tag
+                .bytes()
+                .ok_or_else(|| invalid("Invalid gain table type"))
+                .and_then(|b| crate::proraw::ProfileGainTableMap::parse_v2(b, le))
+            {
+                Ok(map) => profile.gain_map = Some(map),
+                Err(e) => {
+                    info.metadata.insert("gain_map_v2_error".into(), Value::String(e.to_string()));
+                }
+            }
+        }
+        info.base_profile = Some(profile);
         info.xyz_to_camera = cm;
     }
     let unique = tags
@@ -594,7 +606,10 @@ pub fn decode(
     }
     if let Some(path) = path {
         read_dng_calibration(path, &mut info)?;
-        if info.gain_table_map.is_some() || info.base_profile.as_ref().is_some_and(|p| p.gain_map.is_some()) {
+        if m.flip != 0
+            || info.gain_table_map.is_some()
+            || info.base_profile.as_ref().is_some_and(|p| p.gain_map.is_some())
+        {
             info.metadata.insert("gain_map_flip".into(), m.flip.into());
         }
     }

@@ -331,3 +331,30 @@ fn gain_map_validates_cached_shape_and_uses_sensor_axes() {
     let info = crate::rawcolor::CameraInfo { gain_table_map: Some(map), ..Default::default() };
     assert!(crate::rawcolor::CameraSource::new(image, info).is_err());
 }
+
+#[test]
+fn gain_map2_reads_both_tiff_byte_orders_and_rejects_truncation() {
+    for le in [false, true] {
+        let mut data = vec![0; 88];
+        let word = |n: u32| if le { n.to_le_bytes() } else { n.to_be_bytes() };
+        let double = |n: f64| if le { n.to_le_bytes() } else { n.to_be_bytes() };
+        for (i, n) in [
+            (0, 1),
+            (4, 1),
+            (40, 2),
+            (44, 1f32.to_bits()),
+            (64, 3),
+            (68, 1f32.to_bits()),
+            (80, 2f32.to_bits()),
+            (84, 1f32.to_bits()),
+        ] {
+            data[i..i + 4].copy_from_slice(&word(n));
+        }
+        for i in [8, 16] {
+            data[i..i + 8].copy_from_slice(&double(1.));
+        }
+        let map = ProfileGainTableMap::parse_v2(&data, le).unwrap();
+        assert_eq!(map.table, [2., 1.]);
+        assert!(ProfileGainTableMap::parse_v2(&data[..87], le).is_err());
+    }
+}

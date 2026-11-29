@@ -29,7 +29,7 @@ use crate::theme as t;
 use crate::widgets::{self, Button, Kind};
 
 /// Port of `profile_library.INDEX_VERSION` (rechecks cached rejections of triple/custom illuminants).
-pub const INDEX_VERSION: u32 = 4;
+pub const INDEX_VERSION: u32 = 3;
 
 /// The scan's file limit (`scan(..., limit=20000)`).
 pub const LIMIT: usize = 20000;
@@ -324,7 +324,10 @@ impl Scanner<'_> {
             .map_err(|e| e.to_string())?;
         if let Some(cached) = old.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()) {
             if let Some(row) = ProfileRow::from_summary(&cached) {
-                return Ok(row);
+                // Recheck only the old rejection shared by three unrelated TIFF tags.
+                if !row.error.contains("RGB/spatial gain tables are unsupported") {
+                    return Ok(row);
+                }
             }
         }
         self.parsed += 1;
