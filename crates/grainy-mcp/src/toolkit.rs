@@ -418,8 +418,8 @@ impl GrainyTools {
             let mut out = Map::new();
             out.insert("total".into(), rows.len().into());
             out.insert("folders".into(), Value::Array(rows.iter().skip(offset).take(limit).cloned().collect()));
-            if offset + limit < rows.len() {
-                out.insert("next".into(), (offset + limit).into());
+            if let Some(next) = offset.checked_add(limit).filter(|&n| n < rows.len()) {
+                out.insert("next".into(), next.into());
             }
             return Ok(vec![text_block(&object(out))]);
         }
@@ -442,8 +442,8 @@ impl GrainyTools {
         let mut out = Map::new();
         out.insert("total".into(), ids.len().into());
         out.insert("offset".into(), offset.into());
-        if offset + limit < ids.len() {
-            out.insert("next".into(), (offset + limit).into());
+        if let Some(next) = offset.checked_add(limit).filter(|&n| n < ids.len()) {
+            out.insert("next".into(), next.into());
         }
         out.insert("dirs".into(), json!(dirs));
         out.insert("photos".into(), Value::Array(rows));
@@ -1195,6 +1195,9 @@ impl GrainyTools {
                 let mut failed = errors;
                 let plans = grainy_service::export::export_plans(&records, &folder, &options.format, &naming)?;
                 for (record, path) in plans {
+                    if Instant::now() > deadline {
+                        return Err(service_error("export dry run timed out"));
+                    }
                     let mut probe = |r: &Value| crate::engine::probe(r);
                     match grainy_service::export::planned_size(&record, &size, &mut probe) {
                         Ok((w, h)) => outputs
@@ -1362,7 +1365,7 @@ impl GrainyTools {
         };
         let scope = a.get("scope").and_then(Value::as_str).map(String::from);
         if action == "list" {
-            let ids = match ids {
+            let ids = limit(match ids {
                 Some(ids) => ids,
                 None => {
                     let service = self.service.clone();
@@ -1371,8 +1374,8 @@ impl GrainyTools {
                         scope_ids(host, scope.as_deref().unwrap_or(""))
                     })?
                 }
-            };
-            return Ok(vec![text_block(&self.snapshot_list(&ids, name.as_deref())?)]);
+            })?;
+            return Ok(vec![text_block(&self.snapshot_list(&ids, name.as_deref(), deadline)?)]);
         }
         let service = self.service.clone();
         let out = self.gui(deadline, move |host| {
@@ -1417,12 +1420,15 @@ impl GrainyTools {
 
     /// Port of `Tools.snapshot_list`: `{photos: [{id, snapshots: [{name, created}]}]}`, newest first, at most 20 a
     /// photo; read on this thread.
-    fn snapshot_list(&self, ids: &[i64], name: Option<&str>) -> R<Value> {
+    fn snapshot_list(&self, ids: &[i64], name: Option<&str>, deadline: Instant) -> R<Value> {
         let reader = Catalog::open_reader(self.service.directory())?;
         let wanted = name.map(|n| casefold(strip(n)));
         let mut found: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
         let mut present: BTreeSet<i64> = BTreeSet::new();
         for part in ids.chunks(500) {
+            if Instant::now() > deadline {
+                return Err(service_error("snapshot list timed out"));
+            }
             let marks = vec!["?"; part.len()].join(",");
             let rows = reader.rows(
                 &format!("SELECT photo_id,name,created FROM snapshots WHERE photo_id IN ({marks}) ORDER BY id DESC"),

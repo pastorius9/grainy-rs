@@ -24,12 +24,17 @@ fn py_round(x: f64) -> usize {
 /// report). The pixels handed to the encoder are the oracle's.
 pub fn encode(image: &Rgb, quality: u32) -> Result<Vec<u8>, String> {
     let (h, w, _) = image.dim();
+    if w == 0 || h == 0 {
+        return Err("empty image".into());
+    }
+    let width = u32::try_from(w).map_err(|_| "image width out of range".to_owned())?;
+    let height = u32::try_from(h).map_err(|_| "image height out of range".to_owned())?;
     let pixels: Vec<u8> = image.iter().copied().collect();
     let options = grainy_jpeg_sys::EncodeOptions {
-        width: w as u32,
-        height: h as u32,
+        width,
+        height,
         channels: 3,
-        quality: quality as i32,
+        quality: quality.clamp(1, 100) as i32,
         icc: &[],
         exif: &[],
     };
@@ -93,11 +98,19 @@ pub struct Cell {
 /// Port of `photo_images.contact_sheet`: one image of cells, at most 6 columns; each cell is `cell`×`cell` with the
 /// picture letterboxed on #202020 above an 18 px label strip (three caption lines with `captions`).
 pub fn contact_sheet(cells: &[Cell], cell: usize, captions: bool) -> Rgb {
+    if cell == 0 {
+        return Rgb::zeros((0, 0, 3));
+    }
     let count = cells.len().max(1);
     let columns = MAX_COLUMNS.min(count);
     let rows = count.div_ceil(columns);
     let gap = 2;
-    let (sw, sh) = (columns * cell + (columns - 1) * gap, rows * cell + (rows - 1) * gap);
+    let Some(sw) = columns.checked_mul(cell).and_then(|v| v.checked_add((columns - 1) * gap)) else {
+        return Rgb::zeros((0, 0, 3));
+    };
+    let Some(sh) = rows.checked_mul(cell).and_then(|v| v.checked_add((rows - 1) * gap)) else {
+        return Rgb::zeros((0, 0, 3));
+    };
     let mut sheet = Rgb::from_elem((sh, sw, 3), 12);
     let font_size = if captions { 13.max(22.min(cell / 20)) } else { 13 };
     let font = Font::new(font_size as u32);
@@ -125,30 +138,48 @@ pub fn contact_sheet(cells: &[Cell], cell: usize, captions: bool) -> Rgb {
                 }
             }
             Some(pixels) => {
-                let picture = pillow::thumbnail(pixels, area);
-                let (ph, pw, _) = picture.dim();
-                let px = x as i64 + (area.0 as i64 - pw as i64).div_euclid(2);
-                let py = y as i64 + (area.1 as i64 - ph as i64).div_euclid(2);
-                pillow::paste(&mut sheet, &picture, px, py);
+                let (ih, iw, _) = pixels.dim();
+                if area.0 > 0 && area.1 > 0 && ih > 0 && iw > 0 {
+                    let picture = pillow::thumbnail(pixels, area);
+                    let (ph, pw, _) = picture.dim();
+                    let px = x as i64 + (area.0 as i64 - pw as i64).div_euclid(2);
+                    let py = y as i64 + (area.1 as i64 - ph as i64).div_euclid(2);
+                    pillow::paste(&mut sheet, &picture, px, py);
+                }
             }
         }
         let lines: Vec<&str> =
             if captions { item.label.split('\n').take(3).collect() } else { vec![item.label.as_str()] };
         let Some(font) = &font else { continue };
-        for (n, text) in lines.iter().enumerate() {
-            let mut text: Vec<char> = text.chars().collect();
-            // Clip within this cell, including long file names and labels.
-            while !text.is_empty() && font.length(&text.iter().collect::<String>()) > (cell as f64 - 8.0) {
-                if text.len() > 1 {
-                    text.truncate(text.len().saturating_sub(2));
-                    text.push('…');
+        let max_width = cell as f64 - 8.0;
+        for (n, raw) in lines.iter().enumerate() {
+            let fitted = if raw.is_empty() || font.length(raw) <= max_width {
+                (*raw).to_owned()
+            } else {
+                let chars: Vec<char> = raw.chars().collect();
+                if chars.len() <= 1 || font.length("…") > max_width {
+                    String::new()
                 } else {
-                    text.clear();
+                    let mut lo = 0usize;
+                    let mut hi = chars.len() - 2;
+                    while lo < hi {
+                        let mid = lo + (hi - lo).div_ceil(2);
+                        let mut candidate: String = chars[..mid].iter().collect();
+                        candidate.push('…');
+                        if font.length(&candidate) <= max_width {
+                            lo = mid;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    let mut candidate: String = chars[..lo].iter().collect();
+                    candidate.push('…');
+                    candidate
                 }
-            }
+            };
             let step = if captions { line } else { LABEL_HEIGHT } as f64;
             let ty = (y + area.1) as f64 + (n as f64 + 0.5) * step;
-            font.draw(&mut sheet, (x + 4) as f64, ty, &text.iter().collect::<String>(), [235, 235, 235], false);
+            font.draw(&mut sheet, (x + 4) as f64, ty, &fitted, [235, 235, 235], false);
         }
     }
     sheet
@@ -158,10 +189,17 @@ pub fn contact_sheet(cells: &[Cell], cell: usize, captions: bool) -> Rgb {
 pub fn decode(data: &[u8]) -> Result<Rgb, String> {
     let decoded = grainy_jpeg_sys::decode(data, None).map_err(|e| e.to_string())?;
     let (h, w, channels) = (decoded.height as usize, decoded.width as usize, decoded.channels as usize);
+    if h == 0 || w == 0 || channels == 0 {
+        return Err("empty decoded JPEG".into());
+    }
+    let expected = h.checked_mul(w).and_then(|n| n.checked_mul(channels)).ok_or("JPEG dimensions overflow")?;
+    if decoded.pixels.len() < expected {
+        return Err("truncated decoded JPEG buffer".into());
+    }
     let mut out = Rgb::zeros((h, w, 3));
-    for (i, pixel) in decoded.pixels.chunks(channels.max(1)).enumerate().take(h * w) {
+    for (i, pixel) in decoded.pixels.chunks_exact(channels).enumerate().take(h * w) {
         for c in 0..3 {
-            out[[i / w, i % w, c]] = pixel[if channels == 1 { 0 } else { c }];
+            out[[i / w, i % w, c]] = pixel[if channels == 1 { 0 } else { c.min(channels - 1) }];
         }
     }
     Ok(out)

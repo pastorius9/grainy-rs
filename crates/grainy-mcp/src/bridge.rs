@@ -29,7 +29,8 @@ pub fn private_folder(folder: &Path) -> std::io::Result<()> {
 /// `_write_private`: write a small file atomically (a temporary file renamed over it); on POSIX 0600 from the start.
 pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut staged = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
     staged.write_all(data)?;
     staged.as_file().sync_all()?;
     staged.persist(path).map_err(|e| e.error)?;

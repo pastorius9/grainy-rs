@@ -29,30 +29,34 @@ fn lanczos(x: f64) -> f64 {
 
 /// `precompute_coeffs` + `normalize_coeffs_8bpc`: per output pixel `(xmin, count)` and the integer weights.
 fn coefficients(in_size: usize, in0: f32, in1: f32, out_size: usize) -> (usize, Vec<(usize, usize)>, Vec<i32>) {
+    if out_size == 0 || in_size == 0 || !in0.is_finite() || !in1.is_finite() || in1 <= in0 {
+        return (1, vec![(0, 0); out_size], vec![0; out_size]);
+    }
     let scale = f64::from(in1 - in0) / out_size as f64;
     let filterscale = scale.max(1.0);
     let support = SUPPORT * filterscale;
-    let ksize = (support.ceil() as usize) * 2 + 1;
+    let ksize = (support.ceil() as usize).saturating_mul(2).saturating_add(1).min(in_size.saturating_add(2)).max(1);
     let mut bounds = Vec::with_capacity(out_size);
-    let mut kk = vec![0.0f64; out_size * ksize];
+    let mut kk = vec![0.0f64; out_size.saturating_mul(ksize)];
     for xx in 0..out_size {
         let center = f64::from(in0) + (xx as f64 + 0.5) * scale;
         let ss = 1.0 / filterscale;
-        let xmin = ((center - support + 0.5) as i64).max(0);
-        let xmax = ((center + support + 0.5) as i64).min(in_size as i64) - xmin;
+        let xmin = ((center - support + 0.5) as i64).clamp(0, in_size as i64);
+        let xmax = (((center + support + 0.5) as i64).min(in_size as i64) - xmin).clamp(0, ksize as i64);
+        let count = xmax as usize;
         let k = &mut kk[xx * ksize..(xx + 1) * ksize];
         let mut ww = 0.0;
-        for (x, slot) in k.iter_mut().enumerate().take(xmax.max(0) as usize) {
+        for (x, slot) in k.iter_mut().enumerate().take(count) {
             let w = lanczos((x as f64 + xmin as f64 - center + 0.5) * ss);
             *slot = w;
             ww += w;
         }
-        for value in k.iter_mut().take(xmax.max(0) as usize) {
+        for value in k.iter_mut().take(count) {
             if ww != 0.0 {
                 *value /= ww;
             }
         }
-        bounds.push((xmin as usize, xmax.max(0) as usize));
+        bounds.push((xmin as usize, count));
     }
     let scale = f64::from(1u32 << PRECISION_BITS);
     let ints = kk.iter().map(|&v| if v < 0.0 { (-0.5 + v * scale) as i32 } else { (0.5 + v * scale) as i32 }).collect();
@@ -66,16 +70,22 @@ fn clip8(value: i32) -> u8 {
 /// Port of `ImagingResample(im, (xsize, ysize), LANCZOS, box)` for 8-bit RGB.
 pub fn resample(image: &Rgb, width: usize, height: usize, area: [f32; 4]) -> Rgb {
     let (in_h, in_w, _) = image.dim();
+    if width == 0 || height == 0 || in_w == 0 || in_h == 0 {
+        return Rgb::zeros((height, width, 3));
+    }
     let need_horizontal = width as f32 != in_w as f32 || area[0] != 0.0 || area[2] != width as f32;
     let need_vertical = height as f32 != in_h as f32 || area[1] != 0.0 || area[3] != height as f32;
     let (kh, bounds_h, kk_h) = coefficients(in_w, area[0], area[2], width);
     let (kv, mut bounds_v, kk_v) = coefficients(in_h, area[1], area[3], height);
     let first = bounds_v[0].0;
-    let last = bounds_v[height - 1].0 + bounds_v[height - 1].1;
+    let last = (bounds_v[height - 1].0 + bounds_v[height - 1].1).min(in_h);
     let mut current = image.clone();
     if need_horizontal {
+        if last <= first {
+            return Rgb::zeros((height, width, 3));
+        }
         for b in &mut bounds_v {
-            b.0 -= first;
+            b.0 = b.0.saturating_sub(first);
         }
         let mut temp = Rgb::zeros((last - first, width, 3));
         for yy in 0..last - first {
@@ -93,10 +103,11 @@ pub fn resample(image: &Rgb, width: usize, height: usize, area: [f32; 4]) -> Rgb
         current = temp;
     }
     if need_vertical {
-        let cw = current.dim().1;
+        let (ch, cw, _) = current.dim();
         let mut out = Rgb::zeros((height, cw, 3));
         for (yy, &(ymin, count)) in bounds_v.iter().enumerate() {
-            let k = &kk_v[yy * kv..yy * kv + count];
+            let safe_count = count.min(ch.saturating_sub(ymin));
+            let k = &kk_v[yy * kv..yy * kv + safe_count];
             for xx in 0..cw {
                 for c in 0..3 {
                     let mut ss: i32 = 1 << (PRECISION_BITS - 1);
@@ -114,24 +125,48 @@ pub fn resample(image: &Rgb, width: usize, height: usize, area: [f32; 4]) -> Rgb
 
 /// `division_UINT32(divider, 8)`.
 fn multiplier(divider: u32) -> u32 {
-    let max_dividend = (1u32 << 8).wrapping_mul(divider);
-    let max_int: f32 = (1u32 << 30) as f32 * 4.0;
-    (max_int / max_dividend as f32) as u32
+    if divider == 0 {
+        return 0;
+    }
+    let max_dividend = (1u64 << 8) * u64::from(divider);
+    let max_int: f64 = f64::from(1u32 << 30) * 4.0;
+    (max_int / max_dividend as f64) as u32
 }
 
 fn block_mean(image: &Rgb, x0: usize, x1: usize, y0: usize, y1: usize, c: usize) -> u8 {
-    let count = ((x1 - x0) * (y1 - y0)) as u32;
-    let mut ss = count / 2;
-    for y in y0..y1 {
-        for x in x0..x1 {
-            ss += u32::from(image[[y, x, c]]);
+    if x1 <= x0 || y1 <= y0 {
+        return 0;
+    }
+    let count = (x1 - x0).saturating_mul(y1 - y0);
+    if count == 0 {
+        return 0;
+    }
+    if let Ok(count32) = u32::try_from(count) {
+        if count32 <= (1 << 23) {
+            let mut ss = count32 / 2;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    ss = ss.wrapping_add(u32::from(image[[y, x, c]]));
+                }
+            }
+            return (ss.wrapping_mul(multiplier(count32)) >> 24) as u8;
         }
     }
-    (ss.wrapping_mul(multiplier(count)) >> 24) as u8
+    let mut ss = (count as u64) / 2;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            ss += u64::from(image[[y, x, c]]);
+        }
+    }
+    (ss / count as u64).min(255) as u8
 }
 
 /// Port of `Image.reduce((fx, fy), box)` (`ImagingReduce` with its corner pass) for 8-bit RGB.
 pub fn reduce(image: &Rgb, fx: usize, fy: usize, area: [usize; 4]) -> Rgb {
+    let (in_h, in_w, _) = image.dim();
+    if fx == 0 || fy == 0 || area[2] <= area[0] || area[3] <= area[1] || area[2] > in_w || area[3] > in_h {
+        return Rgb::zeros((0, 0, 3));
+    }
     let (bw, bh) = (area[2] - area[0], area[3] - area[1]);
     let (ow, oh) = (bw.div_ceil(fx), bh.div_ceil(fy));
     let mut out = Rgb::zeros((oh, ow, 3));
@@ -152,12 +187,15 @@ pub fn reduce(image: &Rgb, fx: usize, fy: usize, area: [usize; 4]) -> Rgb {
 /// `Image.resize(size, LANCZOS, box=None, reducing_gap)`.
 pub fn resize(image: &Rgb, width: usize, height: usize, reducing_gap: Option<f64>) -> Rgb {
     let (h, w, _) = image.dim();
+    if width == 0 || height == 0 || w == 0 || h == 0 {
+        return Rgb::zeros((height, width, 3));
+    }
     if (w, h) == (width, height) {
         return image.clone();
     }
     let mut area = [0.0f64, 0.0, w as f64, h as f64];
     let mut source = image.clone();
-    if let Some(gap) = reducing_gap {
+    if let Some(gap) = reducing_gap.filter(|g| g.is_finite() && *g > 0.0) {
         let fx = (((area[2] - area[0]) / width as f64 / gap) as usize).max(1);
         let fy = (((area[3] - area[1]) / height as f64 / gap) as usize).max(1);
         if fx > 1 || fy > 1 {
@@ -188,7 +226,7 @@ pub fn resize(image: &Rgb, width: usize, height: usize, reducing_gap: Option<f64
 pub fn thumbnail(image: &Rgb, size: (usize, usize)) -> Rgb {
     let (h, w, _) = image.dim();
     let (x, y) = size;
-    if x >= w && y >= h {
+    if h == 0 || w == 0 || x == 0 || y == 0 || (x >= w && y >= h) {
         return image.clone();
     }
     let aspect = w as f64 / h as f64;

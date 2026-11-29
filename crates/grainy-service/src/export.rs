@@ -2,6 +2,7 @@
 //! program names, plans with collision numbers, planned sizes and the export loop. Rendering and writing a file
 //! are injected ([`Exporter`]).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -364,10 +365,19 @@ pub fn image_files(
     limit: usize,
     own: &[PathBuf],
 ) -> Result<ImageFiles> {
+    const MAX_DIR_DEPTH: usize = 64;
+    const MAX_DIRS: usize = 10_000;
     let mut found = Vec::new();
-    let mut pending = vec![folder.to_path_buf()];
+    let mut pending = vec![(folder.to_path_buf(), 0usize)];
+    let mut visited_dirs = 0usize;
     let io = |e: std::io::Error| Error::Failed(Failure::io(&e));
-    while let Some(dir) = pending.pop() {
+    while let Some((dir, depth)) = pending.pop() {
+        visited_dirs += 1;
+        if visited_dirs > MAX_DIRS {
+            return Ok(ImageFiles::TooMany(format!(
+                "more than {MAX_DIRS} subfolders; import fewer at a time (subfolders, or recursive false)"
+            )));
+        }
         let mut entries: Vec<_> = std::fs::read_dir(&dir).map_err(io)?.collect::<std::io::Result<_>>().map_err(io)?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -376,8 +386,8 @@ pub fn image_files(
             }
             let path = entry.path();
             let file_type = entry.file_type().map_err(io)?;
-            if recursive && file_type.is_dir() {
-                pending.push(path.clone());
+            if recursive && file_type.is_dir() && !file_type.is_symlink() && depth < MAX_DIR_DEPTH {
+                pending.push((path.clone(), depth + 1));
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let suffix = crate::pyutil::suffix(&name).to_lowercase();
@@ -428,13 +438,18 @@ pub fn safe_filename(stem: &str, suffix: &str, index: usize) -> String {
     if is_device(&device) {
         stem = format!("_{stem}");
     }
-    let tail = if index == 1 { suffix.to_owned() } else { format!("_{index}{suffix}") };
+    let mut tail = if index == 1 { suffix.to_owned() } else { format!("_{index}{suffix}") };
+    while tail.len() > 250 || tail.encode_utf16().count() > 250 {
+        tail.pop();
+    }
     loop {
         let whole = format!("{stem}{tail}");
         if whole.len() <= 255 && whole.encode_utf16().count() <= 255 {
             break;
         }
-        stem.pop();
+        if stem.pop().is_none() {
+            break;
+        }
     }
     let stem = rstrip_dot_space(&stem);
     format!("{}{tail}", if stem.is_empty() { "photo" } else { stem })
@@ -455,16 +470,16 @@ fn format_suffix(format: &str, path: &str) -> Result<String> {
 /// `Path(name).with_suffix('.xmp').name`.
 fn sidecar(name: &str) -> String {
     let suffix = crate::pyutil::suffix(name);
-    format!("{}.xmp", &name[..name.len() - suffix.len()])
+    format!("{}.xmp", &name[..name.len().saturating_sub(suffix.len())])
 }
 
 /// Port of `photo_service.export_plans`: `(record, destination)` with names reserved in memory only.
 pub fn export_plans(records: &[Value], folder: &Path, format: &str, naming: &str) -> Result<Vec<(Value, String)>> {
-    let mut reserved: Vec<String> = Vec::new();
+    let mut reserved: HashSet<String> = HashSet::new();
     if folder.is_dir() {
         for entry in std::fs::read_dir(folder).map_err(|e| Error::Failed(Failure::io(&e)))? {
             let entry = entry.map_err(|e| Error::Failed(Failure::io(&e)))?;
-            reserved.push(key(&entry.file_name().to_string_lossy()));
+            reserved.insert(key(&entry.file_name().to_string_lossy()));
         }
     }
     let folder_text = path_text(folder);
@@ -483,9 +498,9 @@ pub fn export_plans(records: &[Value], folder: &Path, format: &str, naming: &str
             }
             index += 1;
         };
-        reserved.push(key(&name));
+        reserved.insert(key(&name));
         if format == "Original" {
-            reserved.push(key(&side));
+            reserved.insert(key(&side));
         }
         plans.push((record.clone(), path_str(&format!("{folder_text}{sep}{name}"))));
     }
@@ -537,12 +552,15 @@ impl Longest {
 
 /// Port of `engine.export_longest` (copied): the long side the export resize gets for a photo of `(h, w)`.
 pub fn export_longest(h: i64, w: i64, longest: &Longest) -> i64 {
+    if w <= 0 || h <= 0 {
+        return 1;
+    }
     match longest {
         Longest::Side(n) => *n,
         Longest::Box(width, height, fit) => {
             let factors: Vec<f64> = [(*width, w), (*height, h)]
                 .iter()
-                .filter(|(limit, _)| *limit != 0)
+                .filter(|(limit, side)| *limit != 0 && *side > 0)
                 .map(|(limit, side)| *limit as f64 / *side as f64)
                 .collect();
             if factors.is_empty() {
@@ -554,6 +572,9 @@ pub fn export_longest(h: i64, w: i64, longest: &Longest) -> i64 {
                 if (cover && *f > factor) || (!cover && *f < factor) {
                     factor = *f;
                 }
+            }
+            if !factor.is_finite() || factor <= 0.0 {
+                return 1;
             }
             if factor >= 1.0 {
                 return w.max(h);
@@ -582,18 +603,21 @@ pub fn planned_size(record: &Value, longest: &Longest, probe: Probe<'_>) -> Resu
     } else {
         (int_or_zero(width), int_or_zero(height))
     };
+    if w <= 0 || h <= 0 {
+        return Err(Error::Failed(Failure::new("ValueError", "invalid image dimensions")));
+    }
     if int_or_zero(get(settings, "rotation")).rem_euclid(2) == 1 {
         std::mem::swap(&mut w, &mut h);
     }
     if let Some(crop) = get(settings, "crop").as_array().filter(|c| c.len() == 4) {
-        let c: Vec<f64> = crop.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect();
+        let c: Vec<f64> = crop.iter().map(|v| v.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0)).collect();
         let (wf, hf) = (w as f64, h as f64);
         let l = (w - 1).min(0.max(round_int(c[0] * wf)));
         let t = (h - 1).min(0.max(round_int(c[1] * hf)));
         let r = (l + 1).max(w.min(round_int(c[2] * wf)));
         let b = (t + 1).max(h.min(round_int(c[3] * hf)));
-        w = r - l;
-        h = b - t;
+        w = (r - l).max(1);
+        h = (b - t).max(1);
     }
     let side = if longest.truthy() { export_longest(h, w, longest) } else { w.max(h) };
     let factor = (side as f64 / w.max(h) as f64).min(1.0);

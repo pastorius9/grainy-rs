@@ -64,7 +64,8 @@ impl Semaphore {
     }
     /// `acquire(timeout=seconds)`; `0` does not wait.
     pub fn acquire(&self, seconds: f64) -> bool {
-        let deadline = Instant::now() + Duration::from_secs_f64(seconds.max(0.0));
+        let clamped = if seconds.is_finite() { seconds.clamp(0.0, 86_400.0) } else { 0.0 };
+        let deadline = Instant::now() + Duration::from_secs_f64(clamped);
         let mut free = lock(&self.free);
         loop {
             if *free > 0 {
@@ -222,7 +223,8 @@ impl Job {
 
     /// `job.finished.wait(seconds)`: true when the job is no longer running.
     pub fn wait(&self, seconds: f64) -> bool {
-        let deadline = Instant::now() + Duration::from_secs_f64(seconds.max(0.0));
+        let clamped = if seconds.is_finite() { seconds.clamp(0.0, 86_400.0) } else { 0.0 };
+        let deadline = Instant::now() + Duration::from_secs_f64(clamped);
         let mut state = self.state();
         while state.state == "running" {
             let now = Instant::now();
@@ -689,13 +691,12 @@ impl McpService {
                 Ok(grainy_service::export::ImageFiles::TooMany(error)) => Ok(Scanned::Error(error)),
                 Ok(grainy_service::export::ImageFiles::Files(files)) => {
                     let platform = grainy_catalog::folders::Platform::native();
-                    let mut seen = Vec::new();
-                    let mut out = Vec::new();
+                    let mut seen = std::collections::HashSet::with_capacity(files.len());
+                    let mut out = Vec::with_capacity(files.len());
                     for file in files {
-                        if seen.contains(&file) {
+                        if !seen.insert(file.clone()) {
                             continue;
                         }
-                        seen.push(file.clone());
                         out.push((file.clone(), platform.path_key(&file), platform.stored_path(&file)));
                     }
                     Ok(Scanned::Files(out))
@@ -834,9 +835,10 @@ impl Import {
         let before = Import::known(host, &stored)?;
         let new: Vec<(String, String)> =
             files.iter().filter(|(_, k, _)| !before.contains_key(k)).map(|(f, k, _)| (f.clone(), k.clone())).collect();
+        let mut seen_keys = std::collections::HashSet::with_capacity(new.len());
         let mut keys: Vec<String> = Vec::new();
         for (_, key) in &new {
-            if !keys.contains(key) {
+            if seen_keys.insert(key.clone()) {
                 keys.push(key.clone());
             }
         }

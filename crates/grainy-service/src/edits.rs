@@ -245,9 +245,13 @@ pub fn edited(settings: &Value, changes: &Changes, info: &Value, ident: i64) -> 
                 result.insert(key.clone(), value.clone());
             }
             "rotation" => {
-                let turns = (value.as_f64().unwrap_or(0.0) / 90.0).floor() as i64;
+                let turns = value.as_f64().filter(|v| v.is_finite()).map(|v| (v / 90.0).floor() as i64).unwrap_or(0);
                 let current = int_or_zero(result.get("rotation").unwrap_or(&Value::Null));
-                let quarter = if changes.sets(key) { turns.rem_euclid(4) } else { (current + turns).rem_euclid(4) };
+                let quarter = if changes.sets(key) {
+                    turns.rem_euclid(4)
+                } else {
+                    (current.rem_euclid(4) + turns.rem_euclid(4)).rem_euclid(4)
+                };
                 if quarter != current {
                     result.insert("rotation".into(), quarter.into());
                     result.insert("crop".into(), Value::Null);
