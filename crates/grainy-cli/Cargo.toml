@@ -17,6 +17,9 @@ grainy-engine = { path = "../grainy-engine" }
 grainy-codecs = { path = "../grainy-codecs" }
 serde_json.workspace = true
 
+[target.'cfg(all(windows, target_env = "msvc"))'.build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 grainy-testkit.workspace = true
 ndarray.workspace = true

@@ -2,14 +2,6 @@
 
 Audit of Grainy RS (`pastorius9/grainy-rs`, checked at v0.5.4 / `768f66b1` on branch `feat/signpath`) against the [SignPath Foundation Terms](https://signpath.org/terms) and [SignPath GitHub Trusted Build System documentation](https://docs.signpath.io/trusted-build-systems/github).
 
-## Blockers
-
-1. **Missing Windows PE `VS_VERSION_INFO` metadata (`ProductName` and `ProductVersion`) on both signed executables — NOT MET (blocker):**
-   The SignPath Foundation Terms require that all signed binaries have metadata attributes set and enforced via SignPath file metadata restrictions (`product-name` set to the project's name and `product-version` set to the same value in each build).
-   - `crates/grainy-app/native/grainy.rc` currently contains only `1 ICON "grainy.ico"` and defines no `VS_VERSION_INFO` block.
-   - `crates/grainy-cli/` currently has no `build.rs` or Windows `.rc` resource file.
-   - Until `VS_VERSION_INFO` (`ProductName = "Grainy RS"`, `ProductVersion = <workspace version>`, `OriginalFilename = "GrainyRS.exe"` / `"grainy-cli.exe"`) is added and compiled into both executables, SignPath will reject signing requests under the required metadata restrictions in `docs/SIGNPATH_ARTIFACT_CONFIGURATION.md`.
-
 ## Requirements matrix
 
 Status legend: **Met**, **Not met**, **Needs owner**.
@@ -30,7 +22,7 @@ Status legend: **Met**, **Not met**, **Needs owner**.
 | Multi-factor authentication (MFA) for all team members | `signpath.org/terms` | **Needs owner** | `pastorius9` must confirm MFA/2FA is enabled on GitHub and enable MFA on their SignPath account once provisioned. |
 | Code signing team roles assigned | `signpath.org/terms` | **Met** | `CODE_SIGNING_POLICY.md` assigns `pastorius9` as committer/reviewer and approver. |
 | Code signing policy on homepage and download/release pages with required wording | `signpath.org/terms` | **Met** (owner check on external site) | `CODE_SIGNING_POLICY.md` includes the exact required sentence, roles, signed artifacts, and verified privacy policy; linked under a **Code signing policy** heading in `README.md` and appended automatically to GitHub release notes by `tools/release/publish_release.py`. If the owner lists `https://pastorius9.github.io/grainy/` as Homepage URL on the application, the owner must also add a **Code signing policy** link/statement to that site (and optionally edit existing published GitHub release notes if SignPath reviews prior releases). |
-| PE file metadata attributes set and enforced in Artifact Configuration | `signpath.org/terms` | **Not met (blocker)** | Neither `GrainyRS.exe` (`crates/grainy-app/native/grainy.rc`) nor `grainy-cli.exe` (`crates/grainy-cli/`) embeds Windows `VS_VERSION_INFO` (`ProductName`, `ProductVersion`, `OriginalFilename`) yet. See **Blockers** above and `docs/SIGNPATH_ARTIFACT_CONFIGURATION.md`. |
+| PE file metadata attributes set and enforced in Artifact Configuration | `signpath.org/terms` | **Met in build; needs owner activation** | The Windows package checks both executables. Apply the matching restrictions in `docs/SIGNPATH_ARTIFACT_CONFIGURATION.md` when activating signing. |
 | Automated builds from source on GitHub-hosted runners | `docs.signpath.io/trusted-build-systems/github` | **Met** | `.github/workflows/build.yml` runs on GitHub-hosted `windows-2022` runners, uploads unsigned executables via `actions/upload-artifact@v4`, pins `signpath/github-action-submit-signing-request` to full SHA `a2c5b60d9c75f073142b653c354b632eedce097b` (`v3.2`), and skips `Swatinem/rust-cache` on signed builds so every signed binary builds cleanly from source. |
 | Manual approval for every release signing request | `signpath.org/terms` | **Needs owner** | Configured in the SignPath `release-signing` policy (`Use approval process`, required by SignPath OSS). CI waits up to 3,600 seconds (`wait-for-completion-timeout-in-seconds`) for approval. |
 | SignPath GitHub App & Origin Verification configuration | `docs.signpath.io/trusted-build-systems/github` | **Needs owner** | Owner must install the SignPath GitHub App (`https://github.com/apps/signpath`), link the `GitHub.com` Trusted Build System in SignPath, and verify branch/tag origin verification settings for `refs/tags/v*` (or release branches). |

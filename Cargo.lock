@@ -1699,6 +1699,7 @@ dependencies = [
 name = "grainy-cli"
 version = "0.5.4"
 dependencies = [
+ "cc",
  "flate2",
  "grainy-codecs",
  "grainy-core",

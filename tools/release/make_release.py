@@ -116,6 +116,21 @@ def find_vcomp(explicit):
     return path, found[path]
 
 
+def check_windows_versions(archive: Path, version: str, stage: Path):
+    """Inspect the exact two PE files selected for distribution, including signed builds."""
+    with zipfile.ZipFile(archive) as package:
+        for name in ('GrainyRS.exe', 'grainy-cli.exe'):
+            path = package.extract(f'{FOLDER}/{name}', stage)
+            script = (
+                "$v = [Diagnostics.FileVersionInfo]::GetVersionInfo($env:GRAINY_CHECK_EXE); "
+                "if ($v.ProductName -cne 'Grainy RS' -or $v.ProductVersion -cne $env:GRAINY_CHECK_VERSION "
+                "-or $v.OriginalFilename -cne [IO.Path]::GetFileName($env:GRAINY_CHECK_EXE)) "
+                "{ throw \"Unexpected version info in $env:GRAINY_CHECK_EXE ($($v.ProductName) $($v.ProductVersion))\" }"
+            )
+            subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                           env=os.environ | {'GRAINY_CHECK_EXE': path, 'GRAINY_CHECK_VERSION': version}, check=True)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--skip-build', action='store_true', help='use the existing release executables')
@@ -183,6 +198,7 @@ def main(argv=None) -> int:
                 info.compress_type = zipfile.ZIP_DEFLATED
                 info.external_attr = 0o644 << 16
                 archive.writestr(info, sources[name].read_bytes(), compresslevel=9)
+        check_windows_versions(partial, version, stage)
         os.replace(partial, target)
 
     with zipfile.ZipFile(target) as archive:

@@ -2,26 +2,18 @@
 
 SignPath does not automatically load artifact configurations from this Git repository. Instead, the project administrator configures the XML in the SignPath web interface (**Project → Artifact Configurations → Edit XML**) so that signing rules live on the SignPath control plane independently of repository commits.
 
-## Prerequisite: Windows PE version metadata (blocker before activation)
+## Windows PE version metadata
 
-The [SignPath Foundation Terms](https://signpath.org/terms) require that all signed binaries carry PE version metadata enforced via file metadata restrictions:
-
-- `ProductName` set to the project name (`Grainy RS`)
-- `ProductVersion` set to the same version across all signed binaries in a build (matching `[workspace.package] version` in `Cargo.toml`)
-
-**Current status in this repository:**
-
-- `crates/grainy-app/native/grainy.rc` currently embeds only the application icon (`1 ICON "grainy.ico"`) and does **not** include a `VS_VERSION_INFO` resource.
-- `crates/grainy-cli/` currently has no `build.rs` or Windows `.rc` resource file.
-
-Before enabling SignPath signing with the XML below, add Windows `VS_VERSION_INFO` resources to both `grainy-app` (`GrainyRS.exe`) and `grainy-cli` (`grainy-cli.exe`) with:
+The MSVC build embeds these version fields in both Windows executables. Packaging checks the product name, product version and original filename in each ZIP member against the [SignPath Foundation metadata restrictions](https://signpath.org/terms).
 
 | PE VersionInfo attribute | `GrainyRS.exe` | `grainy-cli.exe` |
 |---|---|---|
 | `ProductName` | `Grainy RS` | `Grainy RS` |
-| `ProductVersion` | `<workspace version>` (e.g. `0.5.4`) | `<workspace version>` (e.g. `0.5.4`) |
-| `FileVersion` | `<workspace version>.0` (e.g. `0.5.4.0`) | `<workspace version>.0` (e.g. `0.5.4.0`) |
+| `ProductVersion` | `<workspace version>` (e.g. `0.6.0`) | `<workspace version>` (e.g. `0.6.0`) |
+| `FileVersion` | `<workspace version>.0` (e.g. `0.6.0.0`) | `<workspace version>.0` (e.g. `0.6.0.0`) |
 | `OriginalFilename` | `GrainyRS.exe` | `grainy-cli.exe` |
+
+Both files also carry a program-specific description and the copyright line from LICENSE.
 
 ## Artifact configuration XML (paste into SignPath)
 
