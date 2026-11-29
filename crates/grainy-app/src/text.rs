@@ -5,7 +5,9 @@
 use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
-pub const ENGLISH: [(&str, &str); 116] = [
+pub const ENGLISH: [(&str, &str); 118] = [
+    ("입력", "Input"),
+    ("출력", "Output"),
     ("이 단계에서 스냅샷 만들기", "Create snapshot from this step"),
     ("보정 기록 지우기", "Clear history"),
     ("Grainy RS {0}의 달라진 점", "What's new in Grainy RS {0}"),
