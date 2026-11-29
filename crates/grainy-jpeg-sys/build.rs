@@ -22,7 +22,6 @@ fn assemble_encoder(jpg: &Path, out: &Path) -> Vec<PathBuf> {
             .map(OsString::from)
     });
     let Some(assembler) = assembler else {
-        println!("cargo:warning=Using scalar JPEG encoder. Install NASM or set GRAINY_JPEG_ASSEMBLER for faster Windows x64 exports.");
         return vec![];
     };
     let nasm = jpg.join("simd/nasm");
@@ -77,12 +76,21 @@ fn main() {
         build.flag("-fno-fast-math").flag("-ffp-contract=off");
     }
     let assembly = assemble_encoder(&jpg, &out);
-    let accelerated = !assembly.is_empty();
+    let use_intrinsics = assembly.is_empty() && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64");
+    let accelerated = !assembly.is_empty() || use_intrinsics;
     if accelerated {
         let mut encoder = build.clone();
-        encoder.flag(format!("/FI{}", root.join("src/encoder_sse2.h").display()));
+        let sse2_hdr = root.join("src/encoder_sse2.h");
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            encoder.flag(format!("/FI{}", sse2_hdr.display()));
+        } else {
+            encoder.flag("-include").flag(sse2_hdr.to_str().expect("sse2 header path"));
+        }
         encoder.files(SIMD_ENCODER.iter().map(|name| jpg.join(format!("{name}.c"))));
         encoder.file("src/encoder_sse2.c");
+        if use_intrinsics {
+            encoder.file("src/encoder_sse2_intrinsics.c");
+        }
         build.objects(encoder.compile_intermediates()).objects(assembly);
     }
     for name in "jcicc jdicc jcapimin jcapistd jccoefct jccolor jcdctmgr jchuff jcinit jcmainct jcmarker jcmaster jcomapi jcparam jcphuff jcprepct jcsample jctrans jdapimin jdapistd jdatadst jdatasrc jdcoefct jdcolor jddctmgr jdhuff jdinput jdmainct jdmarker jdmaster jdmerge jdphuff jdpostct jdsample jdtrans jerror jfdctflt jfdctfst jfdctint jidctflt jidctfst jidctint jidctred jquant1 jquant2 jutils jmemmgr jmemnobs jaricom jcarith jdarith jsimd_none".split_whitespace() {

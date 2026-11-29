@@ -157,8 +157,12 @@ int grainy_jpeg_encode(const unsigned char *pixels, unsigned int width, unsigned
     if (exif_len) jpeg_write_marker(&ctx->info, JPEG_APP0 + 1, exif, (unsigned int)exif_len);
     if (icc_len) jpeg_write_icc_profile(&ctx->info, icc, (unsigned int)icc_len);
     while (ctx->info.next_scanline < ctx->info.image_height) {
-        JSAMPROW row = (JSAMPROW)(pixels + (size_t)ctx->info.next_scanline * stride);
-        jpeg_write_scanlines(&ctx->info, &row, 1);
+        JSAMPROW rows[8];
+        unsigned int rem = ctx->info.image_height - ctx->info.next_scanline;
+        unsigned int n = rem < 8 ? rem : 8;
+        for (i = 0; i < n; ++i)
+            rows[i] = (JSAMPROW)(pixels + (size_t)(ctx->info.next_scanline + i) * stride);
+        jpeg_write_scanlines(&ctx->info, rows, n);
     }
     jpeg_finish_compress(&ctx->info);
     jpeg_destroy_compress(&ctx->info);
