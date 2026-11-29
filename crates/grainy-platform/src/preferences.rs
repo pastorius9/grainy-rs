@@ -3,8 +3,9 @@
 //! The file is `settings.json` in `local_data('Grainy')`, written as Python's `json.dump(..., ensure_ascii=False,
 //! indent=2)` through a temporary file in the same folder that is flushed, synced and renamed over the old one.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use grainy_i18n::Language;
 
@@ -34,12 +35,49 @@ pub struct Preferences {
     pub values: Object,
 }
 
+const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
+
 fn read_object(path: &Path) -> Option<Object> {
-    let text = String::from_utf8(std::fs::read(path).ok()?).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SETTINGS_BYTES as u64 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > MAX_SETTINGS_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
     match Value::parse(&text) {
         Ok(Value::Object(object)) => Some(object),
         _ => None,
     }
+}
+
+fn has_non_finite(value: &Value, depth: usize) -> bool {
+    if depth > 128 {
+        return true;
+    }
+    match value {
+        Value::Float(f) => !f.is_finite(),
+        Value::List(items) => items.iter().any(|v| has_non_finite(v, depth + 1)),
+        Value::Object(map) => map.iter().any(|(_, v)| has_non_finite(v, depth + 1)),
+        _ => false,
+    }
+}
+
+fn rename_with_retry(source: &Path, target: &Path) -> std::io::Result<()> {
+    for attempt in 0..10 {
+        match std::fs::rename(source, target) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < 9
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(32 | 33))) =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("loop returns on final attempt")
 }
 
 fn replace_file(temporary: &Path, path: &Path, text: &str) -> std::io::Result<()> {
@@ -54,7 +92,7 @@ fn replace_file(temporary: &Path, path: &Path, text: &str) -> std::io::Result<()
         output.flush()?;
         output.sync_all()?;
         drop(output);
-        std::fs::rename(temporary, path)
+        rename_with_retry(temporary, path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(temporary);
@@ -108,16 +146,32 @@ impl Preferences {
     pub fn save(&mut self, key: &str, value: Value) -> std::io::Result<()> {
         let mut updated = self.stored();
         updated.insert(key, value);
+        let root = Value::Object(updated.clone());
+        if has_non_finite(&root, 0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "settings contain non-finite float or excessive nesting",
+            ));
+        }
         let folder = self.path.parent().map(Path::to_path_buf).unwrap_or_default();
         if !folder.as_os_str().is_empty() {
             std::fs::create_dir_all(&folder)?;
         }
-        let temporary = folder.join(format!("tmp{}.tmp", &crate::util::unique_hex()[..8]));
         // The oracle writes in text mode: line ends become the system's (CRLF on Windows).
-        let text = Value::Object(updated.clone()).dump(Some(2), false).replace('\n', LINE_END);
-        replace_file(&temporary, &self.path, &text)?;
-        self.values = updated;
-        Ok(())
+        let text = root.dump(Some(2), false).replace('\n', LINE_END);
+        let mut last_err = None;
+        for _ in 0..8 {
+            let temporary = folder.join(format!("tmp{}.tmp", crate::util::unique_hex()));
+            match replace_file(&temporary, &self.path, &text) {
+                Ok(()) => {
+                    self.values = updated;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("could not allocate temporary settings file")))
     }
 }
 
@@ -139,6 +193,27 @@ mod tests {
         );
         assert_eq!(std::fs::read(&temporary).unwrap(), b"another writer's data");
         assert_eq!(std::fs::read(&settings).unwrap(), b"old settings");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn non_finite_float_save_refuses_to_corrupt_settings_and_oversized_file_is_bounded() {
+        let root = std::env::temp_dir().join(format!("grainy-preferences-robust-{}", crate::util::unique_hex()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("settings.json");
+        let mut prefs = Preferences::new(&path);
+        prefs.save("language", Value::from("en")).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(prefs.save("bad", Value::Float(f64::NAN)).is_err());
+        assert!(prefs.save("bad", Value::Float(f64::INFINITY)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let reloaded = Preferences::new(&path);
+        assert_eq!(reloaded.values.get("language"), Some(&Value::from("en")));
+
+        let huge = root.join("huge.json");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(32 * 1024 * 1024).unwrap();
+        assert!(Preferences::new(&huge).values.is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

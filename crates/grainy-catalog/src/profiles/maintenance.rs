@@ -153,7 +153,7 @@ pub fn read_asset(db: &Connection, sha: &str) -> Result<String> {
 }
 
 fn walk(value: &Value, transform: super::ProfileTransform<'_, Error>) -> Result<Value> {
-    super::map_profiles(value, transform)
+    super::map_profiles_bounded(value, transform, 128, || Error::value("카메라 프로파일 JSON 중첩이 너무 깊습니다."))
 }
 
 /// `ProfileCodec.expand`: references replaced by the stored bytes (base64 under `data`).
@@ -176,7 +176,7 @@ pub fn expand(db: &Connection, value: &Value) -> Result<Value> {
 /// `ProfileCodec.loads`: parse stored JSON and expand references.
 pub fn loads(db: &Connection, text: &str) -> Result<Value> {
     let value: Value = serde_json::from_str(text)?;
-    if text.contains(REF) {
+    if text.contains(REF) || text.contains("\\u") {
         expand(db, &value)
     } else {
         Ok(value)

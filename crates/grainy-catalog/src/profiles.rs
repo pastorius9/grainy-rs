@@ -43,46 +43,51 @@ fn asset(db: &Connection, sha: &str) -> Result<Vec<u8>> {
     Ok(data)
 }
 fn walk(db: &Connection, value: &Value, pack: bool, internal: bool, policy: FieldPolicy) -> Result<Value> {
-    map_profiles(value, &mut |record| {
-        let v = &Value::Object(record.clone());
-        let mut p = record.clone();
-        if p.contains_key("data_ref") {
-            let sha = digest(&v["sha256"], policy)?;
-            if v["data_ref"] != sha || p.contains_key("data") {
-                return Err(invalid("invalid camera profile reference"));
-            }
-            if pack && !internal {
-                return Err(invalid("external settings must contain profile bytes"));
-            }
-            let data = asset(db, sha)?;
-            if !pack {
-                p.shift_remove("data_ref");
-                p.insert("data".into(), STANDARD.encode(data).into());
-            }
-        } else if pack {
-            let sha = digest(&v["sha256"], policy)?;
-            let encoded = policy.string(&v["data"])?;
-            if encoded.len() > MAX.div_ceil(3) * 4 {
-                return Err(invalid("camera profile too large"));
-            }
-            let data = STANDARD.decode(encoded).map_err(|_| invalid("invalid profile base64"))?;
-            if data.is_empty() || data.len() > MAX || hash(&data) != sha || STANDARD.encode(&data) != encoded {
-                return Err(invalid("camera profile checksum or encoding mismatch"));
-            }
-            let exists: bool =
-                db.query_row("SELECT EXISTS(SELECT 1 FROM profile_assets WHERE sha256=?)", [sha], |r| r.get(0))?;
-            if exists {
-                if asset(db, sha)? != data {
-                    return Err(invalid("existing profile is corrupt"));
+    map_profiles_bounded(
+        value,
+        &mut |record| {
+            let v = &Value::Object(record.clone());
+            let mut p = record.clone();
+            if p.contains_key("data_ref") {
+                let sha = digest(&v["sha256"], policy)?;
+                if v["data_ref"] != sha || p.contains_key("data") {
+                    return Err(invalid("invalid camera profile reference"));
                 }
-            } else {
-                db.execute("INSERT INTO profile_assets VALUES(?,?,?)", params![sha, data, data.len() as i64])?;
+                if pack && !internal {
+                    return Err(invalid("external settings must contain profile bytes"));
+                }
+                let data = asset(db, sha)?;
+                if !pack {
+                    p.shift_remove("data_ref");
+                    p.insert("data".into(), STANDARD.encode(data).into());
+                }
+            } else if pack {
+                let sha = digest(&v["sha256"], policy)?;
+                let encoded = policy.string(&v["data"])?;
+                if encoded.len() > MAX.div_ceil(3) * 4 {
+                    return Err(invalid("camera profile too large"));
+                }
+                let data = STANDARD.decode(encoded).map_err(|_| invalid("invalid profile base64"))?;
+                if data.is_empty() || data.len() > MAX || hash(&data) != sha || STANDARD.encode(&data) != encoded {
+                    return Err(invalid("camera profile checksum or encoding mismatch"));
+                }
+                let exists: bool =
+                    db.query_row("SELECT EXISTS(SELECT 1 FROM profile_assets WHERE sha256=?)", [sha], |r| r.get(0))?;
+                if exists {
+                    if asset(db, sha)? != data {
+                        return Err(invalid("existing profile is corrupt"));
+                    }
+                } else {
+                    db.execute("INSERT INTO profile_assets VALUES(?,?,?)", params![sha, data, data.len() as i64])?;
+                }
+                p.shift_remove("data");
+                p.insert("data_ref".into(), sha.into());
             }
-            p.shift_remove("data");
-            p.insert("data_ref".into(), sha.into());
-        }
-        Ok(p)
-    })
+            Ok(p)
+        },
+        128,
+        || invalid("JSON nesting too deep"),
+    )
 }
 /// Port of luma/profile_store.py ProfileCodec.pack.
 pub fn pack(db: &Connection, v: &Value, internal: bool) -> Result<Value> {
@@ -95,7 +100,7 @@ pub fn dumps(db: &Connection, v: &Value) -> Result<String> {
 /// Port of luma/profile_store.py ProfileCodec.loads.
 pub fn loads(db: &Connection, s: &str) -> Result<Value> {
     let v = serde_json::from_str(s)?;
-    if s.contains("data_ref") {
+    if s.contains("data_ref") || s.contains("\\u") {
         walk(db, &v, false, false, FieldPolicy::Catalog)
     } else {
         Ok(v)
@@ -105,25 +110,75 @@ pub fn loads(db: &Connection, s: &str) -> Result<Value> {
 /// ProfileCodec's per-record transformation, retaining the caller's error type.
 pub type ProfileTransform<'a, E> = &'a mut dyn FnMut(&Map<String, Value>) -> std::result::Result<Map<String, Value>, E>;
 
+pub(crate) fn map_profiles_bounded<E>(
+    value: &Value,
+    transform: ProfileTransform<'_, E>,
+    max_depth: usize,
+    on_depth: impl Fn() -> E + Copy,
+) -> std::result::Result<Value, E> {
+    fn step<E>(
+        value: &Value,
+        transform: ProfileTransform<'_, E>,
+        depth: usize,
+        max_depth: usize,
+        on_depth: &dyn Fn() -> E,
+    ) -> std::result::Result<Value, E> {
+        if depth > max_depth {
+            return Err(on_depth());
+        }
+        match value {
+            Value::Array(items) => Ok(Value::Array(
+                items
+                    .iter()
+                    .map(|v| step(v, transform, depth + 1, max_depth, on_depth))
+                    .collect::<std::result::Result<_, E>>()?,
+            )),
+            Value::Object(map) => {
+                let mut out = Map::new();
+                for (key, item) in map {
+                    let new = match item {
+                        Value::Object(record) if key == "dcp_profile" => Value::Object(transform(record)?),
+                        other => step(other, transform, depth + 1, max_depth, on_depth)?,
+                    };
+                    out.insert(key.clone(), new);
+                }
+                Ok(Value::Object(out))
+            }
+            other => Ok(other.clone()),
+        }
+    }
+    step(value, transform, 0, max_depth, &on_depth)
+}
+
 /// Port of profile_store recursive profile traversal, preserving dictionary order.
 pub fn map_profiles<E>(value: &Value, transform: ProfileTransform<'_, E>) -> std::result::Result<Value, E> {
-    match value {
-        Value::Array(items) => {
-            Ok(Value::Array(items.iter().map(|v| map_profiles(v, transform)).collect::<std::result::Result<_, E>>()?))
+    fn step<E>(
+        value: &Value,
+        transform: ProfileTransform<'_, E>,
+        depth: usize,
+    ) -> std::result::Result<Value, E> {
+        if depth > 128 {
+            return Ok(value.clone());
         }
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (key, item) in map {
-                let new = match item {
-                    Value::Object(record) if key == "dcp_profile" => Value::Object(transform(record)?),
-                    other => map_profiles(other, transform)?,
-                };
-                out.insert(key.clone(), new);
+        match value {
+            Value::Array(items) => Ok(Value::Array(
+                items.iter().map(|v| step(v, transform, depth + 1)).collect::<std::result::Result<_, E>>()?,
+            )),
+            Value::Object(map) => {
+                let mut out = Map::new();
+                for (key, item) in map {
+                    let new = match item {
+                        Value::Object(record) if key == "dcp_profile" => Value::Object(transform(record)?),
+                        other => step(other, transform, depth + 1)?,
+                    };
+                    out.insert(key.clone(), new);
+                }
+                Ok(Value::Object(out))
             }
-            Ok(Value::Object(out))
+            other => Ok(other.clone()),
         }
-        other => Ok(other.clone()),
     }
+    step(value, transform, 0)
 }
 
 /// Port of luma/profile_store.py ProfileCodec.expand for ordinary catalog readers.
@@ -140,7 +195,7 @@ pub fn pack_with_policy(db: &Connection, v: &Value, internal: bool, policy: Fiel
 /// Port of ProfileCodec.loads, retaining the caller's malformed-field policy.
 pub fn loads_with_policy(db: &Connection, s: &str, policy: FieldPolicy) -> Result<Value> {
     let v = serde_json::from_str(s)?;
-    if s.contains("data_ref") {
+    if s.contains("data_ref") || s.contains("\\u") {
         walk(db, &v, false, false, policy)
     } else {
         Ok(v)
