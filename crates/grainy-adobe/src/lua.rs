@@ -252,8 +252,16 @@ fn from_hex(token: &[char]) -> Option<f64> {
     }
     if i < token.len() && (token[i] == 'p' || token[i] == 'P') {
         let text: String = token[i + 1..].iter().collect();
-        let e: i64 = text.parse().unwrap_or(0);
-        exponent += e.clamp(-100_000, 100_000);
+        let e: i64 = match text.parse::<i64>() {
+            Ok(e) => e,
+            Err(_) => {
+                if mantissa == 0 || text.starts_with('-') {
+                    return Some(if negative { -0.0 } else { 0.0 });
+                }
+                return None;
+            }
+        };
+        exponent = exponent.saturating_add(e.clamp(-100_000, 100_000));
     }
     let mut value = mantissa as f64;
     let mut e = exponent;
@@ -316,22 +324,28 @@ impl Parser {
             return self.fail();
         };
         let start = self.position + equals + 2;
-        let mut closer: Vec<char> = vec![']'];
-        closer.extend(std::iter::repeat_n('=', equals));
-        closer.push(']');
+        let len = self.text.len();
         let mut end = None;
         let mut p = start;
-        while p + closer.len() <= self.text.len() {
-            if self.text[p..p + closer.len()] == closer[..] {
-                end = Some(p);
-                break;
+        while p < len {
+            if self.text[p] == ']' {
+                let mut q = p + 1;
+                while q < len && self.text[q] == '=' {
+                    q += 1;
+                }
+                if q - (p + 1) == equals && self.at(q) == Some(']') {
+                    end = Some(p);
+                    break;
+                }
+                p = q;
+            } else {
+                p += 1;
             }
-            p += 1;
         }
         let Some(end) = end else {
             return self.fail();
         };
-        self.position = end + closer.len();
+        self.position = end + equals + 2;
         let raw: String = self.text[start..end].iter().collect();
         let value = raw.replace("\r\n", "\n").replace('\r', "\n");
         Ok(match value.strip_prefix('\n') {
