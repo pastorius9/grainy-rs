@@ -9,6 +9,9 @@ pub(crate) use grainy_core::numpy::mean_f32;
 
 /// `ndarray.std()` of a float32 array.
 pub fn std_f32(a: &[f32]) -> f32 {
+    if a.is_empty() {
+        return f32::NAN;
+    }
     let mean = mean_f32(a);
     let squares: Vec<f32> = a.iter().map(|v| (*v - mean) * (*v - mean)).collect();
     (sum_f32(&squares) / a.len() as f32).sqrt()
@@ -16,8 +19,11 @@ pub fn std_f32(a: &[f32]) -> f32 {
 
 /// `np.quantile(a, q)` of a float32 array (linear method), as float32.
 pub fn quantile_f32(a: &[f32], q: f64) -> f32 {
+    if a.is_empty() || !q.is_finite() {
+        return f32::NAN;
+    }
     let mut sorted: Vec<f32> = a.to_vec();
-    sorted.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(f32::total_cmp);
     let n = sorted.len();
     let virtual_index = (n as f64 - 1.0) * q;
     let previous = virtual_index.floor();
@@ -27,7 +33,8 @@ pub fn quantile_f32(a: &[f32], q: f64) -> f32 {
     } else if virtual_index <= 0.0 {
         (0, 0)
     } else {
-        (previous as usize, previous as usize + 1)
+        let p = (previous as usize).min(n - 1);
+        (p, (p + 1).min(n - 1))
     };
     let (x, y) = (f64::from(sorted[p]), f64::from(sorted[nx]));
     let diff = y - x;

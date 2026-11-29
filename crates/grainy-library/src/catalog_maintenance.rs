@@ -59,7 +59,7 @@ pub struct Progress {
 fn size(db: &Connection) -> Result<u64> {
     let pages: i64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
     let page: i64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
-    Ok((pages * page).max(0) as u64)
+    Ok((pages.max(0) as u64).saturating_mul(page.max(0) as u64))
 }
 
 fn random_hex8() -> String {
@@ -80,6 +80,7 @@ pub fn optimize_with(
     progress: &mut dyn FnMut(Progress),
     batch_size: usize,
 ) -> Result<Report> {
+    let batch_size = batch_size.max(1);
     let cancel = cancel.cloned().unwrap_or_default();
     let mut report = Report::default();
     let db = Connection::open(directory.join("catalog.sqlite"))?;
@@ -150,19 +151,28 @@ fn run(
         let mut output = Connection::open(&partial)?;
         {
             let backup = Backup::new(db, &mut output)?;
+            let mut busy_since: Option<std::time::Instant> = None;
             loop {
                 let step = backup.step(128)?;
                 check()?;
                 match step {
                     StepResult::Done => break,
-                    StepResult::More => {}
-                    _ => std::thread::sleep(Duration::from_millis(50)),
+                    StepResult::More => busy_since = None,
+                    _ => {
+                        if busy_since.get_or_insert_with(std::time::Instant::now).elapsed() > Duration::from_secs(10) {
+                            return Err(Error::value("카탈로그가 사용 중이어서 안전 백업을 만들 수 없습니다."));
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
         }
-        drop(output);
+        output.close().map_err(|(_, e)| Error::Sql(e))?;
+        if let Ok(file) = std::fs::File::open(&partial) {
+            let _ = file.sync_all();
+        }
         check()?;
-        std::fs::rename(&partial, &target)?;
+        grainy_platform::rename_new(&partial, &target)?;
         Ok(())
     })();
     // Only this job's incomplete backup; never touch prior backups.

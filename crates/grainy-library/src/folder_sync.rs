@@ -79,14 +79,16 @@ pub fn new_files(
     now: f64,
     removed: &[String],
 ) -> Vec<String> {
+    const MAX_DIR_DEPTH: usize = 128;
     let removed: HashSet<String> = removed.iter().map(|p| platform.path_key(p)).collect();
     let mut found: Vec<(String, (f64, String))> = Vec::new();
+    let mut seen_found: HashSet<String> = HashSet::new();
     for root in roots {
         if !std::path::Path::new(root).is_dir() {
             continue;
         }
-        let mut stack = vec![root.clone()];
-        while let Some(folder) = stack.pop() {
+        let mut stack = vec![(root.clone(), 0usize)];
+        while let Some((folder, depth)) = stack.pop() {
             if cancel.is_some_and(Cancel::is_set) {
                 return Vec::new();
             }
@@ -119,7 +121,7 @@ pub fn new_files(
                     continue;
                 }
                 let key = platform.path_key(&resolve(platform, &path));
-                if known.contains(&key) || found.iter().any(|(k, _)| *k == key) {
+                if known.contains(&key) || seen_found.contains(&key) {
                     continue;
                 }
                 let Ok(meta) = std::fs::metadata(&path) else { continue };
@@ -127,15 +129,18 @@ pub fn new_files(
                 if now - mtime < settle || skipped.get(&key) == Some(&(mtime, meta.len())) {
                     continue;
                 }
+                seen_found.insert(key.clone());
                 found.push((key, (mtime, path)));
             }
-            for name in below.into_iter().rev() {
-                stack.push(join(&name));
+            if depth < MAX_DIR_DEPTH {
+                for name in below.into_iter().rev() {
+                    stack.push((join(&name), depth + 1));
+                }
             }
         }
     }
     let mut values: Vec<(f64, String)> = found.into_iter().map(|(_, v)| v).collect();
-    values.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+    values.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     values.into_iter().map(|(_, path)| path).collect()
 }
 
@@ -295,8 +300,14 @@ impl FolderSync {
         }
         if let Some(mut next) = self.interval_next {
             if now >= next {
-                while next <= now {
-                    next += INTERVAL_MS as f64 / 1000.0;
+                let step = INTERVAL_MS as f64 / 1000.0;
+                if now.is_finite() {
+                    let steps = ((now - next) / step).floor() + 1.0;
+                    if steps.is_finite() && steps > 0.0 {
+                        next += steps * step;
+                    } else {
+                        next = now + step;
+                    }
                 }
                 self.interval_next = Some(next);
                 due = true;

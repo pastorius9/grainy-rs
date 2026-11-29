@@ -12,7 +12,7 @@ use grainy_catalog::folders::Platform;
 use grainy_catalog::rusqlite::{params, Connection, OpenFlags};
 use grainy_catalog::Catalog;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Supported photo suffixes shared with the RAW engine and file chooser.
@@ -38,6 +38,7 @@ pub fn digest(path: &Path) -> Result<String> {
 /// whose files are present and byte-identical. A path that differs only in case counts once.
 pub fn duplicate_groups(platform: Platform, photos: &[Value]) -> Result<Vec<Vec<Value>>> {
     let mut sizes: Vec<(u64, Vec<&Value>)> = Vec::new();
+    let mut size_index: HashMap<u64, usize> = HashMap::new();
     let mut seen = HashSet::new();
     for p in photos {
         let path = norm_str(platform, str_field(p, "path"));
@@ -47,9 +48,11 @@ pub fn duplicate_groups(platform: Platform, photos: &[Value]) -> Result<Vec<Vec<
         }
         seen.insert(key);
         let size = std::fs::metadata(&path).map_err(|e| Error::os(&e, Path::new(&path), false))?.len();
-        match sizes.iter_mut().find(|(s, _)| *s == size) {
-            Some((_, list)) => list.push(p),
-            None => sizes.push((size, vec![p])),
+        if let Some(&idx) = size_index.get(&size) {
+            sizes[idx].1.push(p);
+        } else {
+            size_index.insert(size, sizes.len());
+            sizes.push((size, vec![p]));
         }
     }
     let mut groups = Vec::new();
@@ -58,11 +61,14 @@ pub fn duplicate_groups(platform: Platform, photos: &[Value]) -> Result<Vec<Vec<
             continue;
         }
         let mut hashes: Vec<(String, Vec<&Value>)> = Vec::new();
+        let mut hash_index: HashMap<String, usize> = HashMap::new();
         for p in candidates {
             let hash = digest(Path::new(str_field(p, "path")))?;
-            match hashes.iter_mut().find(|(h, _)| *h == hash) {
-                Some((_, list)) => list.push(p),
-                None => hashes.push((hash, vec![p])),
+            if let Some(&idx) = hash_index.get(&hash) {
+                hashes[idx].1.push(p);
+            } else {
+                hash_index.insert(hash.clone(), hashes.len());
+                hashes.push((hash, vec![p]));
             }
         }
         groups.extend(
@@ -87,7 +93,7 @@ pub fn move_files(catalog: &Catalog, mapping: &[(String, String)]) -> Result<usi
         if !Path::new(&src).is_file() {
             return Err(Error::value(format!("원본이 없습니다: {}", name(p, &src))));
         }
-        if Path::new(&dst).exists() || targets.contains(&casefold(&dst)) {
+        if std::fs::symlink_metadata(&dst).is_ok() || targets.contains(&casefold(&dst)) {
             return Err(Error::value(format!("대상 파일이 이미 있습니다: {}", name(p, &dst))));
         }
         if !Path::new(&parent(p, &dst)).is_dir() {
@@ -119,10 +125,16 @@ pub fn move_files(catalog: &Catalog, mapping: &[(String, String)]) -> Result<usi
         Ok(())
     })();
     if let Err(error) = outcome {
+        let mut rollback_failures = Vec::new();
         for (src, dst) in completed.iter().rev() {
-            if Path::new(dst).exists() && !Path::new(src).exists() {
-                let _ = move_file(Path::new(dst), Path::new(src));
+            if std::fs::symlink_metadata(dst).is_ok() && std::fs::symlink_metadata(src).is_err() {
+                if let Err(rollback_err) = move_file(Path::new(dst), Path::new(src)) {
+                    rollback_failures.push(format!("{dst} -> {src}: {rollback_err}"));
+                }
             }
+        }
+        if !rollback_failures.is_empty() {
+            return Err(Error::value(format!("{error} (복구 실패: {})", rollback_failures.join("; "))));
         }
         return Err(error);
     }
@@ -139,10 +151,13 @@ pub fn relink(catalog: &Catalog, photo_id: i64, new_path: &str) -> Result<()> {
     }
     let photo = catalog.photo(photo_id)?.ok_or_else(|| Error::Type("'NoneType' object is not subscriptable".into()))?;
     let old = str_field(&photo, "path").to_owned();
-    catalog
-        .connection()
-        .execute("UPDATE photos SET path=? WHERE path=? COLLATE NOCASE", params![p.stored_path(&path), old])?;
-    catalog.register_folder(&parent(p, &path), false)?;
+    crate::tx(catalog, || {
+        catalog
+            .connection()
+            .execute("UPDATE photos SET path=? WHERE path=? COLLATE NOCASE", params![p.stored_path(&path), old])?;
+        catalog.register_folder(&parent(p, &path), false)?;
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -158,7 +173,7 @@ pub fn move_folder(catalog: &Catalog, source: &str, destination: &str) -> Result
     if !Path::new(&src).is_dir() || is_root(p, &src) {
         return Err(Error::value("사진 폴더를 선택해 주세요."));
     }
-    if Path::new(&dst).exists() || same(p, &dst, &src) || is_parent_of(p, &src, &dst) {
+    if std::fs::symlink_metadata(&dst).is_ok() || same(p, &dst, &src) || is_parent_of(p, &src, &dst) {
         return Err(Error::value("폴더 안쪽이나 기존 폴더로 이동할 수 없습니다."));
     }
     let mut photos: Vec<(String, i64)> = Vec::new();
@@ -195,7 +210,9 @@ pub fn move_folder(catalog: &Catalog, source: &str, destination: &str) -> Result
         Ok(())
     });
     if let Err(error) = outcome {
-        let _ = move_dir(Path::new(&dst), Path::new(&src));
+        if let Err(rollback_err) = move_dir(Path::new(&dst), Path::new(&src)) {
+            return Err(Error::value(format!("{error} (원래 폴더 복구 실패: {rollback_err})")));
+        }
         return Err(error);
     }
     Ok(())
@@ -223,6 +240,7 @@ pub fn restore_backup_at(catalog: &Catalog, path: &Path, stamp: &str) -> Result<
     }
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let db = Connection::open_with_flags(&source, flags)?;
+    db.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")?;
     db.execute_batch("BEGIN")?;
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if integrity != "ok" {
@@ -237,7 +255,14 @@ pub fn restore_backup_at(catalog: &Catalog, path: &Path, stamp: &str) -> Result<
         return Err(Error::value("Luma 카탈로그 백업이 아닙니다."));
     }
     profiles::verify_references(&db, &mut || Ok(()))?;
-    catalog.backup(catalog.directory().join("backups").join(format!("before-restore-{stamp}.sqlite")))?;
+    let backups_dir = catalog.directory().join("backups");
+    let mut safety = backups_dir.join(format!("before-restore-{stamp}.sqlite"));
+    let mut suffix = 1u32;
+    while std::fs::symlink_metadata(&safety).is_ok() {
+        safety = backups_dir.join(format!("before-restore-{stamp}-{suffix}.sqlite"));
+        suffix = suffix.checked_add(1).ok_or_else(|| Error::value("안전 백업 파일 이름을 만들 수 없습니다."))?;
+    }
+    catalog.backup(safety)?;
     catalog.restore_from(&db)?;
     Ok(())
 }
