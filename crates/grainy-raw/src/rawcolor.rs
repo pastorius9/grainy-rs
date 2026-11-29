@@ -485,6 +485,7 @@ pub fn reduce_false_color(rgb: &Image) -> Result<Image> {
     }
     let input = rgb.as_standard_layout();
     let input = input.as_slice().ok_or_else(|| invalid("noncontiguous RGB"))?;
+    let use_avx2 = crate::sys::has_avx2();
     let rows = (grainy_core::parallel::TILE_PIXELS / w).max(1);
     let mut out = vec![0.; rgb.len()];
     out.par_chunks_mut(rows * w * 3).enumerate().for_each(|(band, output)| {
@@ -492,55 +493,45 @@ pub fn reduce_false_color(rgb: &Image) -> Result<Image> {
         let stop = first + output.len() / (w * 3);
         let top = first.saturating_sub(1);
         let bottom = (stop + 1).min(h);
-        // Compute each R-G/B-G difference once per tile, including its one-row halo.
-        let diff: Vec<[f32; 2]> =
-            input[top * w * 3..bottom * w * 3].as_chunks::<3>().0.iter().map(|p| [p[0] - p[1], p[2] - p[1]]).collect();
-        for (dy, row) in output.chunks_exact_mut(w * 3).enumerate() {
+        let halo_len = (bottom - top) * w;
+        let mut diff_rg = vec![0i32; halo_len];
+        let mut diff_bg = vec![0i32; halo_len];
+        let mut green = vec![0.0_f32; w];
+        for ((p, rg), bg) in input[top * w * 3..bottom * w * 3]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(diff_rg.iter_mut())
+            .zip(diff_bg.iter_mut())
+        {
+            *rg = crate::sys::f32_to_sortable(p[0] - p[1]);
+            *bg = crate::sys::f32_to_sortable(p[2] - p[1]);
+        }
+        for (dy, out_row) in output.chunks_exact_mut(w * 3).enumerate() {
             let y = first + dy;
-            let yy = [y.saturating_sub(1), y, (y + 1).min(h - 1)].map(|v| (v - top) * w);
-            for (x, pixel) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                let xx = [x.saturating_sub(1), x, (x + 1).min(w - 1)];
-                let green = input[(y * w + x) * 3 + 1];
-                pixel[1] = green;
-                for (channel, c) in [(0, 0), (2, 1)] {
-                    let values = std::array::from_fn(|i| diff[yy[i / 3] + xx[i % 3]][c]);
-                    pixel[channel] = median9(values) + green;
-                }
+            let src_row = &input[y * w * 3..(y + 1) * w * 3];
+            for (g_slot, p) in green.iter_mut().zip(src_row.as_chunks::<3>().0) {
+                *g_slot = p[1];
             }
+            let y0 = (y.saturating_sub(1) - top) * w;
+            let y1 = (y - top) * w;
+            let y2 = ((y + 1).min(h - 1) - top) * w;
+            crate::sys::false_color_row(
+                [&diff_rg[y0..y0 + w], &diff_rg[y1..y1 + w], &diff_rg[y2..y2 + w]],
+                [&diff_bg[y0..y0 + w], &diff_bg[y1..y1 + w], &diff_bg[y2..y2 + w]],
+                &green,
+                out_row,
+                use_avx2,
+            );
         }
     });
     Image::from_shape_vec((h, w, 3), out).map_err(|e| invalid(e.to_string()))
 }
 
-// Fixed selection network: only the middle value is needed. total_cmp preserves
-// the old sort's ordering of signed zero and overflowed differences as well.
-fn median9(mut p: [f32; 9]) -> f32 {
-    for (a, b) in [
-        (1, 2),
-        (4, 5),
-        (7, 8),
-        (0, 1),
-        (3, 4),
-        (6, 7),
-        (1, 2),
-        (4, 5),
-        (7, 8),
-        (0, 3),
-        (5, 8),
-        (4, 7),
-        (3, 6),
-        (1, 4),
-        (2, 5),
-        (4, 7),
-        (4, 2),
-        (6, 4),
-        (4, 2),
-    ] {
-        if p[a].total_cmp(&p[b]).is_gt() {
-            p.swap(a, b);
-        }
-    }
-    p[4]
+// Branchless selection network over total_cmp-isomorphic i32 keys.
+#[cfg(test)]
+fn median9(p: [f32; 9]) -> f32 {
+    crate::sys::sortable_to_f32(crate::sys::median9_i32(p.map(crate::sys::f32_to_sortable)))
 }
 
 /// Port of rawcolor.decode. Metadata receives raw_info and as-shot temperature/tint.
@@ -582,17 +573,14 @@ pub fn decode(
     }
     let p = default_profile(&info)?;
     let half = max_size.is_some_and(|v| u64::from(m.sizes[2].max(m.sizes[3])) > u64::from(v) * 2);
-    let decoded = raw.postprocess(DecodeMode::Camera, half)?;
-    let timing = grainy_core::timing::Span::new("load.normalize16");
-    let pixels = decoded.mapv(|v| v as f32 / 65535.);
-    drop(timing);
+    let pixels = raw.postprocess_f32(DecodeMode::Camera, half, !half)?;
     let (_, t, tint) = neutral_white(&p, info.neutral, &info)?;
     let meta = metadata.as_object_mut().ok_or_else(|| invalid("metadata must be a JSON object"))?;
     meta.insert("raw_native".into(), true.into());
     meta.insert("raw_info".into(), serde_json::to_value(&info)?);
     meta.insert("raw_as_shot_kelvin".into(), t.round_ties_even().into());
     meta.insert("raw_as_shot_tint".into(), ((tint * 100.).round_ties_even() / 100.).into());
-    CameraSource::new(if half { pixels } else { reduce_false_color(&pixels)? }, info)
+    CameraSource::new(pixels, info)
 }
 
 #[cfg(test)]

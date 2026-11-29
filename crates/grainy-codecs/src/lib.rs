@@ -51,11 +51,19 @@ fn codec(error: impl std::fmt::Display) -> Error {
 }
 
 fn validate(a: &Image) -> Result<()> {
+    use rayon::prelude::*;
     let (h, w, c) = a.dim();
     if h == 0 || w == 0 || !matches!(c, 1..=4) {
         return Err(invalid("empty image or unsupported channel count"));
     }
-    if a.iter().any(|x| !x.is_finite()) {
+    let non_finite = match a.as_slice() {
+        Some(slice) if slice.len() >= grainy_core::parallel::MIN_PIXELS * 3 => {
+            slice.par_chunks(65536).any(|chunk| chunk.iter().any(|x| !x.is_finite()))
+        }
+        Some(slice) => slice.iter().any(|x| !x.is_finite()),
+        None => a.iter().any(|x| !x.is_finite()),
+    };
+    if non_finite {
         return Err(invalid("non-finite pixels"));
     }
     Ok(())

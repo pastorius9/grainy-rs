@@ -3,6 +3,7 @@
 
 use grainy_core::{tone_white, white_balance, Image, Settings};
 use ndarray::{concatenate, Array3, ArrayView3, Axis};
+use rayon::prelude::*;
 use serde_json::Value;
 
 use crate::cv::resize_area;
@@ -341,6 +342,63 @@ pub fn develop_tone(a: &Image, s: &Settings, film: Option<FilmRender<'_>>) -> Re
     let (height, width, _) = a.dim();
     if s.bool("lens_vignette") {
         return pixels_after_local(a.view(), s, local.as_ref(), 0, film);
+    }
+    // Common path (no local tone map, no film look, no custom DRT): fuse linear_prepare,
+    // shoulder/rolloff, sRGB encode, legacy shadows/highlights, and Finish into a single
+    // flat parallel pass writing directly into the output image (no nested Rayon or concat).
+    if local.is_none() && film.is_none() && !mapping::active(s) {
+        let finish = Finish::new(s)?;
+        let exposure = 2f64.powf(s.f64("exposure")) as f32;
+        let gain = white_balance(s);
+        let tv = tone_version(s);
+        let hdr = s.bool("hdr");
+        let v4_mode = tv >= 4.0 && !hdr;
+        let rolloff = (tv >= 2.0 && !hdr && !v4_mode).then(|| rolloff_white(s)).filter(|&w| w > 1.0);
+        let old_sh_hl = !v4_mode && (s.bool("shadows") || s.bool("highlights"));
+        let (sh, hl) = ((s.f64("shadows") / 180.0) as f32, (s.f64("highlights") / 180.0) as f32);
+        let src_std = a.as_standard_layout();
+        if let Some(src_slice) = src_std.as_slice() {
+            let mut out = Array3::<f32>::zeros((height, width, 3));
+            let dst_slice = out.as_slice_mut().expect("contiguous tone output");
+            const CHUNK_PX: usize = 65536;
+            dst_slice.par_chunks_mut(CHUNK_PX * 3).zip(src_slice.par_chunks(CHUNK_PX * 3)).for_each(|(dst_c, src_c)| {
+                for (dst, src) in dst_c.as_chunks_mut::<3>().0.iter_mut().zip(src_c.as_chunks::<3>().0) {
+                    let mut px = [
+                        (src[0] * exposure) * gain[0],
+                        (src[1] * exposure) * gain[1],
+                        (src[2] * exposure) * gain[2],
+                    ];
+                    if v4_mode {
+                        let shouldered = v4::filmic_shoulder_pixel(px);
+                        dst[0] = finish.value(to_srgb_value(shouldered[0]));
+                        dst[1] = finish.value(to_srgb_value(shouldered[1]));
+                        dst[2] = finish.value(to_srgb_value(shouldered[2]));
+                    } else {
+                        if let Some(white) = rolloff {
+                            for v in &mut px {
+                                *v = rolloff_value(*v, white, SHOULDER_KNEE);
+                            }
+                        }
+                        for v in &mut px {
+                            *v = to_srgb_value(*v);
+                        }
+                        if old_sh_hl {
+                            let l = luma(&px);
+                            let low = clip(1.0 - l, 0.0, 1.0).powf(3.0);
+                            let high = clip(l, 0.0, 1.0).powf(3.0);
+                            let add = sh * low * clip(l * 4.0, 0.0, 1.0) + hl * high * clip((1.0 - l) * 4.0, 0.0, 1.0);
+                            for v in &mut px {
+                                *v += add;
+                            }
+                        }
+                        dst[0] = finish.value(px[0]);
+                        dst[1] = finish.value(px[1]);
+                        dst[2] = finish.value(px[2]);
+                    }
+                }
+            });
+            return Ok(out);
+        }
     }
     let bands = grainy_core::parallel::bands(height, width, |first, stop| {
         pixels_after_local(a.slice(ndarray::s![first..stop, .., ..]), s, local.as_ref(), first, film)

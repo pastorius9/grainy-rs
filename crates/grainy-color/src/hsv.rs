@@ -67,6 +67,12 @@ pub(crate) fn stack(a: &Plane, b: &Plane, c: &Plane) -> Result<Image> {
 /// Applies `f` to every pixel of `image` (a 3-vector in, a 3-vector out) in parallel row bands.
 pub(crate) fn map_pixels(image: &Image, f: impl Fn([f32; 3]) -> [f32; 3] + Sync) -> Image {
     parallel::map_rows(image, |band, mut out| {
+        if let (Some(src), Some(dst)) = (band.as_slice(), out.as_slice_mut()) {
+            for (o, i) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0) {
+                *o = f(*i);
+            }
+            return;
+        }
         Zip::from(out.rows_mut()).and(band.rows()).for_each(|mut o, i| {
             let v = f([i[0], i[1], i[2]]);
             o[0] = v[0];

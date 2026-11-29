@@ -4,7 +4,15 @@ use grainy_core::numpy::{f, maximum as np_max};
 use grainy_core::{parallel, Image};
 
 fn map_values(a: &Image, f: impl Fn(f32) -> f32 + Sync) -> Image {
-    parallel::map_rows(a, |band, mut out| out.zip_mut_with(&band, |o, i| *o = f(*i)))
+    parallel::map_rows(a, |band, mut out| {
+        if let (Some(src), Some(dst)) = (band.as_slice(), out.as_slice_mut()) {
+            for (o, &i) in dst.iter_mut().zip(src) {
+                *o = f(i);
+            }
+            return;
+        }
+        out.zip_mut_with(&band, |o, i| *o = f(*i));
+    })
 }
 
 /// Port of `luma/engine.py to_linear` for one value (float32).

@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver};
 
 use grainy_codecs::SizeLimit;
 use grainy_core::Settings;
-use grainy_engine::files::{export_photo_with_gpu, parse_format, ExportRequest};
+use grainy_engine::files::{export_photo, parse_format, ExportRequest};
 use grainy_library::pyformat::{self, Arg};
 use grainy_service::export::{ExportJob, Exporter, Longest};
 use grainy_service::Failure;
@@ -424,10 +424,11 @@ pub fn python_order(settings: &Map<String, Value>) -> Map<String, Value> {
 }
 
 /// `engine.export_image` and `quick_export.copy_original` for `photo_service.export_records`.
-/// Lazily initializes one hardware GPU context per batch (bounding full-res VRAM peak via a
-/// mutex during the brief GPU compute pass while all worker threads decode RAW & encode files
-/// in parallel).
+/// Uses the canonical CPU develop pipeline (`grainy_engine::files::export_photo`) so batch
+/// exports avoid the 18-28 s per-batch GPU shader compilation overhead, VRAM exhaustion on
+/// high-megapixel RAWs, and f32 GPU vs. canonical CPU pixel drift.
 pub struct AppExporter {
+    #[cfg(test)]
     gpu: std::sync::Mutex<Option<grainy_gpu::Gpu>>,
 }
 
@@ -439,19 +440,14 @@ impl Default for AppExporter {
 
 impl AppExporter {
     pub fn new() -> Self {
-        Self::with_gpu(true)
+        Self::with_gpu(false)
     }
 
-    fn with_gpu(enabled: bool) -> Self {
-        let use_gpu = enabled
-            && std::env::var("GRAINY_GPU").as_deref() != Ok("0")
-            && !crate::context::FROZEN_TIMING.load(std::sync::atomic::Ordering::Relaxed);
-        let gpu = if use_gpu {
-            grainy_gpu::Gpu::with_adapter(grainy_gpu::AdapterKind::Hardware).ok().flatten()
-        } else {
-            None
-        };
-        Self { gpu: std::sync::Mutex::new(gpu) }
+    fn with_gpu(_enabled: bool) -> Self {
+        Self {
+            #[cfg(test)]
+            gpu: std::sync::Mutex::new(None),
+        }
     }
 }
 
@@ -494,12 +490,11 @@ impl Exporter for AppExporter {
         };
         let path = get("path");
         let settings = get("settings").as_object().cloned().unwrap_or_default();
-        let (w, h) = export_photo_with_gpu(
+        let (w, h) = export_photo(
             path.as_str().unwrap_or_default(),
             job.destination,
             &settings,
             &request,
-            Some(&self.gpu),
         )
         .map_err(|e| failure_of(&e))?;
         Ok(json!([w, h]))
@@ -514,6 +509,10 @@ impl Exporter for AppExporter {
         let (w, h) = grainy_library::quick_export::copy_original(&record, destination)
             .map_err(|e| Failure::new("OSError", e.to_string()))?;
         Ok(json!([w, h]))
+    }
+
+    fn run_worker(&self, active_workers: usize, work: &mut (dyn FnMut() + Send)) {
+        grainy_engine::files::run_export_worker(active_workers, work);
     }
 }
 

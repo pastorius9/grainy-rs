@@ -445,23 +445,7 @@ fn load_raw(
         } else {
             grainy_raw::DecodeMode::Srgb
         };
-        let decoded = raw.postprocess(mode, half).map_err(|e| raw_error(path, e))?;
-        let timing = grainy_core::timing::Span::new("load.normalize16");
-        let (dh, dw, dc) = decoded.dim();
-        if dh == 0 || dw == 0 || !matches!(dc, 1 | 3) {
-            return Err(Error::Raw(format!("RAW decoder returned unsupported shape {dh}x{dw}x{dc}")));
-        }
-        let mut rgb = if dc == 1 {
-            // 1-channel monochrome sensor RAW (e.g. Leica M Monochrom / Pentax Monochrome):
-            // replicate neutral luminance cleanly into 3-channel linear RGB.
-            grainy_core::Image::from_shape_fn((dh, dw, 3), |(y, x, _)| decoded[[y, x, 0]] as f32 / 65535.)
-        } else {
-            decoded.mapv(|v| v as f32 / 65535.)
-        };
-        drop(timing);
-        if !half && num_colors == 3 {
-            rgb = grainy_raw::rawcolor::reduce_false_color(&rgb).map_err(|e| raw_error(path, e))?;
-        }
+        let rgb = raw.postprocess_f32(mode, half, !half && num_colors == 3).map_err(|e| raw_error(path, e))?;
         metadata.insert("raw_native".into(), Value::Bool(false));
         Photo::Linear(rgb)
     };
@@ -529,6 +513,26 @@ pub fn load_preview(
     let mut seed = None;
     let loaded = load_raw(path, Some(size), settings, Some((analysis_size, &mut seed)))?;
     Ok((loaded, seed.map(|photo| AnalysisSeed { photo, size: analysis_size, path: path.to_owned() })))
+}
+
+/// Run one parallel batch export worker inside a scoped Rayon thread pool with bounded LibRaw
+/// OpenMP threads and per-thread `chroma_guided` scratch reuse (freed immediately on worker exit).
+/// Isolating each worker prevents cross-worker Rayon barrier contention, OpenMP oversubscription,
+/// and repeated gigabyte-scale OS zero-page fault storms across photos in the same batch.
+pub fn run_export_worker(active_workers: usize, mut work: impl FnMut() + Send) {
+    let workers = active_workers.max(1);
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let threads_per_worker = (cpus / workers).max(1);
+    let omp_threads = if workers >= 4 { 1 } else { threads_per_worker.clamp(1, 8) };
+    let mut run = || {
+        let _scratch = grainy_detail::noise::BatchScratchGuard::enter();
+        grainy_raw::with_max_threads(omp_threads, &mut work);
+    };
+    if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads_per_worker).build() {
+        pool.install(run);
+    } else {
+        run();
+    }
 }
 
 /// Port of luma/engine.py `export_image(source_path, output_path, settings, format, quality, longest,
@@ -630,6 +634,7 @@ where
         let options = Options { output: Output::Named(&request.color_space), ..Options::default() };
         (develop_sdr(photo.source(), &settings, &options)?, Cms::for_export_of_developed_pixels())
     };
+    drop(photo);
     let options = ExportOptions {
         format: request.format,
         quality: request.quality,

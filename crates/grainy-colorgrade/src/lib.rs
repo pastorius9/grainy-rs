@@ -35,6 +35,23 @@ pub enum Error {
 /// Result of the colour stage.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Returns `true` when the colour stage only clips values to `[0, 1]` (no saturation, vibrance,
+/// mixer, curves, calibration, point colour, grading, camera matrix, HDR wrapper, or photo filter).
+pub fn is_identity(s: &Settings) -> Result<bool> {
+    let params = ColorParams::from_settings(s)?;
+    Ok(!params.hdr
+        && !s.bool("photo_filter_enabled")
+        && params.saturation == 0.0
+        && params.vibrance == 0.0
+        && !params::any_set(&params.hsl)
+        && params.rgb_curves.iter().take(3).all(|p| tools::ChannelCurve::new(p).is_none())
+        && !params.parametric.iter().any(|&v| v != 0.0)
+        && !params::any_set(&params.calibration)
+        && params.point_colors.is_empty()
+        && !params::any_set(&params.grading)
+        && params.camera_matrix.is_none())
+}
+
 /// Port of `luma/engine.py _develop_color` (CPU path) for normalized settings.
 pub fn develop_color(image: &Image, s: &Settings) -> Result<Image> {
     develop_color_with(image, s, None)
@@ -51,7 +68,12 @@ pub fn develop_color_with(image: &Image, s: &Settings, on_point_input: Option<Po
         bounded_settings.set("hdr", false);
         return color_operation(image, |bounded| develop_color_with(bounded, &bounded_settings, on_point_input));
     }
-    let a = color_tools(&develop_color_mix(image, &params), &params, on_point_input)?;
+    let mixed = if params.saturation != 0.0 || params.vibrance != 0.0 || params::any_set(&params.hsl) {
+        Some(develop_color_mix(image, &params))
+    } else {
+        None
+    };
+    let a = color_tools(mixed.as_ref().unwrap_or(image), &params, on_point_input)?;
     Ok(if s.bool("photo_filter_enabled") { photo_filter::apply(&a, s) } else { a })
 }
 

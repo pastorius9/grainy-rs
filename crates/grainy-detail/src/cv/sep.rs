@@ -9,6 +9,7 @@ pub(crate) fn gaussian_blur(src: &Mat, s: f64) -> Mat {
     let a = src.clone().into_image();
     Mat::from_image(&cv::gaussian_blur(&a, (0, 0), s, 0., cv::Border::Reflect101).unwrap_or(a))
 }
+#[cfg(test)]
 pub(crate) fn sep_filter(src: &Mat, k: &[f32]) -> Mat {
     let a = src.clone().into_image();
     Mat::from_image(&cv::sep_filter_2d(&a, k, k, None, 0., cv::Border::Reflect101).unwrap_or(a))

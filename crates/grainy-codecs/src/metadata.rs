@@ -1,10 +1,308 @@
 use crate::{invalid, Metadata, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
+    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
+    sync::OnceLock,
 };
+
+struct ExifSchema {
+    root: HashMap<u16, u16>,
+    exif: HashMap<u16, u16>,
+    gps: HashMap<u16, u16>,
+}
+
+fn exif_schema() -> &'static ExifSchema {
+    static SCHEMA: OnceLock<ExifSchema> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let raw: Value = serde_json::from_str(include_str!("../assets/exif-types.json"))
+            .expect("valid bundled exif-types.json");
+        let parse_table = |name: &str| -> HashMap<u16, u16> {
+            raw[name]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter_map(|(k, v)| Some((k.parse::<u16>().ok()?, v.as_u64()? as u16)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        ExifSchema {
+            root: parse_table("0th"),
+            exif: parse_table("Exif"),
+            gps: parse_table("GPS"),
+        }
+    })
+}
+
+fn read_exact_meta(reader: &mut impl Read, buf: &mut [u8]) -> Result<()> {
+    reader.read_exact(buf).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            invalid("truncated metadata")
+        } else {
+            e.into()
+        }
+    })
+}
+
+fn parse_ifd_file(
+    file: &mut File,
+    file_len: usize,
+    offset: usize,
+    le: bool,
+    keep_tag: impl Fn(u16) -> bool,
+    validate_all_types: bool,
+) -> Result<Ifd> {
+    if offset.checked_add(2).is_none_or(|end| end > file_len) {
+        return Err(invalid("truncated metadata"));
+    }
+    file.seek(SeekFrom::Start(offset as u64))?;
+    let mut cbuf = [0u8; 2];
+    read_exact_meta(file, &mut cbuf)?;
+    let count = if le { u16::from_le_bytes(cbuf) } else { u16::from_be_bytes(cbuf) } as usize;
+    let dir_bytes = count.checked_mul(12).ok_or_else(|| invalid("metadata offset overflow"))?;
+    if offset.checked_add(2).and_then(|v| v.checked_add(dir_bytes)).is_none_or(|end| end > file_len) {
+        return Err(invalid("truncated metadata"));
+    }
+    let mut dir = vec![0u8; dir_bytes];
+    read_exact_meta(file, &mut dir)?;
+    let mut remaining = 16 * 1024 * 1024usize;
+    let mut map = Ifd::new();
+    for i in 0..count {
+        let at = i * 12;
+        let tag = u16_at(&dir, at, le)?;
+        let typ = u16_at(&dir, at + 2, le)?;
+        let cnt = u32_at(&dir, at + 4, le)?;
+        let Some(size) = unit(typ) else {
+            if validate_all_types {
+                return Err(invalid("invalid Interop tag type"));
+            }
+            continue;
+        };
+        let n = (cnt as usize).checked_mul(size).ok_or_else(|| invalid("tag size overflow"))?;
+        remaining = remaining.checked_sub(n).ok_or_else(|| invalid("EXIF directory exceeds metadata limit"))?;
+        let from = if n <= 4 { offset + 2 + at + 8 } else { u32_at(&dir, at + 8, le)? as usize };
+        if from.checked_add(n).is_none_or(|end| end > file_len) {
+            return Err(invalid("truncated metadata"));
+        }
+        if !keep_tag(tag) {
+            continue;
+        }
+        let mut bytes = if n <= 4 {
+            dir[at + 8..at + 8 + n].to_vec()
+        } else {
+            let mut b = vec![0u8; n];
+            file.seek(SeekFrom::Start(from as u64))?;
+            read_exact_meta(file, &mut b)?;
+            b
+        };
+        if le {
+            let step = if typ == 5 || typ == 10 { 4 } else { size };
+            for chunk in bytes.chunks_exact_mut(step) {
+                chunk.reverse();
+            }
+        }
+        map.insert(tag, Entry { typ, count: cnt, data: bytes });
+    }
+    Ok(map)
+}
+
+fn read_jpeg_exif_from_file(file: &mut File, start: u64, len: u64) -> Result<Option<Vec<u8>>> {
+    let end = start.checked_add(len).ok_or_else(|| invalid("metadata offset overflow"))?;
+    file.seek(SeekFrom::Start(start))?;
+    let mut soi = [0u8; 2];
+    if file.read_exact(&mut soi).is_err() || soi != [0xff, 0xd8] {
+        return Ok(None);
+    }
+    let mut pos = start + 2;
+    let mut b = [0u8; 1];
+    while pos < end {
+        read_exact_meta(file, &mut b)?;
+        pos += 1;
+        if b[0] != 0xff {
+            return Err(invalid("bad JPEG marker"));
+        }
+        while b[0] == 0xff {
+            if pos >= end {
+                return Err(invalid("truncated JPEG marker"));
+            }
+            read_exact_meta(file, &mut b)?;
+            pos += 1;
+        }
+        let marker = b[0];
+        if marker == 0xda || marker == 0xd9 {
+            break;
+        }
+        if marker == 1 || (0xd0..=0xd7).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > end {
+            return Err(invalid("truncated metadata"));
+        }
+        let mut lbuf = [0u8; 2];
+        read_exact_meta(file, &mut lbuf)?;
+        pos += 2;
+        let seg_len = u16::from_be_bytes(lbuf) as u64;
+        if seg_len < 2 {
+            return Err(invalid("short JPEG segment"));
+        }
+        let payload_len = seg_len - 2;
+        if pos + payload_len > end {
+            return Err(invalid("truncated metadata"));
+        }
+        if marker == 0xe1 && payload_len >= 6 {
+            let mut prefix = [0u8; 6];
+            read_exact_meta(file, &mut prefix)?;
+            if &prefix == b"Exif\0\0" {
+                let mut payload = vec![0u8; payload_len as usize];
+                payload[..6].copy_from_slice(&prefix);
+                read_exact_meta(file, &mut payload[6..])?;
+                return Ok(Some(payload));
+            }
+            pos += payload_len;
+            file.seek(SeekFrom::Start(pos))?;
+        } else {
+            pos += payload_len;
+            file.seek(SeekFrom::Start(pos))?;
+        }
+    }
+    Ok(None)
+}
+
+fn read_png_exif_from_file(file: &mut File, file_len: u64) -> Result<Option<Vec<u8>>> {
+    let mut pos = 8u64;
+    file.seek(SeekFrom::Start(pos))?;
+    let mut hdr = [0u8; 8];
+    while pos < file_len {
+        if pos + 8 > file_len {
+            return Err(invalid("truncated metadata"));
+        }
+        read_exact_meta(file, &mut hdr)?;
+        let n = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let kind = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        if pos + 12 + n > file_len {
+            return Err(invalid("truncated metadata"));
+        }
+        if &kind == b"eXIf" {
+            if n > 16 * 1024 * 1024 {
+                return Err(invalid("EXIF directory exceeds metadata limit"));
+            }
+            let mut payload = vec![0u8; n as usize];
+            read_exact_meta(file, &mut payload)?;
+            return Ok(Some(payload));
+        }
+        pos += 12 + n;
+        file.seek(SeekFrom::Start(pos))?;
+    }
+    Ok(None)
+}
+
+fn parse_exif_with_interop(d: &[u8]) -> Option<Exif> {
+    let parsed = parse_exif(d).ok()?;
+    let tiff = d.strip_prefix(b"Exif\0\0").unwrap_or(d);
+    let le = tiff.starts_with(b"II");
+    // piexif loads Interop before export_exif removes it. Bad pointers discard all source EXIF.
+    if let Some(e) = parsed.exif.get(&40965) {
+        let at = e.offset()?;
+        let count = u16_at(tiff, at, le).ok()? as usize;
+        for i in 0..count {
+            let typ_at = at.checked_add(4)?.checked_add(i.checked_mul(12)?)?;
+            unit(u16_at(tiff, typ_at, le).ok()?)?;
+        }
+        parse_ifd(tiff, at, le).ok()?;
+    }
+    Some(parsed)
+}
+
+fn read_source_exif(source: &Path, ext: &str, schema: &ExifSchema) -> Option<Exif> {
+    let mut file = File::open(source).ok()?;
+    let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if file_len > MAX_FILE_READ_BYTES {
+        return None;
+    }
+    if ext == "raf" {
+        let mut h = [0u8; 92];
+        file.read_exact(&mut h).ok()?;
+        if !h.starts_with(b"FUJIFILMCCD-RAW") {
+            return Some(Exif::default());
+        }
+        let off = u32::from_be_bytes([h[84], h[85], h[86], h[87]]) as u64;
+        let len = u32::from_be_bytes([h[88], h[89], h[90], h[91]]) as u64;
+        if len == 0 || len > 64 * 1024 * 1024 || off.checked_add(len)? > file_len as u64 {
+            return Some(Exif::default());
+        }
+        return match read_jpeg_exif_from_file(&mut file, off, len).ok()? {
+            Some(d) => parse_exif(&d).ok(),
+            None => Some(Exif::default()),
+        };
+    }
+    if ext == "cr3" {
+        let mut head = Vec::with_capacity(file_len.min(4 * 1024 * 1024));
+        file.take(4 * 1024 * 1024).read_to_end(&mut head).ok()?;
+        return container_exif(&head, "cr3").ok();
+    }
+    let mut head = [0u8; 12];
+    let n = file.read(&mut head).ok()?;
+    if n >= 8 && (head.starts_with(b"II") || head.starts_with(b"MM")) {
+        let le = head.starts_with(b"II");
+        let magic = u16_at(&head[..n], 2, le).ok()?;
+        if !matches!(magic, 42 | 0x4F52 | 0x5352 | 0x0055) {
+            return None;
+        }
+        let root_off = u32_at(&head[..n], 4, le).ok()? as usize;
+        let root = parse_ifd_file(
+            &mut file,
+            file_len,
+            root_off,
+            le,
+            |tag| schema.root.contains_key(&tag) || tag == 34665 || tag == 34853,
+            false,
+        )
+        .ok()?;
+        let exif = if let Some(e) = root.get(&34665) {
+            parse_ifd_file(
+                &mut file,
+                file_len,
+                e.offset()?,
+                le,
+                |tag| (tag != 37500 && schema.exif.contains_key(&tag)) || tag == 40965,
+                false,
+            )
+            .ok()?
+        } else {
+            Ifd::new()
+        };
+        let gps = if let Some(e) = root.get(&34853) {
+            parse_ifd_file(&mut file, file_len, e.offset()?, le, |tag| schema.gps.contains_key(&tag), false)
+                .ok()?
+        } else {
+            Ifd::new()
+        };
+        if let Some(e) = exif.get(&40965) {
+            parse_ifd_file(&mut file, file_len, e.offset()?, le, |_| false, true).ok()?;
+        }
+        return Some(Exif { root, exif, gps });
+    }
+    if n >= 2 && head[..2] == [0xff, 0xd8] {
+        let d = read_jpeg_exif_from_file(&mut file, 0, file_len as u64).ok()??;
+        return parse_exif_with_interop(&d);
+    }
+    if n >= 8 && &head[..8] == b"\x89PNG\r\n\x1a\n" {
+        let d = read_png_exif_from_file(&mut file, file_len as u64).ok()??;
+        return parse_exif_with_interop(&d);
+    }
+    // WebP / AVIF / JXL fallback.
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut full = Vec::new();
+    file.take(MAX_FILE_READ_BYTES as u64 + 1).read_to_end(&mut full).ok()?;
+    if full.len() > MAX_FILE_READ_BYTES {
+        return None;
+    }
+    let d = extract_exif(&full).ok().flatten()?;
+    parse_exif_with_interop(&d)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Entry {
@@ -56,6 +354,11 @@ fn decode_number(typ: u16, p: &[u8]) -> f64 {
 }
 
 impl Entry {
+    fn offset(&self) -> Option<usize> {
+        let value = self.number();
+        (value.is_finite() && (0.0..=usize::MAX as f64).contains(&value)).then_some(value as usize)
+    }
+
     pub fn uint(typ: u16, n: u32) -> Self {
         Self {
             typ,
@@ -537,41 +840,16 @@ pub fn export_exif(
 ) -> Result<Vec<u8>> {
     let source = source.as_ref();
     let ext = source.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-    let mut data = read_bounded(source, MAX_FILE_READ_BYTES)
-        .ok()
-        .and_then(|d| {
-            if ext == "cr3" || ext == "raf" {
-                return container_exif(&d, &ext).ok();
-            }
-            let d = extract_exif(&d).ok().flatten()?;
-            let parsed = parse_exif(&d).ok()?;
-            let tiff = d.strip_prefix(b"Exif\0\0").unwrap_or(&d);
-            let le = tiff.starts_with(b"II");
-            // piexif loads Interop before export_exif removes it. Bad pointers discard all source EXIF.
-            if let Some(e) = parsed.exif.get(&40965) {
-                let off = e.number();
-                if !off.is_finite() || off < 0. || off > usize::MAX as f64 {
-                    return None;
-                }
-                let at = off as usize;
-                let count = u16_at(tiff, at, le).ok()? as usize;
-                for i in 0..count {
-                    let typ_at = at.checked_add(2)?.checked_add(i.checked_mul(12)?)?.checked_add(2)?;
-                    unit(u16_at(tiff, typ_at, le).ok()?)?;
-                }
-                parse_ifd(tiff, at, le).ok()?;
-            }
-            Some(parsed)
-        })
-        .unwrap_or_default();
+    let schema = exif_schema();
+    let mut data = read_source_exif(source, &ext, schema).unwrap_or_default();
     // piexif.load drops unknown tags; dump chooses schema types rather than copying wire types.
     data.exif.remove(&37500);
-    let schema: Value = serde_json::from_str(include_str!("../assets/exif-types.json")).map_err(crate::codec)?;
-    for (name, table) in [("0th", &mut data.root), ("Exif", &mut data.exif), ("GPS", &mut data.gps)] {
-        table.retain(|tag, _| schema[name].get(tag.to_string()).is_some());
+    for (allowed, table) in [(&schema.root, &mut data.root), (&schema.exif, &mut data.exif), (&schema.gps, &mut data.gps)]
+    {
+        table.retain(|tag, _| allowed.contains_key(tag));
         let mut drop_tags = Vec::new();
         for (&tag, e) in table.iter_mut() {
-            let typ = schema[name][tag.to_string()].as_u64().unwrap_or(e.typ as u64) as u16;
+            let typ = allowed.get(&tag).copied().unwrap_or(e.typ);
             if typ != e.typ {
                 let numbers = e.numbers();
                 let converted = match typ {
@@ -692,25 +970,35 @@ pub fn iptc_bytes(metadata: &Metadata, keywords: &str) -> Vec<u8> {
     }
     out
 }
-pub(crate) fn inject_iptc(jpeg: &[u8], metadata: &Metadata, keywords: &str) -> Result<Vec<u8>> {
-    if !jpeg.starts_with(b"\xff\xd8") {
-        return Err(invalid("not JPEG"));
-    }
+pub(crate) fn iptc_app13_segment(metadata: &Metadata, keywords: &str) -> Result<Vec<u8>> {
     let iim = iptc_bytes(metadata, keywords);
-    let mut payload = b"Photoshop 3.0\0".to_vec();
-    payload.extend(b"8BIM\x04\x04\0\0");
-    payload.extend((iim.len() as u32).to_be_bytes());
-    payload.extend(&iim);
+    let mut payload = Vec::with_capacity(26 + iim.len() + 1);
+    payload.extend_from_slice(b"Photoshop 3.0\0");
+    payload.extend_from_slice(b"8BIM\x04\x04\0\0");
+    payload.extend_from_slice(&(iim.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&iim);
     if !iim.len().is_multiple_of(2) {
         payload.push(0);
     }
     if payload.len() > 65530 {
         return Err(invalid("IPTC metadata too large"));
     }
-    let mut out = b"\xff\xd8\xff\xed".to_vec();
-    out.extend(((payload.len() + 2) as u16).to_be_bytes());
-    out.extend(payload);
-    out.extend(&jpeg[2..]);
+    let mut seg = Vec::with_capacity(4 + payload.len());
+    seg.extend_from_slice(b"\xff\xed");
+    seg.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+    seg.extend_from_slice(&payload);
+    Ok(seg)
+}
+
+pub(crate) fn inject_iptc(jpeg: &[u8], metadata: &Metadata, keywords: &str) -> Result<Vec<u8>> {
+    if !jpeg.starts_with(b"\xff\xd8") {
+        return Err(invalid("not JPEG"));
+    }
+    let seg = iptc_app13_segment(metadata, keywords)?;
+    let mut out = Vec::with_capacity(jpeg.len() + seg.len());
+    out.extend_from_slice(b"\xff\xd8");
+    out.extend_from_slice(&seg);
+    out.extend_from_slice(&jpeg[2..]);
     Ok(out)
 }
 /// Port of `luma/colorio.py jpeg_iptc`. Caller owns the newly created export file.
@@ -939,26 +1227,36 @@ fn pillow_ifd(map: &Ifd, children: &[(u16, &Ifd)], offset: usize, le: bool) -> R
 /// Port of `luma/colorio.py append_tiff_exif`: retain pixel offsets and append Pillow-compatible IFDs.
 pub fn append_tiff_exif(handle: &mut (impl Read + Write + Seek), exif: &[u8]) -> Result<()> {
     handle.flush()?;
+    let file_len = usize::try_from(handle.seek(SeekFrom::End(0))?).map_err(crate::codec)?;
     handle.seek(SeekFrom::Start(0))?;
-    let mut data = vec![];
-    handle.read_to_end(&mut data)?;
-    let le = data.starts_with(b"II");
-    if !(le || data.starts_with(b"MM")) || u16_at(&data, 2, le)? != 42 {
+    let mut header = [0u8; 8];
+    read_exact_meta(handle, &mut header)?;
+    let le = header.starts_with(b"II");
+    if !(le || header.starts_with(b"MM")) || u16_at(&header, 2, le)? != 42 {
         return Err(invalid("BigTIFF EXIF append is unsupported"));
     }
-    let root = u32_at(&data, 4, le)? as usize;
-    let n = u16_at(&data, root, le)? as usize;
-    let end = root
-        .checked_add(2)
-        .and_then(|v| v.checked_add(n.checked_mul(12)?))
-        .ok_or_else(|| invalid("TIFF IFD overflow"))?;
-    if u32_at(&data, end, le)? != 0 {
+    let root = u32_at(&header, 4, le)? as usize;
+    if root.checked_add(2).is_none_or(|end| end > file_len) {
+        return Err(invalid("truncated metadata"));
+    }
+    handle.seek(SeekFrom::Start(root as u64))?;
+    let mut nbuf = [0u8; 2];
+    read_exact_meta(handle, &mut nbuf)?;
+    let n = if le { u16::from_le_bytes(nbuf) } else { u16::from_be_bytes(nbuf) } as usize;
+    let dir_tail = n.checked_mul(12).and_then(|v| v.checked_add(4)).ok_or_else(|| invalid("metadata offset overflow"))?;
+    if root.checked_add(2).and_then(|v| v.checked_add(dir_tail)).is_none_or(|end| end > file_len) {
+        return Err(invalid("truncated metadata"));
+    }
+    let mut root_buf = vec![0u8; dir_tail];
+    read_exact_meta(handle, &mut root_buf)?;
+    if u32_at(&root_buf, n * 12, le)? != 0 {
         return Err(invalid("cannot append EXIF to multipage TIFF"));
     }
-    let mut entries: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+    let mut entries: BTreeMap<u16, [u8; 12]> = BTreeMap::new();
     for i in 0..n {
-        let at = root + 2 + i * 12;
-        entries.insert(u16_at(&data, at, le)?, get(&data, at, 12)?.to_vec());
+        let at = i * 12;
+        let entry: [u8; 12] = root_buf[at..at + 12].try_into().map_err(crate::codec)?;
+        entries.insert(u16_at(&root_buf, at, le)?, entry);
     }
     let parsed = parse_exif(exif)?;
     let mut map = Ifd::new();
@@ -974,29 +1272,32 @@ pub fn append_tiff_exif(handle: &mut (impl Read + Write + Seek), exif: &[u8]) ->
     if !parsed.gps.is_empty() {
         children.push((34853, &parsed.gps));
     }
-    if data.len() % 2 != 0 {
-        data.push(0);
+    let mut tail = Vec::with_capacity(4096);
+    if !file_len.is_multiple_of(2) {
+        tail.push(0);
     }
-    let offset = data.len();
+    let offset = file_len + tail.len();
     let block = pillow_ifd(&map, &children, offset, le)?;
     let count = u16_at(&block, 0, le)? as usize;
     for i in 0..count {
         let at = 2 + i * 12;
-        entries.insert(u16_at(&block, at, le)?, get(&block, at, 12)?.to_vec());
+        let entry: [u8; 12] = get(&block, at, 12)?.try_into().map_err(crate::codec)?;
+        entries.insert(u16_at(&block, at, le)?, entry);
     }
-    data.extend(block);
-    if data.len() % 2 != 0 {
-        data.push(0);
+    tail.extend_from_slice(&block);
+    if !(file_len + tail.len()).is_multiple_of(2) {
+        tail.push(0);
     }
-    let root = u32::try_from(data.len()).map_err(crate::codec)?;
-    put16(&mut data, u16::try_from(entries.len()).map_err(crate::codec)?, le);
+    let new_root = u32::try_from(file_len + tail.len()).map_err(crate::codec)?;
+    put16(&mut tail, u16::try_from(entries.len()).map_err(crate::codec)?, le);
     for e in entries.values() {
-        data.extend(e);
+        tail.extend_from_slice(e);
     }
-    data.extend([0; 4]);
-    data[4..8].copy_from_slice(&if le { root.to_le_bytes() } else { root.to_be_bytes() });
-    handle.seek(SeekFrom::Start(0))?;
-    handle.write_all(&data)?;
+    tail.extend_from_slice(&[0; 4]);
+    handle.seek(SeekFrom::End(0))?;
+    handle.write_all(&tail)?;
+    handle.seek(SeekFrom::Start(4))?;
+    handle.write_all(&if le { new_root.to_le_bytes() } else { new_root.to_be_bytes() })?;
     handle.seek(SeekFrom::End(0))?;
     Ok(())
 }

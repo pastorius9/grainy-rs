@@ -23,9 +23,13 @@
 #include <algorithm>
 #include <memory>
 #include <new>
-#include <omp.h>
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include "internal/dcraw_defs.h"
+
+extern "C" int gr_parallel_threads(int max_cap);
+extern "C" void gr_parallel_for_slots(int count, int num_slots, void (*body)(int, int, void*), void* ctx);
 
 namespace {
 // The upstream kernel reads the global image through offsets stored in
@@ -63,9 +67,10 @@ const int max_tile_workers = 8;
 
 int tile_workers(int active_tiles, size_t bytes_per_tile)
 {
-  const int limit = MIN(MIN(omp_get_max_threads(), active_tiles), max_tile_workers);
+  const int limit = MIN(MIN(gr_parallel_threads(max_tile_workers), active_tiles), max_tile_workers);
   if (limit <= 1)
     return 1;
+#ifdef _WIN32
   MEMORYSTATUSEX memory = {};
   memory.dwLength = sizeof(memory);
   if (!GlobalMemoryStatusEx(&memory))
@@ -74,6 +79,10 @@ int tile_workers(int active_tiles, size_t bytes_per_tile)
   // memory and commit space. Serial interpolation needs the first buffer.
   const unsigned long long available = MIN(memory.ullAvailPhys, memory.ullAvailPageFile);
   return static_cast<int>(MIN(static_cast<unsigned long long>(limit), 1 + available / 8 / bytes_per_tile));
+#else
+  (void)bytes_per_tile;
+  return limit;
+#endif
 }
 } // namespace
 
@@ -417,23 +426,23 @@ void LibRaw::xtrans_interpolate(int passes)
 #ifndef LIBRAW_NOTHREADS
             if (colors == 3)
             {
-                const auto &lab_matrix = tls->ahd_data.xyz_cam;
+                const float m00 = tls->ahd_data.xyz_cam[0][0], m01 = tls->ahd_data.xyz_cam[0][1], m02 = tls->ahd_data.xyz_cam[0][2];
+                const float m10 = tls->ahd_data.xyz_cam[1][0], m11 = tls->ahd_data.xyz_cam[1][1], m12 = tls->ahd_data.xyz_cam[1][2];
+                const float m20 = tls->ahd_data.xyz_cam[2][0], m21 = tls->ahd_data.xyz_cam[2][1], m22 = tls->ahd_data.xyz_cam[2][2];
                 const float *lab_curve = tls->ahd_data.cbrt;
                 for (int col = 2; col < mcol - 2; col++)
                 {
                     const ushort *pixel = rgb[d][row][col];
-                    float xyz[3];
-                    for (int axis = 0; axis < 3; axis++)
-                    {
-                        float value = 0.5f;
-                        value += lab_matrix[axis][0] * pixel[0];
-                        value += lab_matrix[axis][1] * pixel[1];
-                        value += lab_matrix[axis][2] * pixel[2];
-                        xyz[axis] = lab_curve[CLIP(int(value))];
-                    }
-                    lab[row][col][0] = short(64 * (116 * xyz[1] - 16));
-                    lab[row][col][1] = short(64 * 500 * (xyz[0] - xyz[1]));
-                    lab[row][col][2] = short(64 * 200 * (xyz[1] - xyz[2]));
+                    const float p0 = pixel[0], p1 = pixel[1], p2 = pixel[2];
+                    float x0 = 0.5f; x0 += m00 * p0; x0 += m01 * p1; x0 += m02 * p2;
+                    float x1 = 0.5f; x1 += m10 * p0; x1 += m11 * p1; x1 += m12 * p2;
+                    float x2 = 0.5f; x2 += m20 * p0; x2 += m21 * p1; x2 += m22 * p2;
+                    const float c0 = lab_curve[CLIP(int(x0))];
+                    const float c1 = lab_curve[CLIP(int(x1))];
+                    const float c2 = lab_curve[CLIP(int(x2))];
+                    lab[row][col][0] = short(64 * (116 * c1 - 16));
+                    lab[row][col][1] = short(64 * 500 * (c0 - c1));
+                    lab[row][col][2] = short(64 * 200 * (c1 - c2));
                 }
                 continue;
             }
@@ -536,20 +545,33 @@ void LibRaw::xtrans_interpolate(int passes)
   } else {
     // Read/write rectangles can overlap only between neighbouring tiles.
     // Level 2*row+col follows the raster order for left, above-left, above
-    // and above-right neighbours. The implicit omp-for barrier finishes each
-    // level before its dependants run. Every worker has its own tile scratch.
+    // and above-right neighbours. Each wavefront level finishes before its
+    // dependants run, and every Rayon slot has its own tile scratch buffer.
     const int levels = 2 * (rows - 1) + cols;
-    #pragma omp parallel num_threads(workers)
-    {
-      char *buffer = buffers[omp_get_thread_num()].get();
-      for (int level = 0; level < levels; level++) {
-        const int first = MAX(0, (level - cols + 2) / 2);
-        const int last = MIN(rows - 1, level / 2);
-        #pragma omp for schedule(static)
-        for (int row = first; row <= last; row++) {
-          const int col = level - 2 * row;
-          interpolate_tile(3 + row * stride, 3 + col * stride, buffer);
-        }
+    using TileFn = decltype(interpolate_tile);
+    struct XtransLevelCtx {
+      TileFn* fn;
+      std::unique_ptr<char[]>* buffers;
+      int first;
+      int level;
+      int stride;
+    };
+    auto run_level_tile = [](int idx, int slot, void* raw_ctx) {
+      auto* c = static_cast<XtransLevelCtx*>(raw_ctx);
+      const int row = c->first + idx;
+      const int col = c->level - 2 * row;
+      (*c->fn)(3 + row * c->stride, 3 + col * c->stride, c->buffers[slot].get());
+    };
+    for (int level = 0; level < levels; level++) {
+      const int first = MAX(0, (level - cols + 2) / 2);
+      const int last = MIN(rows - 1, level / 2);
+      const int count = last - first + 1;
+      if (count == 1) {
+        const int col = level - 2 * first;
+        interpolate_tile(3 + first * stride, 3 + col * stride, buffers[0].get());
+      } else if (count > 1) {
+        XtransLevelCtx ctx { &interpolate_tile, buffers, first, level, stride };
+        gr_parallel_for_slots(count, workers, run_level_tile, &ctx);
       }
     }
   }

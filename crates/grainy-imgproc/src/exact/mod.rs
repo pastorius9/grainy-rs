@@ -45,23 +45,21 @@ pub(crate) fn reflect101(mut p: isize, len: usize) -> usize {
     }
     p as usize
 }
-pub(crate) fn separable(src: &Mat, x: &[f32], y: &[f32]) -> Mat {
+pub(crate) fn separable_slice(src: &[f32], h: usize, w: usize, cn: usize, x: &[f32], y: &[f32]) -> Vec<f32> {
     let rows = if x.len() == 1 {
-        let mut a = src.clone();
-        for v in &mut a.data {
-            *v *= x[0];
-        }
-        a
+        let kx = x[0];
+        src.iter().map(|&v| v * kx).collect()
     } else {
-        sep::row_pass(src, x)
+        sep::row_pass_slice(src, h, w, cn, x)
     };
     if y.len() == 1 {
+        let ky = y[0];
         let mut a = rows;
-        for v in &mut a.data {
-            *v *= y[0];
+        for v in &mut a {
+            *v *= ky;
         }
         a
     } else {
-        sep::column_pass(&rows, y)
+        sep::column_pass_slice(&rows, h, w, cn, y)
     }
 }

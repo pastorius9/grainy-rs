@@ -40,8 +40,10 @@ pub use array::Pixel;
 pub use border::Border;
 pub use color::{cvt_color, ColorConversion};
 pub use filters::{
-    blur, box_filter, gaussian_blur, gaussian_blur_unfused, get_gaussian_kernel, get_gaussian_kernel_f64, integral,
-    integral_u8, magnitude, magnitude_values, median_blur, sep_filter_2d, sobel,
+    blur, box_filter, box_filter_into, box_filter_slice_into, gaussian_blur, gaussian_blur_unfused,
+    get_gaussian_kernel, get_gaussian_kernel_f64, integral, integral_u8, magnitude, magnitude_values,
+    median5_row_channel, median_blur, median_blur5_into, sep_filter_2d, sobel, BoxFilterScratch, Median5RowScratch,
+    StreamingBoxFilter,
 };
 pub use geometry::{
     get_perspective_transform, get_rotation_matrix_2d, remap, remap_interleaved, resize, warp_affine, warp_perspective,
