@@ -285,7 +285,7 @@ pub(crate) fn develop_definitions() -> &'static [Value] {
         properties["add"]["properties"]["shadows_tint"] = json!({"type":"number"});
         properties["set"]["properties"]["embedded_gain_map"] = json!({"type":"boolean"});
         properties["set"]["properties"]["creative_profile"] = json!({"type":["null","object"], "properties":{
-            "name":{"type":"string"}, "cube":{"type":"string"}, "wide_cube":{"type":"string"}
+            "name":{"type":"string"}, "adobe_uuid":{"type":"string"}, "cube":{"type":"string"}, "wide_cube":{"type":"string"}
         }, "additionalProperties":false});
         tools
     })
@@ -807,4 +807,20 @@ pub(crate) fn call_with_schema(
         Err(ToolError::Unfinished) => failure(UNFINISHED),
         Err(ToolError::Other { last }) => failure(&format!("Grainy could not finish this call: {last}")),
     })
+}
+
+#[test]
+fn native_develop_schema_and_edit_service_agree() {
+    let tool = develop_definitions().iter().find(|t| t["name"] == "apply_edits").unwrap();
+    let set = json!({"monochrome":true,"bw_mix":[-20,10,0,5,30,-15,0,3],"shadows_tint":-12,
+        "profile_amount":75,"dcp_amount":125,"film_preset_amount":150,"embedded_gain_map":true});
+    let args = json!({"edits":[{"scope":"current","set":set}]});
+    let result = call_with_schema(&tool["inputSchema"], &args, || Ok(Vec::new())).unwrap();
+    assert_eq!(result["isError"], false, "{result}");
+    let changes = grainy_service::edits::parse_changes(Some(&set), None).unwrap();
+    let base = Value::Object(grainy_core::defaults().0);
+    let applied = grainy_service::edits::edited(&base, &changes, &Value::Null, 1).unwrap();
+    for (key, value) in set.as_object().unwrap() {
+        assert!(grainy_core::settings::equivalent(&applied[key], value), "{key}");
+    }
 }

@@ -35,7 +35,6 @@ const NAMESPACE_MAP: &[(&str, &str)] = &[
     (NS_DC, "dc"),
     (NS_LR, "lr"),
     (NS_LUMA, "luma"),
-    (NS_CRS, "crs"),
 ];
 
 /// An `xml.etree.ElementTree.Element`: the tag and attribute names are in Clark form (`{uri}local`).
@@ -329,6 +328,17 @@ pub fn write_sidecar(photo: &Value, path: &Path) -> Result<()> {
     desc.set(&q(NS_XMP, "Label"), photo.get("label").map(py_str).unwrap_or_default());
     desc.set(&settings_key, grainy_catalog::json::dumps(object("settings")?, false, false, false));
     let develop = object("settings")?;
+    let profile = &develop["creative_profile"];
+    if let (Some(name), Some(uuid)) = (profile["name"].as_str(), profile["adobe_uuid"].as_str()) {
+        let mut look = Element::new(&q(NS_CRS, "Look"));
+        let mut reference = Element::new(&q(NS_RDF, "Description"));
+        reference.set(&q(NS_CRS, "Name"), name);
+        reference.set(&q(NS_CRS, "UUID"), uuid);
+        reference.set(&q(NS_CRS, "Amount"), (develop["profile_amount"].as_f64().unwrap_or(100.) / 100.).to_string());
+        reference.set(&q(NS_CRS, "Stubbed"), "true");
+        look.children.push(reference);
+        desc.children.push(look);
+    }
     if let Some(bands) = develop.get("bw_mix").and_then(Value::as_array).filter(|a| a.len() == 8) {
         let enabled = develop["monochrome"].as_bool().unwrap_or(false);
         desc.set(&q(NS_CRS, "ConvertToGrayscale"), if enabled { "True" } else { "False" });

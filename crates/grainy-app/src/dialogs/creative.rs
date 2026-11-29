@@ -24,7 +24,12 @@ fn load(path: &Path) -> Result<Value, String> {
     let name = path.file_stem().unwrap_or_default().to_string_lossy();
     let cube = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xmp")) {
         let (cube, wide) = super::creative_xmp::cubes(&text)?;
-        return Ok(json!({"name":name, "cube": cube, "wide_cube": wide}));
+        let mut profile = json!({"name":name, "cube":cube, "wide_cube":wide});
+        if let Some((name, uuid)) = grainy_adobe::creative::identity(&text) {
+            profile["name"] = name.into();
+            profile["adobe_uuid"] = uuid.into();
+        }
+        return Ok(profile);
     } else {
         grainy_colorgrade::lut::Lut::parse(&text).map_err(str::to_owned)?;
         text

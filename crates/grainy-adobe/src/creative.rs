@@ -37,3 +37,21 @@ pub fn tables(xml: &str) -> Result<Tables, String> {
     }
     Ok(Tables { look: look.map(str::to_owned), rgb: rgb.map(str::to_owned), rgb_amount })
 }
+
+/// ACR uses the profile UUID and localized default name to reference an installed look in a sidecar.
+pub fn identity(xml: &str) -> Option<(String, String)> {
+    const CRS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
+    let doc = roxmltree::Document::parse(xml).ok()?;
+    let desc = doc.descendants().find(|node| node.attribute((CRS, "UUID")).is_some())?;
+    let uuid = desc.attribute((CRS, "UUID"))?;
+    if uuid.len() != 32 || !uuid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let name = desc
+        .children()
+        .find(|n| n.has_tag_name((CRS, "Name")))?
+        .descendants()
+        .find(|n| n.attribute(("http://www.w3.org/XML/1998/namespace", "lang")) == Some("x-default"))?
+        .text()?;
+    Some((name.to_owned(), uuid.to_owned()))
+}
