@@ -507,6 +507,14 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("모니터 프로파일이 너무 큽니다.", "Monitor profile file is too large."),
     ("다른 카메라용 DCP는 제외했습니다.", "Skipped DCP profile for a different camera."),
     ("ISO가 없어 저장된 기본 보정값을 사용했습니다.", "No ISO metadata; used saved default adjustments."),
+    ("화면 배율", "UI Scale"),
+    ("화면 배율 ({0}%)", "UI Scale ({0}%)"),
+    ("화면 배율 {0}%", "UI Scale {0}%"),
+    ("화면 배율 크게", "Zoom UI In"),
+    ("화면 배율 작게", "Zoom UI Out"),
+    ("화면 배율 원래대로 (100%)", "Reset UI Scale (100%)"),
+    ("기본값", "Default"),
+    ("{0} 패널 켜기·끄기", "Toggle {0} panel"),
 ];
 
 /// Returns `true` if `text` contains any Korean Hangul syllable or Jamo character.

@@ -5,14 +5,14 @@
 
 use std::collections::BTreeSet;
 
-use eframe::egui::{self, CornerRadius, Frame, Margin, Panel, Pos2, Rect, Sense, Ui, Vec2};
+use eframe::egui::{self, CornerRadius, Frame, Margin, Panel, Pos2, Rect, Role, Sense, Ui, Vec2, WidgetInfo};
 use grainy_catalog::folders::Platform;
-use grainy_i18n::{tr, tr_with};
 
 use crate::commands::{self, Invocation};
 use crate::context::{AppContext, Mode, FILTERS};
 use crate::document::Query;
 use crate::session_state::{ColumnState, TreeNode};
+use crate::text::{tr, tr_with};
 use crate::theme as t;
 use crate::widgets::{self, Button, Kind};
 
@@ -40,7 +40,7 @@ impl AppContext {
     fn library_upper(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
         widgets::section(ui, "LIBRARY");
-        widgets::muted(ui, &tr_with!("{0}장의 사진", self.doc.total()));
+        widgets::muted(ui, &tr_with("{0}장의 사진", &[&self.doc.total().to_string()]));
         let width = ui.available_width();
         let query = self.doc.query();
         for (mode, label) in FILTERS {
@@ -140,6 +140,8 @@ impl AppContext {
         );
         let name = format!("{}{}", if node.missing { "? " } else { "" }, node.name);
         widgets::paint_left(ui, name_rect, &name, t::font(t::FONT_SIZE), color);
+        let accessible = name.clone();
+        response.widget_info(move || WidgetInfo::selected(Role::TreeItem, true, selected, accessible.clone()));
         let note = if node.missing {
             tr("\n폴더를 찾을 수 없습니다. 우클릭하여 새 위치를 지정하세요.")
         } else {
@@ -258,6 +260,8 @@ impl AppContext {
                 ui.painter().rect_filled(row, CornerRadius::ZERO, t::LIST_HOVER);
             }
             let label = crate::text::tr_dynamic(&entry.label);
+            let accessible = label.clone();
+            hit.widget_info(move || WidgetInfo::labeled(Role::Button, true, accessible.clone()));
             widgets::paint_left(ui, row.shrink2(Vec2::new(5.0, 0.0)), &label, t::font(t::FONT_SIZE), t::VALUE);
             let hit = if entry.created.is_empty() { hit } else { hit.on_hover_text(&entry.created) };
             if hit.double_clicked() {

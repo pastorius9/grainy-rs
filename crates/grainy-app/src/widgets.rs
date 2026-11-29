@@ -7,8 +7,8 @@ pub mod curve;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, text::LayoutJob, Align2, Color32, CornerRadius, FontId, Galley, Id, Pos2, Rect, Response, Sense, Shape,
-    Stroke, StrokeKind, TextFormat, Ui, Vec2,
+    self, text::LayoutJob, Align2, Color32, CornerRadius, FontId, Galley, Id, Pos2, Rect, Response, Role, Sense, Shape,
+    Stroke, StrokeKind, TextFormat, Ui, Vec2, WidgetInfo,
 };
 use crate::adjustments::Spec;
 use crate::text::tr;
@@ -108,6 +108,16 @@ impl<'a> Button<'a> {
         let size = self.size(ui);
         let sense = if self.enabled { Sense::click() } else { Sense::hover() };
         let (rect, response) = ui.allocate_exact_size(size, sense);
+        let label = self.text.to_owned();
+        let checked = self.checked;
+        let enabled = self.enabled && ui.is_enabled();
+        response.widget_info(move || {
+            if checked {
+                WidgetInfo::selected(Role::Button, enabled, true, label.clone())
+            } else {
+                WidgetInfo::labeled(Role::Button, enabled, label.clone())
+            }
+        });
         self.paint(ui, rect, &response);
         response
     }
@@ -267,6 +277,9 @@ pub fn foldout(ui: &mut Ui, title: &str, open: &mut bool) -> Response {
     if response.clicked() {
         *open = !*open;
     }
+    let is_open = *open;
+    let accessible = title.to_owned();
+    response.widget_info(move || WidgetInfo::selected(Role::Button, true, is_open, accessible.clone()));
     response
 }
 
@@ -279,6 +292,10 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
         *value = !*value;
         response.mark_changed();
     }
+    let checked = *value;
+    let enabled = ui.is_enabled();
+    let accessible = text.to_owned();
+    response.widget_info(move || WidgetInfo::selected(Role::CheckBox, enabled, checked, accessible.clone()));
     let indicator = Rect::from_center_size(Pos2::new(rect.left() + 6.5, rect.center().y), Vec2::splat(13.0));
     let border = if response.hovered() { t::BUTTON_HOVER_BORDER } else { t::INPUT_BORDER };
     ui.painter().rect(indicator, CornerRadius::ZERO, t::INPUT_BG, Stroke::new(1.0, border), StrokeKind::Inside);
@@ -456,6 +473,10 @@ pub fn adjustment_row(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f6
         t::HANDLE
     };
     painter.rect_filled(handle, CornerRadius::ZERO, handle_color);
+    let slider_value = spec.value_at(shown);
+    let slider_label = label.to_owned();
+    let slider_enabled = enabled && ui.is_enabled();
+    response.widget_info(move || WidgetInfo::slider(slider_enabled, slider_value, slider_label.clone()));
     response.on_hover_text(tr("더블클릭하면 기본값으로 돌아갑니다."));
 
     // Number field (Lightroom-style: focus selects all, ↑/↓ fine-adjusts live, Shift+↑/↓ 10×, Esc reverts).

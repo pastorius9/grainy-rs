@@ -9,7 +9,7 @@ use grainy_i18n::Platform;
 use crate::commands::{self, Invocation};
 use crate::context::AppContext;
 use crate::shortcuts::key_hint;
-use crate::text::tr;
+use crate::text::{tr, tr_with};
 
 /// One menu entry: (Korean title, command id or "" for a later work package).
 type Entry = (&'static str, &'static str);
@@ -298,6 +298,17 @@ impl AppContext {
         }
         command(ui, self, "AI 연결 (MCP)…", "ai.connection", Invocation::default());
         command(ui, self, "외부 편집기 설정…", "edit_in.settings", Invocation::default());
+        let scale = commands::settings::ui_scale(self);
+        let scale_pct = (scale * 100.0).round() as u32;
+        ui.menu_button(tr_with("화면 배율 ({0}%)", &[&scale_pct.to_string()]), |ui| {
+            for pct in commands::settings::UI_SCALE_PRESETS {
+                let factor = pct as f32 / 100.0;
+                let label = if pct == 100 { format!("{pct}% ({})", tr("기본값")) } else { format!("{pct}%") };
+                if entry(ui, &label, "", true, Some(scale_pct == pct)) {
+                    self.run_with("settings.ui_scale", &Invocation::value(f64::from(factor)));
+                }
+            }
+        });
         ui.separator();
         command(ui, self, "이번 버전의 달라진 점…", "settings.whats_new", Invocation::default());
         command(ui, self, "Grainy 정보…", "settings.about", Invocation::default());

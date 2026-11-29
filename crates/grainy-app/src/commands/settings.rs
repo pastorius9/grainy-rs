@@ -28,9 +28,24 @@ use crate::text::{tr, tr_with};
 /// The interactive tutorial (`LEARN_URL` of luma/app.py).
 pub const LEARN_URL: &str = "https://pastorius9.github.io/grainy/learn/";
 
+/// Preference key for the UI zoom factor (`0.90..=1.50`) in `settings.json`.
+pub const UI_SCALE_KEY: &str = "ui_scale";
+/// Minimum supported UI scale factor (90%).
+pub const UI_SCALE_MIN: f32 = 0.90;
+/// Maximum supported UI scale factor (150%).
+pub const UI_SCALE_MAX: f32 = 1.50;
+/// Step for UI scale up/down commands (10%).
+pub const UI_SCALE_STEP: f32 = 0.10;
+/// Preset percentages offered in the Settings → UI Scale submenu.
+pub const UI_SCALE_PRESETS: [u32; 7] = [90, 100, 110, 120, 130, 140, 150];
+
 pub const COMMANDS: &[Command] = &[
     Command { id: "view.lights", label: "조명 끄기", enabled: always, run: lights },
     Command { id: "settings.language", label: "언어 / Language…", enabled: always, run: language },
+    Command { id: "settings.ui_scale", label: "화면 배율", enabled: always, run: ui_scale_command },
+    Command { id: "settings.ui_scale_up", label: "화면 배율 크게", enabled: always, run: ui_scale_up },
+    Command { id: "settings.ui_scale_down", label: "화면 배율 작게", enabled: always, run: ui_scale_down },
+    Command { id: "settings.ui_scale_reset", label: "화면 배율 원래대로 (100%)", enabled: always, run: ui_scale_reset },
     Command { id: "settings.update_auto", label: "새 버전 자동 확인", enabled: always, run: update_auto },
     Command { id: "settings.update_check", label: "업데이트 확인…", enabled: always, run: update_check },
     Command {
@@ -102,10 +117,105 @@ pub fn apply_stored_language(data_folder: &Path) {
     }
 }
 
+/// Clamps a UI scale factor to `90%–150%` (`0.90..=1.50`), rounded to whole percent steps.
+pub fn clamp_ui_scale(scale: f32) -> f32 {
+    if !scale.is_finite() {
+        return 1.0;
+    }
+    let normalized = if scale >= 10.0 { scale / 100.0 } else { scale };
+    let clamped = normalized.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+    (clamped * 100.0).round() / 100.0
+}
+
+fn read_stored_ui_scale(prefs: &Preferences) -> Option<f32> {
+    let raw = match prefs.values.get(UI_SCALE_KEY)? {
+        Pref::Float(v) => *v as f32,
+        Pref::Int(v) => *v as f32,
+        _ => return None,
+    };
+    Some(clamp_ui_scale(raw))
+}
+
+/// Applies the stored UI scale factor (`0.90..=1.50`) to `ctx` at startup.
+pub fn apply_stored_ui_scale(ctx: &eframe::egui::Context, data_folder: &Path) {
+    if let Some(scale) = read_stored_ui_scale(&Preferences::new(data_folder.join("settings.json"))) {
+        ctx.set_zoom_factor(scale);
+    }
+}
+
+struct UiScaleState {
+    scale: f32,
+    synced_folder: Option<PathBuf>,
+}
+
+impl Default for UiScaleState {
+    fn default() -> Self {
+        Self { scale: 1.0, synced_folder: None }
+    }
+}
+
+/// Returns the current UI scale factor (`0.90..=1.50`), lazy-loading from `settings.json`.
+pub fn ui_scale(cx: &mut AppContext) -> f32 {
+    let folder = cx.data_folder().map(PathBuf::from);
+    if cx.state::<UiScaleState>().synced_folder != folder {
+        let stored = preferences(cx).and_then(|p| read_stored_ui_scale(&p)).unwrap_or(1.0);
+        let state = cx.state::<UiScaleState>();
+        state.scale = stored;
+        state.synced_folder = folder;
+    }
+    cx.state::<UiScaleState>().scale
+}
+
+/// Sets the UI scale factor (clamped to `90%–150%`), applies it to `egui`, and persists it to `settings.json`.
+pub fn set_ui_scale(cx: &mut AppContext, scale: f32) -> f32 {
+    let clamped = clamp_ui_scale(scale);
+    let folder = cx.data_folder().map(PathBuf::from);
+    {
+        let state = cx.state::<UiScaleState>();
+        state.scale = clamped;
+        state.synced_folder = folder;
+    }
+    cx.egui.set_zoom_factor(clamped);
+    if let Some(mut prefs) = preferences(cx) {
+        if let Err(error) = prefs.save(UI_SCALE_KEY, Pref::Float(f64::from(clamped))) {
+            log::warn!("ui_scale not saved: {error}");
+        }
+    }
+    let pct = (clamped * 100.0).round() as u32;
+    cx.set_status(tr_with("화면 배율 {0}%", &[&pct.to_string()]));
+    clamped
+}
+
+fn ui_scale_command(cx: &mut AppContext, invocation: &Invocation) {
+    let requested = invocation.value.as_ref().and_then(Value::as_f64).map_or(1.0, |v| v as f32);
+    set_ui_scale(cx, requested);
+}
+
+fn ui_scale_up(cx: &mut AppContext, _: &Invocation) {
+    let current = ui_scale(cx);
+    set_ui_scale(cx, current + UI_SCALE_STEP);
+}
+
+fn ui_scale_down(cx: &mut AppContext, _: &Invocation) {
+    let current = ui_scale(cx);
+    set_ui_scale(cx, current - UI_SCALE_STEP);
+}
+
+fn ui_scale_reset(cx: &mut AppContext, _: &Invocation) {
+    set_ui_scale(cx, 1.0);
+}
+
 /// After the window is built (`DesktopSession.start`): the first-run language question, otherwise what's new;
 /// then the stored window layout.
 pub fn startup(cx: &mut AppContext) {
     let Some(prefs) = preferences(cx) else { return };
+    if let Some(scale) = read_stored_ui_scale(&prefs) {
+        let folder = cx.data_folder().map(PathBuf::from);
+        let state = cx.state::<UiScaleState>();
+        state.scale = scale;
+        state.synced_folder = folder;
+        cx.egui.set_zoom_factor(scale);
+    }
     crate::window_state::restore(cx);
     if prefs.language().is_none() {
         cx.open_dialog(Box::new(LanguageDialog::new(None, true, system_is_korean())));

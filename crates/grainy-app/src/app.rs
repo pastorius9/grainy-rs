@@ -109,6 +109,7 @@ impl GrainyApp {
         let locations = Locations::current();
         if !args.memory && !crate::paths::is_oracle_folder(&locations.data_folder(), &locations) {
             crate::commands::settings::apply_stored_language(&locations.data_folder());
+            crate::commands::settings::apply_stored_ui_scale(ctx, &locations.data_folder());
         }
         let mut app = if args.memory {
             Self::new(ctx)
