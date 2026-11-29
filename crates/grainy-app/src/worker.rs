@@ -335,6 +335,12 @@ fn side_replies_keep_the_renderer_busy_until_consumed() {
     assert!(worker.idle());
 }
 
+/// A neighbour's fitted pixels. A foreground request may use a completed exact-size result.
+struct PrefetchedView {
+    long: usize,
+    ready: OnceLock<Arc<Photo>>,
+}
+
 /// A loaded source and what a develop needs to know about it.
 struct Source {
     path: PathBuf,
@@ -346,9 +352,27 @@ struct Source {
     original: (u32, u32),
     /// The source size requested on load. An offline or reduced-resolution file can supply fewer pixels.
     load_limit: usize,
+    /// A completed neighbour resize, tied to this decoded source and exact fitted long side.
+    prefetched_view: Option<Arc<PrefetchedView>>,
 }
 
 impl Source {
+    fn resize_fit(photo: &Photo, long: usize) -> Result<Photo, String> {
+        let _timing = grainy_core::timing::Span::new("preview.reduce_fit");
+        let resize = |image: &grainy_core::Image| grainy_codecs::resize_float(image, long).map_err(|e| e.to_string());
+        Ok(match photo {
+            Photo::Linear(pixels) => Photo::Linear(resize(pixels)?),
+            Photo::Camera(camera) => Photo::Camera(Box::new(
+                grainy_engine::CameraSource::new(resize(camera.pixels())?, camera.raw_info().clone())
+                    .map_err(|e| e.to_string())?,
+            )),
+        })
+    }
+
+    fn would_reduce(&self, long: usize) -> bool {
+        (long as f64) < self.long_side() as f64 * REDUCE_BELOW
+    }
+
     fn long_side(&self) -> usize {
         let (h, w, _) = self.photo.pixels().dim();
         h.max(w)
@@ -426,6 +450,7 @@ fn loaded_source(
         token,
         original,
         load_limit,
+        prefetched_view: None,
     }
 }
 
@@ -530,27 +555,28 @@ impl PreviewState {
     /// until the source or the size changes. The develop's spatial operations scale with the source
     /// (`original_size`), so the reduced picture is the full one seen at the screen's size.
     fn reduce(&mut self, at: usize, long: usize, settings: &Settings) -> Result<(), String> {
-        let parent = &self.sources[at];
+        let parent = &mut self.sources[at];
         if self.reduced.as_ref().is_some_and(|(token, size, _)| *token == parent.token && *size == long) {
             return Ok(());
         }
-        let resize = |image: &grainy_core::Image| grainy_codecs::resize_float(image, long).map_err(|e| e.to_string());
-        let photo = match &*parent.photo {
-            Photo::Linear(pixels) => Photo::Linear(resize(pixels)?),
-            Photo::Camera(camera) => Photo::Camera(Box::new(
-                grainy_engine::CameraSource::new(resize(camera.pixels())?, camera.raw_info().clone())
-                    .map_err(|e| e.to_string())?,
-            )),
+        let ready = parent.prefetched_view.take().filter(|hint| hint.long == long);
+        let photo = match ready.and_then(|hint| hint.ready.get().cloned()) {
+            Some(photo) => {
+                let _hit = grainy_core::timing::Span::new("preview.prefetched_fit_hit");
+                photo
+            }
+            None => Arc::new(Source::resize_fit(&parent.photo, long)?),
         };
         self.tokens += 1;
         let source = Source {
             path: parent.path.clone(),
             resolution: parent.resolution,
             load_settings: LoadSettings::new(&parent.path, settings),
-            photo: Arc::new(photo),
+            photo,
             token: self.tokens,
             original: parent.original,
             load_limit: long,
+            prefetched_view: None,
         };
         self.reduced = Some((parent.token, long, source));
         Ok(())
@@ -667,6 +693,28 @@ impl PreviewState {
         true
     }
 
+    /// A selected neighbour can reuse this exact resize after the layout confirms its size.
+    /// The prefetch just inserted it at the front. A different layout or crop uses the usual resize.
+    fn prepare_neighbour_view(&mut self, shown: usize, settings: &Settings) -> Result<(), String> {
+        let source = &mut self.sources[0];
+        let effective = grainy_engine::working_settings(&settings.0);
+        let long = source.fit_source_long(shown, Crop::Cropped, &effective)?;
+        if long <= PREVIEW_SIZE && source.would_reduce(long) {
+            let hint = Arc::new(PrefetchedView { long, ready: OnceLock::new() });
+            let slot = Arc::downgrade(&hint);
+            let original = Arc::downgrade(&source.photo);
+            source.prefetched_view = Some(hint);
+            rayon::spawn(move || {
+                let (Some(slot), Some(original)) = (slot.upgrade(), original.upgrade()) else { return };
+                let _timing = grainy_core::timing::Span::new("preview.prefetch_fit");
+                if let Ok(photo) = caught(|| Source::resize_fit(&original, long)) {
+                    let _ = slot.ready.set(Arc::new(photo));
+                }
+            });
+        }
+        Ok(())
+    }
+
     fn render(
         &mut self,
         job: &PreviewJob,
@@ -714,7 +762,7 @@ impl PreviewState {
                 offline_for(&job.path, self.library.as_deref(), Some(job.photo as i64)),
             )?;
         }
-        let reduce = fit_long.filter(|&long| (long as f64) < self.sources[at].long_side() as f64 * REDUCE_BELOW);
+        let reduce = fit_long.filter(|&long| self.sources[at].would_reduce(long));
         if let Some(long) = reduce {
             self.reduce(at, long, &job.settings)?;
         }
@@ -916,6 +964,36 @@ fn caught<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 
 #[cfg(test)]
 #[test]
+fn a_neighbours_prepared_fit_matches_only_its_exact_view_size() {
+    let path = Path::new("generated.png");
+    let settings = grainy_core::defaults();
+    let mut state = PreviewState::new(None, None);
+    let original = Arc::new(Photo::Linear(grainy_testkit::input("garden")));
+    let target = Arc::new(Source::resize_fit(&original, 96).unwrap());
+    let hint = Arc::new(PrefetchedView { long: 96, ready: OnceLock::from(target.clone()) });
+    state.sources.push(loaded_source(
+        path,
+        &settings,
+        1,
+        Resolution::Fit,
+        PREVIEW_SIZE,
+        original.clone(),
+        Default::default(),
+    ));
+    state.tokens = 1;
+    state.sources[0].prefetched_view = Some(hint.clone());
+    state.reduce(0, 64, &settings).unwrap();
+    let actual = &state.reduced.as_ref().unwrap().2.photo;
+    let expected = Source::resize_fit(&original, 64).unwrap();
+    assert_eq!(actual.pixels(), expected.pixels());
+
+    state.sources[0].prefetched_view = Some(hint);
+    state.reduce(0, 96, &settings).unwrap();
+    assert!(Arc::ptr_eq(&state.reduced.as_ref().unwrap().2.photo, &target));
+}
+
+#[cfg(test)]
+#[test]
 fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
     let path = PathBuf::from("generated.png");
     let settings = grainy_core::defaults();
@@ -931,6 +1009,7 @@ fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
             token,
             original: (257, 193),
             load_limit: PREVIEW_SIZE,
+            prefetched_view: None,
         });
     }
     let profile = grainy_cms::profile("Display P3").unwrap();
@@ -971,6 +1050,10 @@ fn preview_loop(shared: &Shared) {
                     drop(queues);
                     if caught(|| Ok(state.prefetch(&ahead))).unwrap_or(false) {
                         shared.prefetched.fetch_add(1, Ordering::SeqCst);
+                        let view = *lock(&shared.view);
+                        if let Some(shown) = view.filter(|_| lock(&shared.queues).preview.is_none()) {
+                            let _ = caught(|| state.prepare_neighbour_view(shown, &ahead.settings));
+                        }
                     }
                     {
                         let mut q = lock(&shared.queues);

@@ -291,7 +291,7 @@ fn view_latency(
         state.device.poll(wgpu::PollType::wait_indefinitely()).expect("sample fence");
         rx.recv().unwrap().expect("map exposure samples");
         let mapped = bytes.get_mapped_range().expect("mapped exposure samples");
-        let rows = mapped.chunks_exact(STRIP as usize).collect::<Vec<_>>();
+        let (rows, _) = mapped.as_chunks::<{ STRIP as usize }>();
         let changes = rows.windows(2).step_by(step).filter(|pair| pair[0] != pair[1]).count();
         drop(mapped);
         strips.unmap();
