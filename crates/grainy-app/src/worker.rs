@@ -473,11 +473,13 @@ struct ZoomSource {
 }
 
 impl ZoomSource {
+    const PIXEL_BUDGET: usize = 512 * 1024 * 1024;
+
     fn decode(&self) -> Option<&PreparedFull> {
         self.decoded
             .get_or_init(|| {
                 let _span = grainy_core::timing::Span::new("preview.zoom_source");
-                PreparedFull::load(&self.path, &self.settings).ok()
+                PreparedFull::load(&self.path, &self.settings).ok().filter(|p| p.fits_read_ahead(Self::PIXEL_BUDGET))
             })
             .as_ref()
     }
@@ -652,10 +654,10 @@ impl PreviewState {
         let pixels = u64::from(original.0) * u64::from(original.1);
         if job.resolution != Resolution::Fit
             || original.0.max(original.1) as usize <= PREVIEW_SIZE
-            || pixels > (512 << 20) / 12
+            || pixels > ZoomSource::PIXEL_BUDGET as u64 / 12
             || !crate::commands::raw::is_raw_path(&job.path)
             || self.sources.iter().any(|s| {
-                s.resolution == Resolution::Full
+                (s.resolution == Resolution::Full || s.photo.has_spatial_gain_map())
                     && s.path == job.path
                     && s.load_settings == LoadSettings::new(&job.path, &job.settings)
             })

@@ -334,6 +334,15 @@ impl Photo {
         }
     }
 
+    /// Camera calibration can carry a spatial table in addition to the RGB pixels.
+    /// Pixel-budgeted background caches leave these originals to the foreground loader.
+    pub fn has_spatial_gain_map(&self) -> bool {
+        matches!(self, Self::Camera(c) if {
+            let info = c.raw_info();
+            info.gain_table_map.is_some() || info.base_profile.as_ref().is_some_and(|p| p.gain_map.is_some())
+        })
+    }
+
     /// The pixels (camera-space for a camera frame).
     pub fn pixels(&self) -> &Image {
         self.source().pixels()

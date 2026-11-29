@@ -138,6 +138,13 @@ pub fn truthy(value: &Value) -> bool {
 }
 
 impl Settings {
+    /// Non-default extensions can change RAW, film, colour or detail processing.
+    pub fn has_extended_edits(&self) -> bool {
+        OPTIONAL_KEYS.iter().any(|key| {
+            self.0.get(*key).is_some_and(|v| !equivalent(v, &default_map()[*key]))
+        })
+    }
+
     /// The film stock's normal strength and the optional Develop preset Amount.
     pub fn film_mix(&self) -> f64 {
         let strength = self.f64("film_strength").clamp(0., 100.) / 100.;

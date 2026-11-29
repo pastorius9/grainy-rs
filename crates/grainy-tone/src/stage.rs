@@ -353,7 +353,7 @@ pub fn develop_tone(a: &Image, s: &Settings, film: Option<FilmRender<'_>>) -> Re
     // Common path (no local tone map, no film look, no custom DRT): fuse linear_prepare,
     // shoulder/rolloff, sRGB encode, legacy shadows/highlights, and Finish into a single
     // flat parallel pass writing directly into the output image (no nested Rayon or concat).
-    if local.is_none() && film.is_none() && !mapping::active(s) {
+    if local.is_none() && film.is_none() && !mapping::active(s) && !s.has_extended_edits() {
         let finish = Finish::new(s)?;
         let exposure = 2f64.powf(s.f64("exposure")) as f32;
         let gain = white_balance(s);

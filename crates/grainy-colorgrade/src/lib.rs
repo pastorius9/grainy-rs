@@ -40,7 +40,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// mixer, curves, calibration, point colour, grading, camera matrix, HDR wrapper, or photo filter).
 pub fn is_identity(s: &Settings) -> Result<bool> {
     let params = ColorParams::from_settings(s)?;
-    Ok(!params.hdr
+    Ok(!s.has_extended_edits()
+        && !params.hdr
         && !s.bool("photo_filter_enabled")
         && params.saturation == 0.0
         && params.vibrance == 0.0

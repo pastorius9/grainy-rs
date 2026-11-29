@@ -42,6 +42,11 @@ pub struct PreparedFull {
 }
 
 impl PreparedFull {
+    /// The decoded RGB frame and its calibration must fit the worker's read-ahead policy.
+    pub fn fits_read_ahead(&self, pixel_budget: usize) -> bool {
+        !self.photo.has_spatial_gain_map() && self.photo.pixels().len() <= pixel_budget / size_of::<f32>()
+    }
+
     /// Use the foreground loader and record the file identity alongside the immutable pixels.
     pub fn load(path: &Path, settings: &Settings) -> Result<Self> {
         let is_raw = RAW_EXTENSIONS.contains(&extension(path).as_str());
@@ -113,6 +118,9 @@ mod tests {
         std::fs::copy(grainy_testkit::root().join("golden/rawload/_files/bayer0.dng"), &path).unwrap();
         let settings = grainy_core::defaults();
         let pending = PreparedFull::load(&path, &settings).unwrap();
+        let bytes = pending.photo.pixels().len() * size_of::<f32>();
+        assert!(pending.fits_read_ahead(bytes));
+        assert!(!pending.fits_read_ahead(bytes - 1));
         assert!(for_export(&path, &settings).is_none());
         let mtime = path.metadata().unwrap().modified().unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
