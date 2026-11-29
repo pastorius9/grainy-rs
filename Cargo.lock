@@ -1944,6 +1944,7 @@ dependencies = [
 name = "grainy-lens"
 version = "0.5.4"
 dependencies = [
+ "flate2",
  "grainy-core",
  "grainy-engine",
  "grainy-geometry",

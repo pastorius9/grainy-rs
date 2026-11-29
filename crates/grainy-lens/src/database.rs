@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use roxmltree::Node;
@@ -91,10 +91,12 @@ pub struct LensRecord {
 #[derive(Clone, Debug, Default)]
 pub struct Database {
     cameras: Vec<Camera>,
+    pub(crate) camera_index: BTreeMap<(String, String), Vec<usize>>,
+    pub(crate) lens_index: BTreeMap<String, Vec<usize>>,
     records: Vec<LensRecord>,
     mounts: BTreeMap<String, Vec<String>>,
     // The native database replaces near-identical entries, while lens_records keeps every XML record.
-    matching_lenses: Vec<Lens>,
+    matching_lenses: BTreeMap<(String, String), Vec<Lens>>,
 }
 
 fn text(node: Node<'_, '_>, name: &str) -> String {
@@ -299,6 +301,9 @@ pub(crate) fn parse_lens(node: Node<'_, '_>) -> Result<Lens> {
 }
 
 pub(crate) fn document(xml: &str) -> Result<roxmltree::Document<'_>> {
+    // Upstream v2 files declare this external DTD. The database is self-contained:
+    // discard the exact declaration without resolving an external resource.
+    let xml = xml.strip_prefix("<!DOCTYPE lensdatabase SYSTEM \"lensfun-database.dtd\">").unwrap_or(xml);
     let upper = xml.to_ascii_uppercase();
     if upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY") {
         return Err(invalid("렌즈 보정 데이터가 올바르지 않습니다."));
@@ -324,10 +329,18 @@ impl Database {
         Ok(db)
     }
 
-    /// The database that is embedded in the program (the unmodified Lensfun XML files of `data/lensfun/`): what
-    /// `lf.Database(load_common=False)` loads from lensfunpy's bundled `db_files` in the oracle.
+    /// Inflate and parse the bundled XML on first use by the app's lens worker.
     pub fn builtin() -> Result<Self> {
-        Self::from_sources(crate::builtin::FILES.iter().copied())
+        use std::io::Read;
+        let mut db = Self::default();
+        let mut xml = String::new();
+        for &(name, data) in crate::builtin::FILES {
+            xml.clear();
+            flate2::read::ZlibDecoder::new(data).read_to_string(&mut xml)?;
+            db.add_xml(&xml, name)?;
+        }
+        db.sort();
+        Ok(db)
     }
 
     /// Number of XML files embedded in the program.
@@ -383,15 +396,8 @@ impl Database {
                 }),
                 "lens" => {
                     let lens = parse_lens(n)?;
-                    if let Some(i) = self.matching_lenses.iter().position(|existing| {
-                        existing.maker.to_lowercase() == lens.maker.to_lowercase()
-                            && existing.model.to_lowercase() == lens.model.to_lowercase()
-                            && (existing.crop_factor - lens.crop_factor).abs() < 0.01
-                    }) {
-                        self.matching_lenses[i] = lens.clone();
-                    } else {
-                        self.matching_lenses.push(lens.clone());
-                    }
+                    let variants =
+                        self.matching_lenses.entry((lens.maker.to_lowercase(), lens.model.to_lowercase())).or_default();
                     let mut xml = String::from("<lensdatabase version=\"1\">");
                     serialize(n, &mut xml);
                     if let Some(t) = n.next_sibling().filter(Node::is_text).and_then(|n| n.text()) {
@@ -402,13 +408,20 @@ impl Database {
                     let crop = text(n, "cropfactor").parse().unwrap_or(1.);
                     self.records.push(LensRecord {
                         id: digest[..20].into(),
-                        maker: lens.maker,
-                        model: lens.model,
+                        maker: lens.maker.clone(),
+                        model: lens.model.clone(),
                         crop,
-                        mounts: lens.mounts,
+                        mounts: lens.mounts.clone(),
                         xml,
                         file: filename.into(),
                     });
+                    if let Some(existing) =
+                        variants.iter_mut().find(|old| (old.crop_factor - lens.crop_factor).abs() < 0.01)
+                    {
+                        *existing = lens;
+                    } else {
+                        variants.push(lens);
+                    }
                 }
                 _ => {}
             }
@@ -419,6 +432,24 @@ impl Database {
     fn sort(&mut self) {
         self.cameras.sort_by(|a, b| (&a.maker, &a.model, &a.variant).cmp(&(&b.maker, &b.model, &b.variant)));
         self.records.sort_by(|a, b| (&a.maker, &a.model).cmp(&(&b.maker, &b.model)).then(a.crop.total_cmp(&b.crop)));
+        for (i, c) in self.cameras.iter().enumerate() {
+            self.camera_index
+                .entry((crate::profile::camera_maker(&c.maker), crate::model_key(&c.model, &c.maker)))
+                .or_default()
+                .push(i);
+        }
+        for (i, r) in self.records.iter().enumerate() {
+            let bare = crate::model_key(&r.model, &r.maker);
+            let mut keys = vec![crate::key(&r.model), format!("{}{bare}", crate::key(&r.maker)), bare];
+            if let Some(alias) = crate::profile::olympus_exif_key(&r.model) {
+                keys.push(alias);
+            }
+            keys.sort();
+            keys.dedup();
+            for key in keys {
+                self.lens_index.entry(key).or_default().push(i);
+            }
+        }
     }
 
     /// Port of `optics.cameras`, in its deterministic order.
@@ -429,24 +460,24 @@ impl Database {
     pub fn lens_records(&self) -> &[LensRecord] {
         &self.records
     }
+    pub(crate) fn record_compatible(&self, r: &LensRecord, c: &Camera) -> bool {
+        self.matching_lenses.get(&(r.maker.to_lowercase(), r.model.to_lowercase())).is_some_and(|variants| {
+            variants.iter().any(|lens| {
+                lens.maker == r.maker
+                    && lens.model == r.model
+                    && format!("{:.3}", lens.crop_factor) == format!("{:.3}", r.crop)
+                    && f64::from(lens.crop_factor) * 0.96 <= f64::from(c.crop_factor)
+                    && lens
+                        .mounts
+                        .iter()
+                        .any(|m| m == &c.mount || self.mounts.get(&c.mount).is_some_and(|v| v.contains(m)))
+            })
+        })
+    }
+
     /// Port of `optics.compatible_lenses` (mount compatibility is directional).
     pub fn compatible_lenses(&self, camera: Option<&Camera>) -> Vec<&LensRecord> {
         let Some(c) = camera else { return self.records.iter().collect() };
-        let valid: BTreeSet<_> = self
-            .matching_lenses
-            .iter()
-            .filter(|lens| {
-                let mount = lens
-                    .mounts
-                    .iter()
-                    .any(|m| m == &c.mount || self.mounts.get(&c.mount).is_some_and(|v| v.contains(m)));
-                mount && f64::from(lens.crop_factor) * 0.96 <= f64::from(c.crop_factor)
-            })
-            .map(|lens| (lens.maker.as_str(), lens.model.as_str(), format!("{:.3}", lens.crop_factor)))
-            .collect();
-        self.records
-            .iter()
-            .filter(|r| valid.contains(&(r.maker.as_str(), r.model.as_str(), format!("{:.3}", r.crop))))
-            .collect()
+        self.records.iter().filter(|r| self.record_compatible(r, c)).collect()
     }
 }

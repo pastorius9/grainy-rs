@@ -173,31 +173,47 @@ fn numeric(v: &Value, k: &str, default: f64) -> Result<f64> {
     Err(invalid(CONDITIONS))
 }
 
+pub(crate) fn camera_maker(maker: &str) -> String {
+    let key = key(maker);
+    match key.as_str() {
+        "olympusimaging" => "olympus".into(),
+        _ => key,
+    }
+}
+
+// Olympus uses a short designation in EXIF, e.g. "OLYMPUS M.12-40mm F2.8".
+// Keep focal length, aperture and generation. Ambiguous compatible entries remain candidates.
+pub(crate) fn olympus_exif_key(model: &str) -> Option<String> {
+    let key = key(model);
+    let rest = key.strip_prefix("olympusmzuikodigital")?;
+    let rest = rest.strip_prefix("ed").unwrap_or(rest);
+    let rest = rest.strip_suffix("pro").unwrap_or(rest);
+    Some(format!("olympusm{rest}"))
+}
+
 impl Database {
     /// Port of `optics.match_metadata`; the oracle uses exact normalized keys, not fuzzy EXIF matching.
     pub fn match_metadata(&self, metadata: &Value) -> Match<'_> {
         let maker = string(metadata, "make");
         let model = string(metadata, "camera");
-        let cameras: Vec<_> = self
-            .cameras()
-            .iter()
-            .filter(|c| {
-                !maker.is_empty()
-                    && !model.is_empty()
-                    && key(&c.maker) == key(maker)
-                    && model_key(&c.model, &c.maker) == model_key(model, maker)
-            })
-            .collect();
-        let camera = if cameras.len() == 1 { Some(cameras[0]) } else { None };
+        let cameras = self.camera_index.get(&(camera_maker(maker), model_key(model, maker)));
+        let camera = match cameras.map(Vec::as_slice) {
+            Some([i]) if !maker.is_empty() && !model.is_empty() => Some(&self.cameras()[*i]),
+            _ => None,
+        };
         let name = string(metadata, "lens");
         let mut candidates = Vec::new();
         if let Some(c) = camera {
             if !name.is_empty() {
-                candidates = self
-                    .compatible_lenses(Some(c))
-                    .into_iter()
-                    .filter(|r| model_key(&r.model, &r.maker) == model_key(name, &r.maker))
-                    .collect();
+                let name_key = key(name);
+                // EXIF may add the lens maker ("FUJIFILM XF...") to the database model.
+                let bare = model_key(name, &c.maker);
+                let mut ids: Vec<_> =
+                    [name_key, bare].iter().filter_map(|k| self.lens_index.get(k)).flatten().copied().collect();
+                ids.sort_unstable();
+                ids.dedup();
+                candidates =
+                    ids.into_iter().map(|i| &self.lens_records()[i]).filter(|r| self.record_compatible(r, c)).collect();
             }
             if candidates.len() > 1 && candidates.iter().all(|r| key(&r.model) == key(&candidates[0].model)) {
                 candidates.sort_by(|a, b| {

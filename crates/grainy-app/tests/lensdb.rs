@@ -36,11 +36,7 @@ fn locations(home: &std::path::Path) -> Locations {
 #[test]
 fn the_database_is_in_the_program() {
     let db = Database::builtin().expect("the embedded database parses");
-    let case = Case::open("app", "lensdb_pairs");
-    let g = case.json();
-    assert_eq!(Database::builtin_file_count() as u64, g["database_files"].as_u64().unwrap());
-    assert_eq!(db.cameras().len() as u64, g["cameras"].as_u64().unwrap());
-    assert_eq!(db.lens_records().len() as u64, g["lenses"].as_u64().unwrap());
+    assert_eq!((Database::builtin_file_count(), db.cameras().len(), db.lens_records().len()), (56, 1059, 1580));
     // Unmodified data under its licence: the notice sits next to the files.
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("grainy-lens").join("data").join("lensfun");
     let notice = std::fs::read_to_string(folder.join("NOTICE")).expect("the notice file");
@@ -90,9 +86,89 @@ fn terms(c: Option<grainy_lens::Calibration>) -> Value {
 }
 
 /// The oracle's automatic choice with its full database equals the Rust choice with the built-in one.
+fn legacy_database() -> Database {
+    use std::io::{Cursor, Read};
+    let mut zip = zip::ZipArchive::new(Cursor::new(include_bytes!("data/lensfun-v1-oracle.zip"))).unwrap();
+    let mut files = Vec::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if name.ends_with(".xml") {
+            let mut xml = String::new();
+            f.read_to_string(&mut xml).unwrap();
+            files.push((name, xml));
+        }
+    }
+    Database::from_sources(files.iter().map(|(n, s)| (n.as_str(), s.as_str()))).unwrap()
+}
+
+#[test]
+fn upstream_preserves_the_oracle_calibrations() {
+    let db = Database::builtin().unwrap();
+    let legacy = legacy_database();
+    assert_eq!(legacy.lens_records().len(), 51);
+    for old in legacy.lens_records() {
+        let current = db.lens_records().iter().find(|r| {
+            r.model.eq_ignore_ascii_case(&old.model) && r.maker.eq_ignore_ascii_case(&old.maker) && r.crop == old.crop
+        });
+        if old.model == "Ricoh GR III & compatibles" {
+            // Upstream removed the base profile; the GW-4 wide converter is a different lens.
+            assert!(current.is_none());
+            continue;
+        }
+        let before = grainy_lens::profile_lens(old).unwrap();
+        let after = grainy_lens::profile_lens(current.unwrap_or_else(|| panic!("missing {}", old.model))).unwrap();
+        assert_eq!(before.distortion, after.distortion, "{}", old.model);
+        assert_eq!(before.tca, after.tca, "{}", old.model);
+        if old.model == "Nikkor AI-S 85mm f/2.0" {
+            assert!(before.vignetting.is_empty());
+            assert_eq!(after.vignetting.len(), 16);
+        } else {
+            assert_eq!(before.vignetting, after.vignetting, "{}", old.model);
+        }
+    }
+}
+
+#[test]
+fn export10_exif_matches_the_current_database() {
+    let db = Database::builtin().unwrap();
+    let oracle = Case::open("app", "lensdb_pairs");
+    let cases = oracle.json()["cases"].as_array().unwrap();
+    // Same camera, make, lens, focal length and aperture as photo_info on the ten CC0 RAWs.
+    for (file, expected) in [
+        ("Canon_EOS-5D-Mark-IV", None),
+        ("Canon_EOS-R6_Canon_EOS_R6_RAW", Some("Canon RF 70-200mm F2.8L IS USM")),
+        ("Fujifilm_X-T3", Some("XF35mmF2 R WR")),
+        ("Nikon_D750", None),
+        ("Nikon_Z-6", Some("Nikkor Z 24-70mm f/4 S")),
+        ("Olympus_E-M1MarkII", Some("Olympus M.Zuiko Digital ED 12-40mm f/2.8 Pro")),
+        ("Panasonic_DC-GH5", None),
+        ("Pentax_K-1", None),
+        ("Ricoh_GR-III", None),
+        ("Sony_ILCE-7M3", Some("FE 16-35mm f/2.8 GM")),
+    ] {
+        let prefix = format!("sample:{file}");
+        let info =
+            &cases.iter().find(|v| v["origin"].as_str().is_some_and(|v| v.starts_with(&prefix))).unwrap()["metadata"];
+        let found = db.match_metadata(info);
+        let camera = found.camera.unwrap_or_else(|| panic!("camera {file}"));
+        assert_eq!(
+            found.candidates.iter().map(|r| r.model.as_str()).collect::<Vec<_>>(),
+            expected.into_iter().collect::<Vec<_>>(),
+            "{file}"
+        );
+        let (profile, _) = db.automatic_profile(info);
+        assert_eq!(profile.as_ref().and_then(|p| p["name"].as_str()), expected, "{file}");
+        if let Some(p) = profile {
+            assert_eq!(p["crop"].as_f64(), Some(f64::from(camera.crop_factor)));
+        }
+    }
+}
+
 #[test]
 fn the_automatic_choice_equals_the_oracles() {
-    let db = Database::builtin().unwrap();
+    // The oracle pins XML hashes and numeric terms from Lensfun v1. Keep its original inputs.
+    let db = legacy_database();
     let case = Case::open("app", "lensdb_pairs");
     let cases = case.json()["cases"].as_array().unwrap();
     let (mut with_profile, mut samples, mut pairs, mut makers) = (0, 0, 0, std::collections::BTreeSet::new());

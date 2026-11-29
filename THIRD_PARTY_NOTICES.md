@@ -39,12 +39,10 @@ Redistributable), which is shipped beside the Windows executables.
 
 ## Data
 
-- **Lensfun lens database** (built into the program): the 55 XML files of Lensfun 0.3.4.0 as shipped with
-  lensfunpy 1.18.0, unmodified, in `crates/grainy-lens/data/lensfun/`. Copyright Lensfun contributors and the
-  calibration contributors named in the XML files. Source: <https://lensfun.github.io/>,
-  <https://github.com/lensfun/lensfun/tree/master/data/db>. Licence: Creative Commons Attribution-ShareAlike 3.0
-  Unported (CC BY-SA 3.0), <https://creativecommons.org/licenses/by-sa/3.0/legalcode>. The database stays under
-  this licence, separately from Grainy's MIT code. Attribution does not imply endorsement.
+- **Lens correction data: Lensfun project and contributors, CC BY-SA 3.0**. The application embeds all 56
+  unmodified [upstream XML files](https://github.com/lensfun/lensfun/tree/37238fcef563196fb798f6151cb9023968b26c40/data/db) in compressed form. The calibration contributors are credited
+  in the files. The [CC BY-SA 3.0 Unported licence](https://creativecommons.org/licenses/by-sa/3.0/legalcode)
+  applies separately to the data. See `crates/grainy-lens/data/lensfun/NOTICE`.
 - **CIE colorimetric data** (`crates/grainy-color/assets/`, `crates/grainy-film/assets/film/colorimetry.json`):
   CC BY-SA 4.0, see the NOTICE files there.
 - **Film and paper data** (`crates/grainy-film/assets/film/`): numbers from the makers' published data sheets;

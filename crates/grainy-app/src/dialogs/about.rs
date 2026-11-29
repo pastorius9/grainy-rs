@@ -62,7 +62,7 @@ impl MessageBox {
 }
 
 /// The attribution of the embedded Lensfun database (also in `THIRD_PARTY_NOTICES.md`).
-pub const LENSFUN_NOTICE: &str = "렌즈 보정 데이터베이스는 Lensfun(https://lensfun.github.io/)의 것으로, CC BY-SA 3.0 라이선스(https://creativecommons.org/licenses/by-sa/3.0/)에 따라 수정 없이 들어 있습니다. 저작권은 Lensfun 기여자들에게 있습니다.";
+pub const LENSFUN_NOTICE: &str = "렌즈 보정 데이터: Lensfun 프로젝트 및 기여자, CC BY-SA 3.0";
 
 /// Port of `show_about`: the version and the notice of the licences and trademarks. The version line names the Rust
 /// build and its own version (`Grainy RS 0.2.1`), not the oracle's.
@@ -108,7 +108,15 @@ impl Dialog for MessageBox {
                         ui.painter().galley(rect.min, text, t::TEXT);
                         if !self.informative.is_empty() {
                             ui.add_space(8.0);
-                            widgets::label(ui, &self.informative, t::TEXT, t::FONT_SIZE);
+                            if self.id == "about" {
+                                let (body, notice) =
+                                    self.informative.rsplit_once("\n\n").unwrap_or((&self.informative, ""));
+                                widgets::label(ui, body, t::TEXT, t::FONT_SIZE);
+                                ui.add_space(8.0);
+                                ui.hyperlink_to(notice, "https://lensfun.github.io/");
+                            } else {
+                                widgets::label(ui, &self.informative, t::TEXT, t::FONT_SIZE);
+                            }
                         }
                     });
                 });

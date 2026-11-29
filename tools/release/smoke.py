@@ -143,8 +143,8 @@ def exercise(c: Checks, app: Path, cli: Path, tmp: Path, timeout: float):
     if report:
         lens = report.get('lens_database', {})
         count = lens.get('lenses')
-        c.check(lens.get('source') == 'builtin' and isinstance(count, int) and count > 0,
-                'the built-in lens database is found',
+        c.check(lens.get('source') == 'builtin' and (lens.get('files'), count, lens.get('cameras')) == (56, 1580, 1059),
+                'the complete bundled Lensfun database is found',
                 f"{lens.get('files')} XML files, {count} lenses, {lens.get('cameras')} cameras"
                 if lens.get('source') == 'builtin' and 'error' not in lens else str(lens))
         c.check(report.get('offline') is True, 'the network switch is off in the app')
