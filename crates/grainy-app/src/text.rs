@@ -186,6 +186,17 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("별점:", "Rating:"),
     ("라벨:", "Label:"),
     ("방향:", "Orientation:"),
+    ("중복본만 선택", "Select Duplicates"),
+    ("모두 선택", "Select All"),
+    ("선택 해제", "Clear Selection"),
+    ("{0}개 선택됨", "{0} selected"),
+    ("라이브러리에서 선택", "Select in Library"),
+    ("[새 컬렉션 만들기…]", "[Create new collection…]"),
+    ("중복 파일", "Duplicates"),
+    ("{0}장을 라이브러리에서 선택했습니다.", "Selected {0} photo(s) in Library."),
+    ("{0}장을 제외 표시했습니다.", "Flagged {0} photo(s) as rejected."),
+    ("{0}장을 컬렉션에 추가했습니다.", "Added {0} photo(s) to collection."),
+    ("중복 사진을 추가할 컬렉션", "Collection to add duplicates to"),
 ];
 
 /// The translation of `source` for the current language: the app's table first, then the oracle's.
