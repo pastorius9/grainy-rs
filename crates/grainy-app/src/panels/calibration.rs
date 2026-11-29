@@ -288,7 +288,7 @@ fn raw_profile(ui: &mut Ui, cx: &mut AppContext, width: f32) {
         usable = false;
     }
     widgets::muted(ui, &raw_note(usable, offline, info));
-    cx.setting_checkbox(ui, "embedded_gain_map", "DNG 내장 게인 맵");
+    cx.setting_checkbox(ui, "embedded_gain_map", &tr("DNG 내장 게인 맵"));
     let has_profile = grainy_core::settings::truthy(cx.settings().value("dcp_profile"));
     let buttons = [
         ("DCP 파일 직접 불러오기", "raw.load_dcp", usable),

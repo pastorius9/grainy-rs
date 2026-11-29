@@ -1032,7 +1032,11 @@ impl AppContext {
             resolution,
             display: crate::display::revision(self),
             hdr: crate::hdr::revision(self),
-            view: if hover.is_some() { Some(self.view_need.unwrap_or(768).min(768)) } else {self.view_need.filter(|_| resolution == Resolution::Fit)},
+            view: if hover.is_some() {
+                Some(self.view_need.unwrap_or(768).min(768))
+            } else {
+                self.view_need.filter(|_| resolution == Resolution::Fit)
+            },
             tile: tile.map(|r| r.map(f32::to_bits)),
         };
         // Refresh the reduced whole-image background and its histogram before painting
