@@ -1444,7 +1444,22 @@ pub mod import {
             grainy_engine::files::Cms::for_loading().profile_bytes(&grainy_codecs::Profile::Named("sRGB".into())).ok();
         // Each RAW needs its own LibRaw unpack and develop. Bound the number of live decodes;
         // publish on the catalogue thread in scan order, retaining deterministic ids and errors.
-        let lanes = (rayon::current_num_threads() / 4).clamp(1, 4);
+        let cores = (rayon::current_num_threads() / 3).clamp(1, 8);
+        let lanes = if cores <= 4 {
+            cores
+        } else {
+            // Allow extra live decodes only when the system can spare a GiB per lane
+            // in addition to two GiB for the foreground editor.
+            let available = sysinfo::System::new().map_or(0, |mut system| {
+                system.refresh_memory();
+                system.available_memory()
+            });
+            if available == 0 {
+                4
+            } else {
+                cores.min((available / (1 << 30)).saturating_sub(2).clamp(1, 8) as usize)
+            }
+        };
         let previews = queue
             .chunks(lanes)
             .take_while(|_| !cancel.load(std::sync::atomic::Ordering::Relaxed))
