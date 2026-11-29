@@ -6,6 +6,7 @@ import unittest
 import layout
 import make_public
 import notices
+import publish_release
 import scan_public
 
 
@@ -32,6 +33,26 @@ class PublicationTests(unittest.TestCase):
         workflow = (make_public.REPO / '.github/workflows/build.yml').read_text(encoding='utf-8')
         self.assertNotIn('!cancelled()', workflow)
         self.assertIn('Clippy (Apple Silicon)', workflow)
+
+    def test_signpath_steps_are_guarded_and_pinned(self):
+        workflow = (make_public.REPO / '.github/workflows/build.yml').read_text(encoding='utf-8')
+        self.assertIn(
+            'signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b',
+            workflow,
+        )
+        self.assertIn("vars.SIGNPATH_ORGANIZATION_ID != ''", workflow)
+        self.assertNotIn('GrainyRS-${{ steps.version.outputs.version }}-windows-x64-unsigned', workflow)
+
+    def test_release_notes_append_signing_policy_once(self):
+        body = publish_release.append_signing_policy('## Grainy RS 0.5.4\n\nFixes.', 'pastorius9/grainy-rs')
+        self.assertIn('### Code signing policy', body)
+        self.assertIn(
+            'Free code signing provided by [SignPath.io](https://about.signpath.io), '
+            'certificate by [SignPath Foundation](https://signpath.org)',
+            body,
+        )
+        self.assertIn('https://github.com/pastorius9/grainy-rs/blob/main/CODE_SIGNING_POLICY.md', body)
+        self.assertEqual(publish_release.append_signing_policy(body, 'pastorius9/grainy-rs'), body)
 
     def test_binary_path_check_handles_foreign_slashes_case_and_utf16(self):
         with TemporaryDirectory() as tmp:
