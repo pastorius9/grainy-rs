@@ -32,6 +32,9 @@ fn py_min(a: f64, b: f64) -> f64 {
 
 /// Port of `padding`: pixels to add (left and right, top and bottom) so the whole turned photo stays visible.
 pub fn padding(angle: f64, width: usize, height: usize) -> (usize, usize) {
+    if !angle.is_finite() {
+        return (0, 0);
+    }
     let a = angle.to_radians();
     let (cos, sin) = (a.cos().abs(), a.sin().abs());
     let (w, h) = (width as f64, height as f64);
@@ -47,6 +50,16 @@ pub fn valid(crop: [f64; 4], angle: f64, width: f64, height: f64) -> bool {
 
 /// Port of `valid` with an explicit tolerance.
 pub fn valid_with(crop: [f64; 4], angle: f64, width: f64, height: f64, tolerance: f64) -> bool {
+    if !angle.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || !tolerance.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || crop.iter().any(|v| !v.is_finite())
+    {
+        return false;
+    }
     let [x0, y0, x1, y1] = crop;
     if x0 < -tolerance || y0 < -tolerance || x1 > 1.0 + tolerance || y1 > 1.0 + tolerance || x1 <= x0 || y1 <= y0 {
         return false;
@@ -66,14 +79,21 @@ pub fn valid_with(crop: [f64; 4], angle: f64, width: f64, height: f64, tolerance
 
 /// Port of `ratio`: width over height of a crop in pixels.
 pub fn ratio(crop: [f64; 4], width: f64, height: f64) -> f64 {
+    if crop.iter().any(|v| !v.is_finite()) || !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0
+    {
+        return 1.0;
+    }
     (crop[2] - crop[0]) * width / py_max(1e-9, (crop[3] - crop[1]) * height)
 }
 
 /// Port of `largest`: the largest centred crop of the given aspect (width over height in pixels). `None` or a
 /// zero aspect (falsy in Python) means the canvas's own aspect.
 pub fn largest(angle: f64, width: f64, height: f64, aspect: Option<f64>) -> [f64; 4] {
+    if !angle.is_finite() || !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return FULL;
+    }
     let aspect = match aspect {
-        Some(a) if a != 0.0 => a,
+        Some(a) if a.is_finite() && a > 0.0 => a,
         _ => width / height,
     };
     let (half_width, half_height, cos, sin) = extent(angle, width, height);
@@ -83,7 +103,12 @@ pub fn largest(angle: f64, width: f64, height: f64, aspect: Option<f64>) -> [f64
     y = py_min(y, height / 2.0);
     y = py_min(y, width / 2.0 / aspect);
     let x = aspect * y;
-    [0.5 - x / width, 0.5 - y / height, 0.5 + x / width, 0.5 + y / height]
+    let out = [0.5 - x / width, 0.5 - y / height, 0.5 + x / width, 0.5 + y / height];
+    if out.iter().all(|v| v.is_finite()) {
+        out
+    } else {
+        FULL
+    }
 }
 
 fn scaled(crop: [f64; 4], factor: f64) -> [f64; 4] {
@@ -151,22 +176,54 @@ pub fn refit(
     height: f64,
     aspect: Option<f64>,
 ) -> Option<[f64; 4]> {
-    let current = crop.unwrap_or(FULL);
+    if !previous_angle.is_finite()
+        || !angle.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    let current = match crop {
+        Some(c) if c.iter().all(|v| v.is_finite()) => c,
+        _ => FULL,
+    };
     let current_ratio = ratio(current, width, height);
     let automatic =
         close(&current, &FULL) || close(&current, &largest(previous_angle, width, height, Some(current_ratio)));
     let result = if automatic {
         let aspect = match aspect {
-            Some(a) if a != 0.0 => a,
+            Some(a) if a.is_finite() && a > 0.0 => a,
             _ => current_ratio,
         };
         largest(angle, width, height, Some(aspect))
     } else {
         shrink(current, angle, width, height)
     };
-    if close_with(&result, &FULL, 1e-9) {
+    if !result.iter().all(|v| v.is_finite()) || close_with(&result, &FULL, 1e-9) {
         None
     } else {
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_and_zero_dimensions_never_corrupt_crops() {
+        assert!(!valid([f64::NAN, 0.0, 1.0, 1.0], 0.0, 100.0, 100.0));
+        assert!(!valid([0.0, 0.0, 1.0, 1.0], f64::NAN, 100.0, 100.0));
+        assert!(!valid([0.0, 0.0, 1.0, 1.0], 0.0, 0.0, 100.0));
+        let crop = largest(5.0, 0.0, 0.0, Some(f64::NAN));
+        assert!(crop.iter().all(|v| v.is_finite()));
+        let crop2 = largest(5.0, 100.0, 100.0, Some(-1.0));
+        assert!(crop2.iter().all(|v| v.is_finite()));
+        assert!(refit(Some([f64::NAN, 0.0, 1.0, 1.0]), 0.0, 5.0, 100.0, 100.0, None)
+            .is_none_or(|c| c.iter().all(|v| v.is_finite())));
+        assert_eq!(refit(None, 0.0, f64::INFINITY, 100.0, 100.0, None), None);
+        assert_eq!(padding(f64::NAN, 100, 100), (0, 0));
     }
 }
