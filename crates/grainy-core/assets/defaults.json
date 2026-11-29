@@ -1,4 +1,11 @@
 {
+ "film_preset_amount": 100,
+ "bw_mix": [0, 0, 0, 0, 0, 0, 0, 0],
+ "shadows_tint": 0,
+ "embedded_gain_map": false,
+ "dcp_amount": 100.0,
+ "creative_profile": null,
+ "profile_amount": 100.0,
  "aspect_scale": 0.0,
  "blacks": 0.0,
  "ca_blue": 0.0,

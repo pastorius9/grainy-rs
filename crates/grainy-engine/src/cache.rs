@@ -9,7 +9,9 @@ use std::sync::Arc;
 use grainy_core::{Image, Settings};
 
 /// Settings of the RAW camera colour stage (`rawcolor.RAW_KEYS` and `negative`).
-pub const RAW_KEYS: [&str; 11] = [
+pub const RAW_KEYS: [&str; 13] = [
+    "embedded_gain_map",
+    "dcp_amount",
     "raw_mode",
     "raw_kelvin",
     "raw_tint",
@@ -51,7 +53,7 @@ pub const GEOMETRY_KEYS: [&str; 25] = [
     "upright_crop",
 ];
 /// Settings of the tone stage (`engine.TONE_KEYS`).
-pub const TONE_KEYS: [&str; 23] = [
+pub const TONE_KEYS: [&str; 24] = [
     "exposure",
     "temperature",
     "tint",
@@ -69,6 +71,7 @@ pub const TONE_KEYS: [&str; 23] = [
     "tone_version",
     "film_look",
     "film_strength",
+    "film_preset_amount",
     "working_space",
     "tone_mapping",
     "drt_contrast",
@@ -77,7 +80,10 @@ pub const TONE_KEYS: [&str; 23] = [
     "drt_white",
 ];
 /// Settings of the colour stage (`engine.COLOR_KEYS`).
-pub const COLOR_KEYS: [&str; 16] = [
+pub const COLOR_KEYS: [&str; 19] = [
+    "creative_profile",
+    "profile_amount",
+    "shadows_tint",
     "saturation",
     "vibrance",
     "mixer_mode",
@@ -96,7 +102,7 @@ pub const COLOR_KEYS: [&str; 16] = [
     "monochrome",
 ];
 /// Settings of the detail stage (`engine.DETAIL_KEYS`).
-pub const DETAIL_KEYS: [&str; 22] = [
+pub const DETAIL_KEYS: [&str; 23] = [
     "ai_denoise",
     "noise_luma",
     "noise_color",
@@ -105,6 +111,7 @@ pub const DETAIL_KEYS: [&str; 22] = [
     "texture",
     "defringe",
     "monochrome",
+    "bw_mix",
     "clarity",
     "sharpen",
     "sharpen_radius",
@@ -135,7 +142,7 @@ pub fn settings_key(s: &Settings, keys: &[&str]) -> String {
         out.push_str(key);
         out.push_str("\":");
         let value = s.value(key);
-        if *key == "dcp_profile" && value.is_object() {
+        if matches!(*key, "dcp_profile" | "creative_profile") && value.is_object() {
             // Hash the actual record, never trust its self-reported digest. Later stages nest this key.
             use sha2::{Digest, Sha256};
             let mut hash = Sha256::new();

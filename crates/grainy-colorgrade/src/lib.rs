@@ -7,6 +7,7 @@
 
 pub mod auto_color;
 pub mod convert;
+pub mod lut;
 pub mod params;
 pub mod photo_filter;
 pub mod point_color;
@@ -74,7 +75,29 @@ pub fn develop_color_with(image: &Image, s: &Settings, on_point_input: Option<Po
         None
     };
     let a = color_tools(mixed.as_ref().unwrap_or(image), &params, on_point_input)?;
-    Ok(if s.bool("photo_filter_enabled") { photo_filter::apply(&a, s) } else { a })
+    let mut a = if s.bool("photo_filter_enabled") { photo_filter::apply(&a, s) } else { a };
+    let tint = s.f32("shadows_tint") * 0.01;
+    if tint != 0. {
+        use ndarray::{Axis, Zip};
+        Zip::from(a.lanes_mut(Axis(2))).par_for_each(|mut p| {
+            let y = ((p[0] * 0.2126 + p[1] * 0.7152) + p[2] * 0.0722).clamp(0., 1.);
+            let delta = tint * y * (1. - y) * (1. - y);
+            p[0] += delta;
+            p[1] -= delta * 0.3982;
+            p[2] += delta;
+        });
+    }
+    if let Some((lut, amount)) = lut::active(s)? {
+        use ndarray::{Axis, Zip};
+        Zip::from(a.lanes_mut(Axis(2))).par_for_each(|mut pixel| {
+            let input = [pixel[0], pixel[1], pixel[2]];
+            let mapped = lut.sample(input);
+            for c in 0..3 {
+                pixel[c] = input[c] + (mapped[c] - input[c]) * amount;
+            }
+        });
+    }
+    Ok(a)
 }
 
 /// Port of `luma/hdr.py color_operation`: runs a bounded colour operation on pixels divided by their per-pixel

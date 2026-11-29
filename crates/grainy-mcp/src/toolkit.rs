@@ -221,6 +221,7 @@ fn local_minutes(created: &Value) -> String {
 /// that needs the window is Busy, as the oracle's tools without a GuiCall).
 #[derive(Clone)]
 pub struct GrainyTools {
+    develop_tools: bool,
     service: Arc<McpService>,
     gui: Option<Arc<dyn Gui>>,
 }
@@ -228,7 +229,13 @@ pub struct GrainyTools {
 impl GrainyTools {
     /// The tools of `service`, reaching the window through `gui`.
     pub fn new(service: Arc<McpService>, gui: Option<Arc<dyn Gui>>) -> Self {
-        Self { service, gui }
+        Self { service, gui, develop_tools: false }
+    }
+
+    /// Publish the Develop controls supported by the native editor.
+    pub fn with_develop_tools(mut self) -> Self {
+        self.develop_tools = true;
+        self
     }
 
     /// The service.
@@ -1605,17 +1612,27 @@ fn write_batch(
 
 impl Tools for GrainyTools {
     fn definitions(&self) -> &[Value] {
-        definitions()
+        if self.develop_tools {
+            crate::tools::develop_definitions()
+        } else {
+            definitions()
+        }
     }
 
     /// Port of `Tools.call`: check the arguments, run the tool and map its outcome to `{content, isError}`.
     fn call(&self, name: &str, arguments: &Value, _modern: bool, deadline: Instant) -> ToolResult {
-        call_checked(name, arguments, || {
+        let run = || {
             let outcome = self.run(name, arguments, deadline);
             if let Err(ToolError::Other { last }) = &outcome {
                 self.service.note(name, &format!("failed: {last}"));
             }
             outcome
-        })
+        };
+        if self.develop_tools && name == "apply_edits" {
+            let tool = self.definitions().iter().find(|v| v["name"] == name).expect("registered apply_edits");
+            crate::tools::call_with_schema(&tool["inputSchema"], arguments, run)
+        } else {
+            call_checked(name, arguments, run)
+        }
     }
 }

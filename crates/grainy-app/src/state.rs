@@ -232,6 +232,10 @@ impl EditState {
         &self.history
     }
 
+    pub(crate) fn clear_history(&mut self) {
+        self.history.clear();
+    }
+
     pub(crate) fn journal(&self) -> &[Change] {
         &self.journal
     }

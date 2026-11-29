@@ -5,6 +5,7 @@
 //! Ports `luma/lua_data.py`, `luma/adobe_develop.py`, `luma/adobe_preset.py`, `luma/adobe_history.py` (without
 //! `transfer`, which writes the catalog) and `luma/smart_rules.py`.
 
+pub mod creative;
 pub mod develop;
 pub mod error;
 pub mod history;

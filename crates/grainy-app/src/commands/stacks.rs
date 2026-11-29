@@ -133,7 +133,51 @@ pub fn save(cx: &mut AppContext, name: &str) {
     if name.is_empty() || cx.doc.current().is_none() {
         return;
     }
-    op(cx, StackOp::Snapshot { name: name.to_owned() });
+    if op(cx, StackOp::Snapshot { name: name.to_owned() }).is_some() {
+        cx.state::<SnapshotPanel>().owner = None;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SnapshotPanel {
+    owner: Option<(u64, u64)>,
+    rows: Vec<SnapshotRow>,
+}
+
+pub(crate) fn snapshot_step(cx: &mut AppContext, settings: grainy_core::Settings) {
+    let owner = (cx.document_generation, cx.doc.current_id());
+    cx.open_dialog(Box::new(snapshots::name_box(move |cx, name| {
+        let name = name.trim();
+        if !name.is_empty()
+            && owner == (cx.document_generation, cx.doc.current_id())
+            && op(cx, StackOp::SnapshotStep { name: name.into(), settings }).is_some()
+        {
+            cx.state::<SnapshotPanel>().owner = None;
+        }
+    })));
+}
+
+pub(crate) fn sidebar(cx: &mut AppContext, ui: &mut eframe::egui::Ui) {
+    let owner = (cx.document_generation, cx.doc.current_id());
+    if cx.state::<SnapshotPanel>().owner != Some(owner) {
+        let rows = list(cx);
+        *cx.state::<SnapshotPanel>() = SnapshotPanel { owner: Some(owner), rows };
+    }
+    if ui.button(crate::text::tr("현재 보정 스냅샷 저장")).clicked() {
+        cx.run("snapshots.save");
+    }
+    let panel = cx.state::<SnapshotPanel>();
+    let mut selected = None;
+    eframe::egui::ScrollArea::vertical().id_salt("snapshot_rows").max_height(135.0).show(ui, |ui| {
+        for row in &panel.rows {
+            if ui.selectable_label(false, &row.name).on_hover_text(&row.created).clicked() {
+                selected = Some(row.clone());
+            }
+        }
+    });
+    if let Some(row) = selected {
+        restore(cx, &row);
+    }
 }
 
 /// The open photo's snapshots, newest first (`catalog.snapshots(current_id)`).

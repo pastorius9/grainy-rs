@@ -99,6 +99,8 @@ pub struct Profile {
     pub hs_encoding: i32,
     /// dcp.parse_tags look encoding.
     pub look_encoding: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gain_map: Option<crate::proraw::ProfileGainTableMap>,
     /// dcp.parse_tags tone curve.
     pub curve: Vec<[f64; 2]>,
 }
@@ -128,6 +130,7 @@ impl Default for Profile {
             hs2: None,
             hs3: None,
             look: None,
+            gain_map: None,
             hs_encoding: 0,
             look_encoding: 0,
             curve: vec![[0., 0.], [1., 1.]],
@@ -219,8 +222,8 @@ fn curve_valid(curve: &[[f64; 2]]) -> Result<()> {
 }
 /// Port of dcp.parse_tags, shared with rawcolor.read_dng_calibration.
 pub fn parse_tags(tags: &BTreeMap<u16, Tag>, little_endian: bool) -> Result<Profile> {
-    if [52525, 52543, 52544].iter().any(|t| tags.contains_key(t)) {
-        return Err(invalid("RGB/spatial gain tables are unsupported"));
+    if tags.contains_key(&52543) {
+        return Err(invalid("Unsupported DNG RGBTables (52543)"));
     }
     if let Some(t) = tags.get(&52551) {
         let b = t.bytes().ok_or_else(|| invalid("invalid output range tag"))?;
@@ -246,6 +249,17 @@ pub fn parse_tags(tags: &BTreeMap<u16, Tag>, little_endian: bool) -> Result<Prof
     };
     if p.cm1.is_none() || p.exposure.abs() > 10. {
         return Err(invalid("missing ColorMatrix1 or invalid exposure"));
+    }
+    if let Some(tag) = tags.get(&crate::proraw::TAG_PROFILE_GAIN_TABLE_MAP) {
+        p.gain_map = Some(crate::proraw::ProfileGainTableMap::parse(
+            tag.bytes().ok_or_else(|| invalid("Invalid gain table type"))?,
+        )?);
+    }
+    if let Some(tag) = tags.get(&52544) {
+        p.gain_map = Some(crate::proraw::ProfileGainTableMap::parse_v2(
+            tag.bytes().ok_or_else(|| invalid("Invalid gain table type"))?,
+            little_endian,
+        )?);
     }
     let triple = p.cm3.is_some();
     if triple && (p.cm2.is_none() || [50778, 50779, 52529].iter().any(|t| !tags.contains_key(t))) {

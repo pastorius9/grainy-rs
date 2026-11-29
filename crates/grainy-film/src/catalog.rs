@@ -196,6 +196,9 @@ fn python_float(value: Option<&Value>, missing: f64) -> f64 {
 /// unless it was changed. Keys in `explicit` are left as they are.
 pub fn with_film(settings: &Settings, name: &str, explicit: &[&str]) -> Settings {
     let mut result = settings.clone();
+    if settings.str("film_look") != name {
+        result.0.remove("film_preset_amount");
+    }
     let previous = result.0.get("film_look").and_then(Value::as_str).unwrap_or("").to_owned();
     if let Some(before) = grain_settings(&previous) {
         let unchanged = before

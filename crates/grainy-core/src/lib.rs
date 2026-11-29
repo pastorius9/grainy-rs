@@ -6,6 +6,7 @@
 pub mod analysis;
 pub mod formats;
 pub mod local_time;
+pub mod lut;
 pub mod numpy;
 pub mod panel_keys;
 pub mod parallel;

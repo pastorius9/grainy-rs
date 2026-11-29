@@ -450,12 +450,18 @@ impl Document for Session {
         std::mem::take(&mut self.commits)
     }
 
-    fn history(&self) -> Vec<HistoryEntry> {
+    fn history_rows(&self) -> std::borrow::Cow<'_, [HistoryEntry]> {
         self.edit
             .history()
             .iter()
             .map(|label| HistoryEntry { label: label.clone(), created: String::new(), settings: None })
-            .collect()
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    fn clear_history(&mut self) -> Result<(), String> {
+        self.edit.clear_history();
+        Ok(())
     }
 
     fn copy(&mut self) -> bool {

@@ -81,9 +81,11 @@ pub(crate) fn offline(
     let image = Array3::from_shape_vec(pixels.shape, pixels.values).map_err(|e| failed("ValueError", e))?;
     let info = info.as_object().cloned().unwrap_or_default();
     let photo = if truthy(info.get("raw_native").unwrap_or(&Value::Null)) {
-        let raw: grainy_raw::rawcolor::CameraInfo =
-            serde_json::from_value(info.get("raw_info").cloned().unwrap_or_default())
-                .map_err(|e| failed("ValueError", e))?;
+        let raw = grainy_raw::rawcolor::CameraInfo::from_offline(
+            info.get("raw_info").cloned().unwrap_or_default(),
+            info.get("source_orientation").and_then(Value::as_u64),
+        )
+        .map_err(|e| failed("ValueError", e))?;
         Photo::Camera(Box::new(CameraSource::new(image, raw).map_err(|e| failed("ValueError", e))?))
     } else {
         Photo::Linear(image)

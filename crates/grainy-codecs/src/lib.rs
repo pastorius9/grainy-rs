@@ -1,5 +1,6 @@
 //! Ports of `luma/engine.py`, `rasterio.py` and `colorio.py`: files to linear pixels and developed pixels to files.
 
+pub mod big_table;
 mod hdr_avif;
 mod jpeg;
 #[allow(unsafe_code)]

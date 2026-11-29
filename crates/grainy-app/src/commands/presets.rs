@@ -102,14 +102,14 @@ pub fn built_in() -> &'static [(String, Value)] {
 /// Port of `all_presets` in `refresh_presets`: the built-in presets, then the catalogue's (a user preset named
 /// like a built-in one takes its place in the list, as a Python dict merge does).
 pub fn all_presets(user: &[(String, Value)]) -> Vec<(String, Value)> {
-    let mut all: Vec<(String, Value)> = built_in().to_vec();
-    for (name, value) in user {
-        match all.iter_mut().find(|(n, _)| n == name) {
-            Some(slot) => slot.1 = value.clone(),
-            None => all.push((name.clone(), value.clone())),
-        }
-    }
-    all
+    preset_rows(user).into_iter().cloned().collect()
+}
+
+/// Preserve catalog overrides and order while borrowing the potentially large profile records.
+pub(crate) fn preset_rows(user: &[(String, Value)]) -> Vec<&(String, Value)> {
+    let mut rows: Vec<_> = built_in().iter().map(|row| user.iter().find(|u| u.0 == row.0).unwrap_or(row)).collect();
+    rows.extend(user.iter().filter(|u| !built_in().iter().any(|b| b.0 == u.0)));
+    rows
 }
 
 // ---- where the presets are kept ---------------------------------------------------------------------------------
@@ -409,6 +409,10 @@ pub fn export_text(path: &Path, settings: &Settings) -> String {
 /// What the preset tree and its boxes keep between frames.
 #[derive(Default)]
 pub struct PresetState {
+    hover: Option<(String, PhotoVersion)>,
+    hover_settings: Option<Settings>,
+    hover_revision: u64,
+    applied: Option<AppliedPreset>,
     /// The user presets of the open library (or the session's, in memory).
     pub user: Vec<(String, Value)>,
     /// The library folder `user` was read for (`Some(None)`: no catalogue).
@@ -417,6 +421,166 @@ pub struct PresetState {
     pub open: HashSet<String>,
     /// The clicked row's key.
     pub selected: Option<String>,
+}
+
+type PhotoVersion = (u64, u64, u64);
+
+fn version(cx: &AppContext) -> PhotoVersion {
+    (cx.document_generation, cx.doc.current_id(), cx.doc.edit().version())
+}
+
+struct AppliedPreset {
+    version: PhotoVersion,
+    base: Settings,
+    target: Settings,
+    amount: f64,
+}
+
+/// Preset amount is relative to the settings immediately before application.
+/// Interpolate edit controls, keeping identifiers, masks and geometry intact.
+pub fn at_amount(base: &Settings, target: &Settings, percent: f64) -> Settings {
+    let t = percent.clamp(0.0, 200.0) / 100.0;
+    if t == 0.0 {
+        return base.clone();
+    }
+    if t == 1.0 {
+        return target.clone();
+    }
+    fn interpolate(from: &Value, to: &Value, t: f64) -> Value {
+        match (from, to) {
+            (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+                Value::Array(a.iter().zip(b).map(|(a, b)| interpolate(a, b, t)).collect())
+            }
+            _ => match (from.as_f64(), to.as_f64()) {
+                (Some(a), Some(b)) => Value::from(a + (b - a) * t),
+                _ => to.clone(),
+            },
+        }
+    }
+    // Keep the target control points' x positions and scale their vertical displacement.
+    // The renderer still evaluates the resulting point list with its original curve routine.
+    fn curve_at_amount(from: &Value, to: &Value, t: f64) -> Value {
+        let (Some(base), Some(points)) = (from.as_array(), to.as_array()) else { return to.clone() };
+        let mut out = points.clone();
+        for point in &mut out {
+            let (Some(x), Some(y)) = (point[0].as_f64(), point[1].as_f64()) else { return to.clone() };
+            let mut reference = x;
+            for pair in base.windows(2) {
+                if let (Some(x0), Some(y0), Some(x1), Some(y1)) =
+                    (pair[0][0].as_f64(), pair[0][1].as_f64(), pair[1][0].as_f64(), pair[1][1].as_f64())
+                {
+                    if x >= x0 && x <= x1 && x1 > x0 {
+                        reference = y0 + (y1 - y0) * (x - x0) / (x1 - x0);
+                        break;
+                    }
+                }
+            }
+            point[1] = Value::from((reference + (y - reference) * t).clamp(0., 1.));
+        }
+        Value::Array(out)
+    }
+    let mut result = target.clone();
+    for (key, value) in &mut result.0 {
+        if base.value(key) == value {
+            continue;
+        }
+        if key == "curve" {
+            *value = curve_at_amount(base.value(key), value, t);
+            continue;
+        }
+        if key == "rgb_curves" {
+            if let Some(curves) = value.as_array_mut() {
+                for (i, curve) in curves.iter_mut().enumerate() {
+                    *curve = curve_at_amount(&base.value(key)[i], curve, t);
+                }
+            }
+            continue;
+        }
+        if matches!(
+            key.as_str(),
+            "tone_version"
+                | "detail_version"
+                | "rotation"
+                | "video_time"
+                | "crop"
+                | "raw_neutral"
+                | "lensfun"
+                | "dcp_profile"
+                | "masks"
+                | "healing"
+                | "guides"
+        ) {
+            continue;
+        }
+        if value.is_number() || matches!(key.as_str(), "hsl" | "grading" | "calibration" | "parametric" | "bw_mix") {
+            *value = interpolate(base.value(key), value, t);
+        }
+    }
+    for (asset, amount) in
+        [("film_look", "film_preset_amount"), ("creative_profile", "profile_amount"), ("dcp_profile", "dcp_amount")]
+    {
+        if target.bool(asset) && base.value(asset) != target.value(asset) {
+            result.set(amount, (target.f64(amount) * t).clamp(0., 200.));
+        }
+    }
+    result
+}
+
+fn preset<'a>(user: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+    user.iter().chain(built_in()).find(|(n, _)| n == name).map(|(_, p)| p)
+}
+
+/// Only resolve a row on entering it. Preview submission uses the main renderer's fit cache.
+pub fn hover(cx: &mut AppContext, key: Option<&str>) {
+    let owner = version(cx);
+    let state = cx.state::<PresetState>();
+    if state.hover.as_ref().map(|(k, v)| (k.as_str(), *v)) == key.map(|k| (k, owner)) {
+        return;
+    }
+    state.hover = key.map(|k| (k.to_owned(), owner));
+    state.hover_settings = None;
+    state.hover_revision += 1;
+    let candidate = key.and_then(|k| k.strip_prefix("preset:")).and_then(|n| preset(&state.user, n)).cloned();
+    if let Some(photo) = cx.doc.current() {
+        let settings = if let Some(p) = candidate {
+            applied(&p, cx.settings(), &photo.path, &cx.doc.photo_info(photo.id)).ok()
+        } else {
+            key.and_then(|k| k.strip_prefix("film:")).map(|id| grainy_film::with_film(cx.settings(), id, &[]))
+        };
+        cx.state::<PresetState>().hover_settings = settings;
+    }
+    cx.egui.request_repaint();
+}
+
+pub(crate) fn preview(cx: &AppContext) -> Option<(u64, &Settings)> {
+    let state = cx.state_ref::<PresetState>()?;
+    let (_, owner) = state.hover.as_ref()?;
+    if *owner != version(cx) || cx.before || !cx.sides || !cx.foldouts.contains("presets") {
+        return None;
+    }
+    Some((state.hover_revision, state.hover_settings.as_ref()?))
+}
+
+pub(crate) fn amount(cx: &AppContext) -> Option<f64> {
+    let applied = cx.state_ref::<PresetState>()?.applied.as_ref()?;
+    (applied.version == version(cx)).then_some(applied.amount)
+}
+
+pub(crate) fn change_amount(cx: &mut AppContext, amount: f64, finish: bool) {
+    if self::amount(cx).is_none() {
+        return;
+    }
+    let applied = cx.state::<PresetState>().applied.as_mut().unwrap();
+    if applied.amount != amount {
+        applied.amount = amount;
+        let value = at_amount(&applied.base, &applied.target, amount);
+        cx.doc.edit_mut().set_all(value);
+        let owner = version(cx);
+        cx.state::<PresetState>().applied.as_mut().unwrap().version = owner;
+    }
+    if finish {
+        cx.doc.edit_mut().commit("프리셋");
+    }
 }
 
 /// Runs `work` on a second connection to the library's presets; `done` follows on the window's thread, after the
@@ -473,8 +637,7 @@ pub fn ensure_loaded(cx: &mut AppContext) {
 pub fn apply(cx: &mut AppContext, name: &str) {
     let Some(photo) = cx.doc.current() else { return };
     let (id, path) = (photo.id, photo.path.clone());
-    let user = cx.state::<PresetState>().user.clone();
-    let Some((_, preset)) = all_presets(&user).into_iter().find(|(n, _)| n == name) else { return };
+    let Some(preset) = preset(&cx.state::<PresetState>().user, name).cloned() else { return };
     let edit = cx.doc.edit_mut();
     edit.commit("보정 변경");
     let (settings, version) = (edit.settings().clone(), edit.version());
@@ -485,15 +648,18 @@ pub fn apply(cx: &mut AppContext, name: &str) {
         tr("프리셋"),
         move |_| {
             let info = photo_info(folder.as_deref(), id, &path);
-            applied(&preset, &settings, &path, &info)
+            applied(&preset, &settings, &path, &info).map(|target| (settings, target))
         },
         move |cx: &mut AppContext, result| {
             if cx.document_generation != generation || cx.doc.current_id() != id || cx.doc.edit().version() != version {
                 return;
             }
             match result {
-                Ok(value) => {
-                    cx.doc.edit_mut().replace(value, "보정 변경");
+                Ok((base, target)) => {
+                    cx.doc.edit_mut().replace(target.clone(), "보정 변경");
+                    let owner = self::version(cx);
+                    cx.state::<PresetState>().applied =
+                        Some(AppliedPreset { version: owner, base, target, amount: 100.0 });
                     cx.before = false;
                 }
                 Err(message) => preset_review::show_error(cx, &message),
@@ -505,7 +671,11 @@ pub fn apply(cx: &mut AppContext, name: &str) {
 /// The click on a film of the tree: `StudioTools.change_film`.
 pub fn film(cx: &mut AppContext, id: &str) {
     if cx.doc.current().is_some() {
+        let base = cx.settings().clone();
         cx.change_film(id);
+        let target = cx.settings().clone();
+        let owner = version(cx);
+        cx.state::<PresetState>().applied = Some(AppliedPreset { version: owner, base, target, amount: 100. });
     }
 }
 
@@ -619,4 +789,16 @@ pub fn film_tooltip(entry: &grainy_film::Entry) -> String {
 
 fn iso_text(iso: &Value) -> String {
     iso.as_str().map(str::to_owned).unwrap_or_else(|| iso.to_string())
+}
+
+#[test]
+fn preset_amount_uses_the_original_edit_for_each_adjustment() {
+    let mut base = defaults();
+    base.set("contrast", -10);
+    let mut target = base.clone();
+    target.set("contrast", 20);
+    assert_eq!(at_amount(&base, &target, 0.0), base);
+    assert_eq!(at_amount(&base, &target, 100.0), target);
+    assert_eq!(at_amount(&base, &target, 50.0).f64("contrast"), 5.0);
+    assert_eq!(at_amount(&base, &target, 200.0).f64("contrast"), 50.0);
 }

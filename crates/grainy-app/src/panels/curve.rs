@@ -1,8 +1,7 @@
 //! The Tone curve panel (톤 곡선): the curve editor (luma/app.py: `ToneCurve` on `curve`, `set_hdr` from the HDR
 //! mode), the targeted adjustment button (`TargetedAdjust.toggle('curve')`), the four region sliders
 //! (`parametric`) and the 채널 커브 fold-out with the R/G/B curve (luma/studio.py `rgb_curve_changed`, the channel
-//! choice loading `rgb_curves[i]`). The oracle's curve display shows only the points: the region sliders are
-//! applied by the engine and are not drawn on it, and no histogram is drawn behind it.
+//! choice loading `rgb_curves[i]`). The graph uses the current preview histogram.
 
 use eframe::egui::Ui;
 use grainy_i18n::tr;
@@ -85,7 +84,11 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     targeted::sync(cx);
     let points = points_of(cx.settings().value("curve"));
     let hdr = cx.settings().bool("hdr");
-    let signals = curve::show(ui, &mut cx.state::<CurveEditors>().main, &points, hdr);
+    let bins = cx.frame().filter(|frame| frame.photo == cx.doc.current_id()).map(|frame| frame.bins);
+    let combined = bins
+        .as_ref()
+        .map(|bins| std::array::from_fn(|i| bins[0][i].saturating_add(bins[1][i]).saturating_add(bins[2][i])));
+    let signals = curve::develop_editor(ui, &mut cx.state::<CurveEditors>().main, &points, hdr, combined.as_ref());
     apply(cx, Target::Tone, signals);
     let on = targeted::checked(cx, Kind::Curve);
     let response = Button::new(&tr("사진에서 드래그로 조정"))
@@ -118,7 +121,13 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         let index = *cx.choices.get("channel").unwrap_or(&0);
         let points = channel_points(cx, index);
         // The channel curve is never on the HDR axis (only the tone curve gets `set_hdr`).
-        let signals = curve::show(ui, &mut cx.state::<CurveEditors>().channel, &points, false);
+        let signals = curve::develop_editor(
+            ui,
+            &mut cx.state::<CurveEditors>().channel,
+            &points,
+            false,
+            bins.as_ref().and_then(|b| b.get(index)),
+        );
         apply(cx, Target::Channel(index), signals);
     }
 }

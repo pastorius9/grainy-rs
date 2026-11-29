@@ -205,7 +205,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let xyz = stock_xyz(film_lin_srgb, (flags & 1u) != 0u);
     let film_work = mat3_mul(xyz, 13u);
     let film_srgb = vec3(srgb(film_work.r), srgb(film_work.g), srgb(film_work.b));
-    if strength >= 1.0 {
+    if strength == 1.0 {
         store_rgb(index, film_srgb);
         return;
     }
@@ -225,5 +225,6 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     let plain_srgb = vec3(srgb(plain.r), srgb(plain.g), srgb(plain.b));
-    store_rgb(index, plain_srgb + (film_srgb - plain_srgb) * strength);
+    let blended = plain_srgb + (film_srgb - plain_srgb) * strength;
+    store_rgb(index,select(blended,clip(blended),strength>1.0));
 }

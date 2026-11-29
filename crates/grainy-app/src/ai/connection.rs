@@ -499,7 +499,7 @@ impl Connection {
             Box::new(move || wake())
         }));
         let tools: Arc<dyn grainy_mcp::Tools + Send + Sync> =
-            Arc::new(GrainyTools::new(self.service.clone(), Some(gui.clone() as Arc<dyn Gui>)));
+            Arc::new(GrainyTools::new(self.service.clone(), Some(gui.clone() as Arc<dyn Gui>)).with_develop_tools());
         self.live_token = token.into();
         let endpoint = || Endpoint {
             protocol: Protocol::new(&self.version),

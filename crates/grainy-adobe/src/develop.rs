@@ -435,6 +435,9 @@ pub fn from_xmp_bytes(data: &[u8]) -> Result<Lua> {
         }
     };
     for desc in doc.root().descendants().filter(|n| in_ns(*n, RDF, Some("Description"))) {
+        if desc.parent().is_some_and(|n| in_ns(n, CRS, Some("Look"))) {
+            continue;
+        }
         for attribute in desc.attributes() {
             if attribute.namespace() == Some(CRS) {
                 put(attribute.name(), Lua::Str(attribute.value().to_owned()))?;
@@ -445,6 +448,16 @@ pub fn from_xmp_bytes(data: &[u8]) -> Result<Lua> {
                 continue;
             }
             let key = child.tag_name().name();
+            if key == "Look" {
+                if let Some(item) = child.children().find(|n| in_ns(*n, RDF, Some("Description"))) {
+                    let fields = ["Name", "UUID", "Amount"]
+                        .into_iter()
+                        .filter_map(|k| item.attribute((CRS, k)).map(|v| (k, Lua::Str(v.to_owned()))))
+                        .collect();
+                    put(key, Lua::table_of(fields))?;
+                    continue;
+                }
+            }
             let seq = child.children().find(|c| in_ns(*c, RDF, Some("Seq")));
             if let Some(seq) = seq {
                 let items =
@@ -672,6 +685,31 @@ pub fn convert(
             run.used.insert(old.to_owned());
         }
     }
+    if let Some(Lua::Table(reference)) = table.get_str("Look") {
+        if let (Some(Lua::Str(uuid)), Some(active)) = (
+            reference.get_str("UUID"),
+            run.settings.get("creative_profile").and_then(|p| p.get("adobe_uuid")).and_then(Value::as_str),
+        ) {
+            if uuid.eq_ignore_ascii_case(active) {
+                run.apply("Look", |s, _| {
+                    let amount = number(reference.get_str("Amount").unwrap_or(&Lua::Int(1)), 0., 2.)?;
+                    s.insert("profile_amount".into(), float(amount * 100.));
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    run.apply("ShadowTint", |s, v| scalar(s, "shadows_tint", v, -100., 100.))?;
+    for (index, color) in COLORS.iter().enumerate() {
+        run.apply(&format!("GrayMixer{color}"), |s, v| {
+            let amount = number(v, -100., 100.)?;
+            if amount != 0. || s.contains_key("bw_mix") {
+                s.entry("bw_mix").or_insert_with(|| serde_json::json!([0, 0, 0, 0, 0, 0, 0, 0]));
+                set_item(s, "bw_mix", &[index], float(amount))?;
+            }
+            Ok(())
+        })?;
+    }
     run.apply("ConvertToGrayscale", |s, v| {
         s.insert("monochrome".into(), Value::Bool(boolean(v)?));
         Ok(())
@@ -861,4 +899,18 @@ pub fn summary(result: &Converted, limit: Option<usize>) -> String {
         }
     }
     text
+}
+
+#[test]
+fn adobe_mix_and_matching_creative_look_amount_import() {
+    let xml=br#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/">
+      <rdf:Description crs:ConvertToGrayscale="True" crs:GrayMixerOrange="56" crs:ShadowTint="-12">
+       <crs:Look><rdf:Description crs:UUID="1234" crs:Name="Fixture" crs:Amount="1.3"/></crs:Look>
+      </rdf:Description></rdf:RDF>"#;
+    let mut base = grainy_core::defaults();
+    base.set("creative_profile", serde_json::json!({"adobe_uuid":"1234"}));
+    let result = convert(&from_xmp_bytes(xml).unwrap(), Some(&base.0), false, None).unwrap();
+    assert_eq!(result.settings.value("bw_mix")[1].as_f64(), Some(56.));
+    assert_eq!(result.settings.f64("shadows_tint"), -12.);
+    assert_eq!(result.settings.f64("profile_amount"), 130.);
 }

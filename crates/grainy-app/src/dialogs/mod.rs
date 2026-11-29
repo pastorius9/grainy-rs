@@ -10,6 +10,8 @@ pub mod ask_ai;
 pub mod cloud_backup;
 pub mod confirm;
 pub mod copy_items;
+pub mod creative;
+mod creative_xmp;
 pub mod display;
 pub mod duplicates;
 pub mod dust;

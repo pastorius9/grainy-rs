@@ -22,6 +22,20 @@ fn mixer(raw: vec3<f32>,hsl: bool,simd: bool) -> vec3<f32> {
     let colors=array<vec3<f32>,6>(vec3(l,v2,v0),vec3(v1,l,v0),vec3(v0,l,v2),vec3(v0,v1,l),vec3(v2,v0,l),vec3(l,v0,v1));
     return colors[u32(raw_i)%6u];
 }
+fn lut_sample(offset: u32, n: u32, index: vec3<u32>) -> vec3<f32> {
+    let i = offset + 2u * (index.x + n * (index.y + n * index.z));
+    return vec3(table[i], table[i + 1u].x);
+}
+fn lut_plane(offset: u32, n: u32, i: vec3<u32>, t: vec3<f32>) -> vec3<f32> {
+    let a = lut_sample(offset,n,i);
+    let b = lut_sample(offset,n,i+vec3(1u,0u,0u));
+    let c = lut_sample(offset,n,i+vec3(0u,1u,0u));
+    let d = lut_sample(offset,n,i+vec3(1u,1u,0u));
+    let top = a+(b-a)*t.x;
+    let bottom = c+(d-c)*t.x;
+    return top+(bottom-top)*t.y;
+}
+
 @compute @workgroup_size(16,16,1)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let w=u32(p[0]);let h=u32(p[1]);if id.x>=w || id.y>=h {return;}
@@ -86,6 +100,25 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
         a=vec3(srgb(max(filt.r,0.0)),srgb(max(filt.g,0.0)),srgb(max(filt.b,0.0)));
+    }
+    let tint_index = 73u + 16u * u32(p[3]);
+    if (flags & 8192u) != 0u {
+        let y = clamp(luma(a),0.0,1.0);
+        let delta = p[tint_index]*y*(1.0-y)*(1.0-y);
+        a += vec3(delta,-delta*0.3982,delta);
+    }
+    if (flags & 4096u) != 0u {
+        let j = tint_index+1u;
+        let offset = u32(p[j]);
+        let n = u32(p[j+1u]);
+        let low = vec3(p[j+3u],p[j+4u],p[j+5u]);
+        let high = vec3(p[j+6u],p[j+7u],p[j+8u]);
+        let coord = clip((a-low)/(high-low))*f32(n-1u);
+        let i = min(vec3<u32>(coord),vec3(n-2u));
+        let t = coord-vec3<f32>(i);
+        let lower = lut_plane(offset,n,i,t);
+        let upper = lut_plane(offset,n,i+vec3(0u,0u,1u),t);
+        a += (lower+(upper-lower)*t.z-a)*p[j+2u];
     }
     store_rgb(index,a);
 }

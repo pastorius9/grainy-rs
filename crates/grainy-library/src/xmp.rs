@@ -23,6 +23,8 @@ pub const NS_LR: &str = "http://ns.adobe.com/lightroom/1.0/";
 /// `library.NS['luma']`.
 pub const NS_LUMA: &str = "https://luma.local/ns/1.0/";
 
+const NS_CRS: &str = "http://ns.adobe.com/camera-raw-settings/1.0/";
+
 /// The prefixes `ET.register_namespace` knows after `library.py` registered its own (module import order).
 const NAMESPACE_MAP: &[(&str, &str)] = &[
     ("http://www.w3.org/XML/1998/namespace", "xml"),
@@ -412,6 +414,29 @@ pub fn write_sidecar(photo: &Value, path: &Path) -> Result<()> {
     desc.set(&q(NS_XMP, "Rating"), py_str(object("rating")?));
     desc.set(&q(NS_XMP, "Label"), photo.get("label").map(py_str).unwrap_or_default());
     desc.set(&settings_key, grainy_catalog::json::dumps(object("settings")?, false, false, false));
+    let develop = object("settings")?;
+    let profile = &develop["creative_profile"];
+    if let (Some(name), Some(uuid)) = (profile["name"].as_str(), profile["adobe_uuid"].as_str()) {
+        let mut look = Element::new(&q(NS_CRS, "Look"));
+        let mut reference = Element::new(&q(NS_RDF, "Description"));
+        reference.set(&q(NS_CRS, "Name"), name);
+        reference.set(&q(NS_CRS, "UUID"), uuid);
+        reference.set(&q(NS_CRS, "Amount"), (develop["profile_amount"].as_f64().unwrap_or(100.) / 100.).to_string());
+        reference.set(&q(NS_CRS, "Stubbed"), "true");
+        look.children.push(reference);
+        desc.children.push(look);
+    }
+    if let Some(bands) = develop.get("bw_mix").and_then(Value::as_array).filter(|a| a.len() == 8) {
+        let enabled = develop["monochrome"].as_bool().unwrap_or(false);
+        desc.set(&q(NS_CRS, "ConvertToGrayscale"), if enabled { "True" } else { "False" });
+        for (name, band) in ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"].iter().zip(bands)
+        {
+            desc.set(&q(NS_CRS, &format!("GrayMixer{name}")), py_str(band));
+        }
+    }
+    if let Some(tint) = develop.get("shadows_tint") {
+        desc.set(&q(NS_CRS, "ShadowTint"), py_str(tint));
+    }
     let empty = json!({});
     desc.set(
         &q(NS_LUMA, "Metadata"),

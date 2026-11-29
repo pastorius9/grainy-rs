@@ -336,7 +336,13 @@ pub trait Document {
     fn flush(&mut self) -> Result<(), String>;
 
     /// The History list of the open photo, newest first.
-    fn history(&self) -> Vec<HistoryEntry>;
+    fn history(&self) -> Vec<HistoryEntry> {
+        self.history_rows().into_owned()
+    }
+
+    fn history_rows(&self) -> std::borrow::Cow<'_, [HistoryEntry]>;
+
+    fn clear_history(&mut self) -> Result<(), String>;
 
     /// Port of `restore_history`: the settings of history row `index`, as one step.
     fn restore_history(&mut self, index: usize) -> bool {

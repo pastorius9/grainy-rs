@@ -119,6 +119,17 @@ pub fn profile_box(ui: &mut Ui, cx: &mut AppContext) {
     {
         cx.run("raw.browse_dcp");
     }
+    if cx.settings().bool("dcp_profile") {
+        let mut v = cx.settings().f64("dcp_amount");
+        let response = ui.add(eframe::egui::Slider::new(&mut v, 0.0..=200.).suffix("%").text(tr("프로파일 강도")));
+        if response.changed() {
+            cx.doc.edit_mut().set("dcp_amount", v);
+            cx.before = false;
+        }
+        if response.drag_stopped() || (response.changed() && !response.dragged()) {
+            cx.doc.edit_mut().commit("DCP 프로파일");
+        }
+    }
 }
 
 /// The RAW white balance of the Basic page: the mode (`change_raw_mode`), the temperature and tint
@@ -200,6 +211,16 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     if open {
         raw_profile(ui, cx, width);
     }
+    crate::dialogs::creative::browser(cx, ui);
+    let mut tint = cx.settings().f64("shadows_tint");
+    let response = ui.add(eframe::egui::Slider::new(&mut tint, -100.0..=100.).text(tr("그림자 색조")));
+    if response.changed() {
+        cx.doc.edit_mut().set("shadows_tint", tint);
+        cx.before = false;
+    }
+    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+        cx.doc.edit_mut().commit("그림자 색조");
+    }
     for (i, title) in ["빨강 원색 보정", "초록 원색 보정", "파랑 원색 보정"].iter().enumerate() {
         widgets::muted(ui, &tr(title));
         for (j, name) in ["색상", "채도"].iter().enumerate() {
@@ -267,6 +288,7 @@ fn raw_profile(ui: &mut Ui, cx: &mut AppContext, width: f32) {
         usable = false;
     }
     widgets::muted(ui, &raw_note(usable, offline, info));
+    cx.setting_checkbox(ui, "embedded_gain_map", &tr("DNG 내장 게인 맵"));
     let has_profile = grainy_core::settings::truthy(cx.settings().value("dcp_profile"));
     let buttons = [
         ("DCP 파일 직접 불러오기", "raw.load_dcp", usable),

@@ -19,7 +19,14 @@ pub fn develop_detail(image: &Image, s: &Settings, pixel_scale: f64) -> Result<I
     } else {
         detail_tools(image, s, pixel_scale)
     };
-    if s.bool("monochrome") {
+    let bands: [f32; 8] = std::array::from_fn(|i| s.value("bw_mix")[i].as_f64().unwrap_or(0.) as f32);
+    if s.bool("monochrome") && bands.iter().any(|&v| v != 0.) {
+        Zip::from(a.rows_mut()).par_for_each(|mut p| {
+            let rgb = [p[0], p[1], p[2]];
+            let y = dot3(&rgb, &LUMA) + mix_offset(rgb, &bands);
+            p.fill(y.clamp(0., rgb.into_iter().fold(1., f32::max)));
+        });
+    } else if s.bool("monochrome") {
         Zip::from(a.rows_mut()).par_for_each(|mut p| {
             let y = dot3(&[p[0], p[1], p[2]], &LUMA);
             p.fill(y);
@@ -52,4 +59,25 @@ pub fn develop_detail(image: &Image, s: &Settings, pixel_scale: f64) -> Result<I
         a = grainy_effects::post_crop_vignette(a, s);
     }
     Ok(grainy_effects::add_grain(a, s, pixel_scale))
+}
+
+/// Interpolate the two adjacent hue bands. Chroma weights the effect down to zero on neutrals.
+fn mix_offset([r, g, b]: [f32; 3], bands: &[f32; 8]) -> f32 {
+    let max = r.max(g).max(b);
+    let chroma = max - r.min(g).min(b);
+    if chroma <= 0. {
+        return 0.;
+    }
+    let sector = if r == max {
+        (g - b) / chroma
+    } else if g == max {
+        (b - r) / chroma + 2.
+    } else {
+        (r - g) / chroma + 4.
+    };
+    let hue = (sector * 60.).rem_euclid(360.);
+    let edges = [0., 30., 60., 120., 180., 240., 270., 300., 360.];
+    let i = edges[1..].iter().position(|&e| hue < e).unwrap_or(7);
+    let t = (hue - edges[i]) / (edges[i + 1] - edges[i]);
+    (bands[i] + (bands[(i + 1) % 8] - bands[i]) * t) * chroma * 0.005
 }

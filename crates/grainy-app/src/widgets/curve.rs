@@ -237,6 +237,7 @@ pub fn points_value(points: &[[f64; 2]]) -> Value {
 pub struct CurveEditor {
     pub model: ToneCurve,
     grabbed: bool,
+    selected: Option<usize>,
     /// Where it was drawn at the last frame (tests aim the pointer with it).
     pub rect: Option<Rect>,
 }
@@ -244,6 +245,27 @@ pub struct CurveEditor {
 /// Draws the editor at the full width of `ui` showing `points` (unless a point is being dragged), feeds it this
 /// frame's pointer events and returns the signals in the order the widget emitted them.
 pub fn show(ui: &mut Ui, editor: &mut CurveEditor, points: &[[f64; 2]], hdr: bool) -> Vec<Signal> {
+    editor_ui(ui, editor, points, hdr, None, false)
+}
+
+pub(crate) fn develop_editor(
+    ui: &mut Ui,
+    editor: &mut CurveEditor,
+    points: &[[f64; 2]],
+    hdr: bool,
+    histogram: Option<&[u32; 128]>,
+) -> Vec<Signal> {
+    editor_ui(ui, editor, points, hdr, histogram, true)
+}
+
+fn editor_ui(
+    ui: &mut Ui,
+    editor: &mut CurveEditor,
+    points: &[[f64; 2]],
+    hdr: bool,
+    histogram: Option<&[u32; 128]>,
+    numeric: bool,
+) -> Vec<Signal> {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), Sense::click_and_drag());
     let response = response.on_hover_text(tr("점을 위아래로 드래그해 톤을 조정합니다. 더블클릭: 초기화"));
@@ -271,6 +293,7 @@ pub fn show(ui: &mut Ui, editor: &mut CurveEditor, points: &[[f64; 2]], hdr: boo
                 };
                 editor.grabbed = button == Button::Left;
                 signals.extend(model.press(button, local(pos), modifiers.command));
+                editor.selected = model.active;
             }
             Event::PointerMoved(pos) if editor.grabbed => signals.extend(model.drag(local(pos))),
             Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } | Event::PointerGone
@@ -288,13 +311,39 @@ pub fn show(ui: &mut Ui, editor: &mut CurveEditor, points: &[[f64; 2]], hdr: boo
     }
     if response.double_clicked_by(PointerButton::Primary) && !modifiers.any() {
         signals.extend(model.double_click());
+        editor.selected = None;
     }
-    paint(ui, rect, model);
+    paint(ui, rect, model, histogram, editor.selected.filter(|_| numeric));
+    if let Some(i) = editor.selected.filter(|&i| numeric && i < model.points.len()) {
+        let mut point = model.points[i];
+        let max = model.axis_value(1.0);
+        let (lo, hi) = if model.inner(i) {
+            (model.points[i - 1][0] + 0.001, model.points.get(i + 1).map_or(max, |p| p[0] - 0.001))
+        } else {
+            (point[0], point[0])
+        };
+        ui.horizontal(|ui| {
+            ui.label(crate::text::tr("입력"));
+            let x = ui.add_enabled(
+                lo < hi,
+                egui::DragValue::new(&mut point[0]).range(lo..=hi.max(lo)).speed(0.001).fixed_decimals(3),
+            );
+            ui.label(crate::text::tr("출력"));
+            let y = ui.add(egui::DragValue::new(&mut point[1]).range(0.0..=max).speed(0.001).fixed_decimals(3));
+            if x.changed() || y.changed() {
+                model.points[i] = point;
+                signals.push(Signal::Changed(model.points.clone()));
+            }
+            if x.drag_stopped() || y.drag_stopped() || ((x.changed() || y.changed()) && !x.dragged() && !y.dragged()) {
+                signals.push(Signal::Committed);
+            }
+        });
+    }
     signals
 }
 
 /// Port of `paintEvent`.
-fn paint(ui: &Ui, rect: Rect, model: &ToneCurve) {
+fn paint(ui: &Ui, rect: Rect, model: &ToneCurve, histogram: Option<&[u32; 128]>, selected: Option<usize>) {
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -305,6 +354,20 @@ fn paint(ui: &Ui, rect: Rect, model: &ToneCurve) {
     };
     painter.rect_filled(rect, CornerRadius::ZERO, BACKGROUND);
     let maximum = model.axis_value(1.0);
+    if let Some(bins) = histogram {
+        let peak = bins.iter().max().copied().unwrap_or(0).max(1) as f32;
+        let plot = rect.shrink(MARGIN as f32);
+        for (i, &n) in bins.iter().enumerate() {
+            let left = plot.left() + plot.width() * i as f32 / 128.0;
+            let right = plot.left() + plot.width() * (i + 1) as f32 / 128.0;
+            let height = (n as f32 / peak).sqrt() * plot.height();
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(left, plot.bottom() - height), Pos2::new(right, plot.bottom())),
+                0.0,
+                Color32::from_gray(59),
+            );
+        }
+    }
     let grid = Stroke::new(1.0, GRID);
     for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
         let value = model.axis_value(t);
@@ -329,9 +392,14 @@ fn paint(ui: &Ui, rect: Rect, model: &ToneCurve) {
     let plot = Rect::from_min_max(rect.min + Vec2::splat(margin), rect.max - Vec2::splat(margin));
     let line: Vec<Pos2> = model.drawn_curve().into_iter().map(at).collect();
     ui.painter_at(plot).add(Shape::line(line, Stroke::new(2.0, CURVE)));
-    for p in &model.points {
+    for (index, p) in model.points.iter().enumerate() {
         if (0.0..=maximum).contains(&p[0]) && (0.0..=maximum).contains(&p[1]) {
-            painter.circle(at(*p), 4.0, CURVE, Stroke::new(2.0, CURVE));
+            painter.circle(
+                at(*p),
+                4.0,
+                if selected == Some(index) { Color32::WHITE } else { CURVE },
+                Stroke::new(2.0, CURVE),
+            );
         }
     }
 }

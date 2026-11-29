@@ -192,6 +192,7 @@ impl Gpu {
                         "tone_version",
                         "film_look",
                         "film_strength",
+                        "film_preset_amount",
                         "working_space",
                         "tone_mapping",
                         "drt_contrast",
@@ -397,15 +398,17 @@ mod tests {
         grainy_testkit::assert_close(&gpu_drt, &cpu_drt, 2e-5, "GPU DRT vs CPU");
 
         // 2. Film Look on GPU: color negative, halation (CineStill 800T), B&W negative, partial strength + DRT
-        for (stock_name, strength, drt) in [
-            ("kodak-portra-400", 100.0, false),
-            ("cinestill-800t", 100.0, false),
-            ("kodak-tri-x-400", 100.0, false),
-            ("kodak-portra-400", 60.0, true),
+        for (stock_name, strength, amount, drt) in [
+            ("kodak-portra-400", 100.0, 100., false),
+            ("cinestill-800t", 100.0, 100., false),
+            ("kodak-tri-x-400", 100.0, 100., false),
+            ("kodak-portra-400", 60.0, 100., true),
+            ("kodak-portra-400", 100., 200., false),
         ] {
             let mut s = grainy_core::defaults();
             s.set("film_look", stock_name);
             s.set("film_strength", strength);
+            s.set("film_preset_amount", amount);
             s.set("exposure", 0.3);
             s.set("shadows", 20.0);
             if drt {

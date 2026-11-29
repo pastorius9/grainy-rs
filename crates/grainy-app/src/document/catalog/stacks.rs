@@ -17,19 +17,36 @@ use crate::document::Document;
 #[derive(Debug, Clone, PartialEq)]
 pub enum StackOp {
     /// `manager.stack`: the ids become one stack (its id is the smallest id).
-    Stack { ids: Vec<u64> },
+    Stack {
+        ids: Vec<u64>,
+    },
     /// `manager.unstack`: the ids leave their stacks.
-    Unstack { ids: Vec<u64> },
+    Unstack {
+        ids: Vec<u64>,
+    },
     /// `stack_cover`: the photo becomes the first of its stack.
-    Cover { photo: u64 },
+    Cover {
+        photo: u64,
+    },
     /// `stack_move`: the photo moves `delta` places inside its stack (nothing when it is not stacked).
-    Move { photo: u64, delta: i64 },
+    Move {
+        photo: u64,
+        delta: i64,
+    },
     /// `workflow_data.stack_order(catalog, photo)`: the members in their saved order.
-    Order { photo: u64 },
+    Order {
+        photo: u64,
+    },
     /// `manager.snapshot` after its name box: commits the open photo, then saves its stored edits under `name`.
-    Snapshot { name: String },
+    Snapshot {
+        name: String,
+    },
     /// `catalog.snapshots(current_id)`: the open photo's snapshots, newest first.
     Snapshots,
+    SnapshotStep {
+        name: String,
+        settings: Settings,
+    },
 }
 
 /// A row of `catalog.snapshots`.
@@ -95,6 +112,11 @@ pub(super) fn apply(doc: &mut CatalogDocument, op: StackOp) -> Result<StackReply
             doc.edit.commit("보정 변경");
             Document::flush(doc)?;
             doc.catalog.snapshot(id as i64, &name).map_err(err)?;
+            Ok(StackReply::Done)
+        }
+        StackOp::SnapshotStep { name, settings } => {
+            let id = doc.open.as_ref().ok_or("photo not found")?.id;
+            doc.catalog.snapshot_settings(id as i64, &name, &Value::Object(settings.0)).map_err(err)?;
             Ok(StackReply::Done)
         }
         StackOp::Snapshots => {

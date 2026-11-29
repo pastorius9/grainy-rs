@@ -230,6 +230,14 @@ impl AppContext {
         if open {
             self.history_list(ui, width);
         }
+        if commands::enabled(self, "snapshots.save") && self.mode == Mode::Develop {
+            let mut open = self.foldouts.contains("snapshots");
+            widgets::foldout(ui, &tr("스냅샷"), &mut open);
+            self.set_foldout("snapshots", open);
+            if open {
+                commands::stacks::sidebar(self, ui);
+            }
+        }
         if Button::new(&tr("사용법 / 구현 범위")).width(width).show(ui).clicked() {
             self.run("settings.help");
         }
@@ -245,27 +253,48 @@ impl AppContext {
     /// The History list (`refresh_history`): a double click restores the state before that edit
     /// (`restore_history`).
     fn history_list(&mut self, ui: &mut Ui, width: f32) {
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 135.0), Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, t::LIST_BG);
-        let mut restore = None;
-        let mut y = rect.top() + 4.0;
-        for (index, entry) in self.doc.history().iter().take(6).enumerate() {
-            let row = Rect::from_min_size(egui::pos2(rect.left() + 4.0, y), Vec2::new(width - 8.0, 21.0));
-            let hit = ui.interact(row, egui::Id::unique(("history", index)), Sense::click());
-            if hit.hovered() {
-                ui.painter().rect_filled(row, CornerRadius::ZERO, t::LIST_HOVER);
-            }
-            let label = if entry.settings.is_some() { entry.label.clone() } else { tr(&entry.label) };
-            widgets::paint_left(ui, row.shrink2(Vec2::new(5.0, 0.0)), &label, t::font(t::FONT_SIZE), t::VALUE);
-            let hit = if entry.created.is_empty() { hit } else { hit.on_hover_text(&entry.created) };
-            if hit.double_clicked() {
-                restore = Some(index);
-            }
-            y += 22.0;
+        let can_snapshot = commands::enabled(self, "snapshots.save");
+        let entries = self.doc.history_rows();
+        let (mut restore, mut snapshot) = (None, None);
+        egui::ScrollArea::vertical().id_salt("history_steps").max_height(135.0).show_rows(
+            ui,
+            21.0,
+            entries.len(),
+            |ui, visible| {
+                for index in visible {
+                    let entry = &entries[index];
+                    let label = if entry.settings.is_some() { entry.label.clone() } else { tr(&entry.label) };
+                    let hit = ui.selectable_label(false, label).on_hover_text(&entry.created);
+                    if hit.double_clicked() {
+                        restore = entry.settings.clone();
+                    }
+                    if can_snapshot {
+                        hit.context_menu(|ui| {
+                            if ui.button(crate::text::tr("이 단계에서 스냅샷 만들기")).clicked() {
+                                snapshot = entry.settings.clone();
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+            },
+        );
+        drop(entries);
+        if let Some(settings) = restore {
+            self.doc.edit_mut().replace(settings, "보정 변경");
         }
-        response.on_hover_text(tr("더블클릭하여 해당 보정 이전 상태로 복원"));
-        if let Some(index) = restore {
-            self.doc.restore_history(index);
+        if let Some(settings) = snapshot {
+            commands::stacks::snapshot_step(self, settings);
+        }
+        if Button::new(&crate::text::tr("보정 기록 지우기"))
+            .width(width)
+            .enabled(can_snapshot || self.doc.library_folder().is_none() && !self.read_only_library())
+            .show(ui)
+            .clicked()
+        {
+            if let Err(error) = self.doc.clear_history() {
+                self.status = error;
+            }
         }
     }
 }

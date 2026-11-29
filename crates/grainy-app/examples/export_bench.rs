@@ -1,5 +1,5 @@
 //! Time the regular JPEG export with or without the original RAW already open at full resolution.
-//! export_bench cold|warm source.raw settings.json new-output.jpg
+//! export_bench cold|warm source.raw settings.json|import-defaults new-output.jpg
 use grainy_core::Settings;
 use grainy_engine::files::{export_photo, load_full_preview, ExportRequest};
 use std::{env, error::Error, fs, path::Path, time::Instant};
@@ -9,8 +9,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let [mode, raw, settings, dest] = args.as_slice() else {
         return Err("expected cold|warm source.raw settings.json new-output.jpg".into());
     };
-    let edits = serde_json::from_slice(&fs::read(settings)?)?;
     let source = Path::new(raw);
+    let edits = if settings == "import-defaults" {
+        grainy_app::document::catalog::import::preview(source, &[])?.2.ok_or("No RAW import settings")?.0
+    } else {
+        serde_json::from_slice(&fs::read(settings)?)?
+    };
     let start = Instant::now();
     let preview = match mode.to_str() {
         Some("warm") => Some(load_full_preview(source, &Settings(grainy_core::normalized(&edits).0))?),

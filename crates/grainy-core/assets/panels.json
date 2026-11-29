@@ -14,6 +14,10 @@
   "raw_kelvin",
   "raw_tint",
   "raw_neutral",
+  "embedded_gain_map",
+  "dcp_amount",
+  "creative_profile",
+  "profile_amount",
   "dcp_profile",
   "dcp_huesat",
   "dcp_look",
@@ -70,6 +74,7 @@
    "drt_white"
   ],
   "calibration": [
+   "shadows_tint",
    "calibration",
    "camera_matrix"
   ],
@@ -98,6 +103,7 @@
    "grain_roughness"
   ],
   "film": [
+   "film_preset_amount",
    "film_look",
    "film_strength"
   ],
@@ -128,6 +134,7 @@
    "masks"
   ],
   "mixer": [
+   "bw_mix",
    "mixer_mode",
    "hsl",
    "point_colors"

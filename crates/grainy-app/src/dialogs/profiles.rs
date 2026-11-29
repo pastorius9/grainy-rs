@@ -332,7 +332,10 @@ impl Scanner<'_> {
             .map_err(|e| e.to_string())?;
         if let Some(cached) = old.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok()) {
             if let Some(row) = ProfileRow::from_summary(&cached) {
-                return Ok(row);
+                // Recheck only the old rejection shared by three unrelated TIFF tags.
+                if !row.error.contains("RGB/spatial gain tables are unsupported") {
+                    return Ok(row);
+                }
             }
         }
         self.parsed += 1;

@@ -340,6 +340,16 @@ impl Catalog {
     pub fn histories(&self, id: i64) -> Result<Vec<Value>> {
         self.settings_rows("SELECT * FROM history WHERE photo_id=? ORDER BY id DESC LIMIT 80", id)
     }
+    /// All history rows for the Develop sidebar, including steps older than the undo stack.
+    pub fn develop_history(&self, id: i64) -> Result<Vec<Value>> {
+        self.settings_rows("SELECT * FROM history WHERE photo_id=? ORDER BY id DESC", id)
+    }
+
+    pub fn clear_history(&self, id: i64) -> Result<()> {
+        self.db.execute("DELETE FROM history WHERE photo_id=?", [id])?;
+        Ok(())
+    }
+
     /// Port of `Catalog.save_preset`; photo-specific geometry is reset to defaults.
     pub fn save_preset(&self, name: &str, value: &Settings) -> Result<()> {
         let mut v = settings(&Value::Object(value.0.clone()))?;
@@ -616,13 +626,12 @@ impl Catalog {
     /// Port of `Catalog.snapshot`; snapshots keep the stored settings without renormalizing.
     pub fn snapshot(&self, id: i64, name: &str) -> Result<()> {
         let p = self.photo(id)?.ok_or_else(|| invalid("photo not found"))?;
+        self.snapshot_settings(id, name, &serde_json::from_str(string(&p["edits"])?)?)
+    }
+
+    pub fn snapshot_settings(&self, id: i64, name: &str, settings: &Value) -> Result<()> {
         self.transaction(|| {
-            let payload = json::dumps(
-                &profiles::pack(&self.db, &serde_json::from_str(string(&p["edits"])?)?, true)?,
-                true,
-                false,
-                false,
-            );
+            let payload = json::dumps(&profiles::pack(&self.db, settings, true)?, true, false, false);
             self.db.execute(
                 "INSERT INTO snapshots(photo_id,name,edits,created) VALUES(?,?,?,?)",
                 params![id, name, payload, self.now()],

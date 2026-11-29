@@ -114,6 +114,36 @@ pub fn parse_changes(set_values: Option<&Value>, add_values: Option<&Value>) -> 
     let mut changes = Changes::default();
     for (operation, values) in [("set", set_map), ("add", add_map)] {
         for (key, value) in values {
+            if key == "bw_mix" {
+                let valid = value.as_array().is_some_and(|a| {
+                    a.len() == 8 && a.iter().all(|v| v.as_f64().is_some_and(|x| (-100.0..=100.0).contains(&x)))
+                });
+                if operation != "set" || !valid {
+                    return Err(service("bw_mix requires eight channel values from -100 to 100"));
+                }
+                changes.values.insert(key.clone(), value.clone());
+                changes.operations.insert(key.clone(), operation.into());
+                continue;
+            }
+            if key == "creative_profile" {
+                if operation != "set" {
+                    return Err(service("creative_profile can only be set"));
+                }
+                if !value.is_null() {
+                    let cube = value.get("cube").and_then(Value::as_str).ok_or_else(|| service("missing cube"))?;
+                    if cube.len() > 16 * 1024 * 1024 {
+                        return Err(service("cube too large"));
+                    }
+                    grainy_core::lut::Lut::parse(cube).map_err(service)?;
+                    if let Some(wide) = value.get("wide_cube") {
+                        grainy_core::lut::Lut::parse(wide.as_str().ok_or_else(|| service("invalid wide cube"))?)
+                            .map_err(service)?;
+                    }
+                }
+                changes.values.insert(key.clone(), value.clone());
+                changes.operations.insert(key.clone(), operation.into());
+                continue;
+            }
             if CURVES.contains(&key.as_str()) {
                 if operation != "set" {
                     return Err(service(format!("{key} can only be set")));
@@ -142,7 +172,7 @@ pub fn parse_changes(set_values: Option<&Value>, add_values: Option<&Value>) -> 
                 return Err(service(format!("{key} is given in both set and add")));
             }
             let parsed = match key.as_str() {
-                "monochrome" | "flip" => {
+                "monochrome" | "flip" | "embedded_gain_map" => {
                     if operation != "set" {
                         return Err(service(format!("{key} can only be set (true or false)")));
                     }
@@ -237,11 +267,11 @@ pub fn edited(settings: &Value, changes: &Changes, info: &Value, ident: i64) -> 
     }
     for (key, value) in &changes.values {
         match key.as_str() {
-            "monochrome" | "flip" => {
+            "monochrome" | "flip" | "embedded_gain_map" => {
                 result.insert(key.clone(), Value::Bool(truthy(value)));
             }
             "film_look" => {}
-            "curve" | "rgb_curves" => {
+            "curve" | "rgb_curves" | "creative_profile" | "bw_mix" => {
                 result.insert(key.clone(), value.clone());
             }
             "rotation" => {
@@ -261,7 +291,7 @@ pub fn edited(settings: &Value, changes: &Changes, info: &Value, ident: i64) -> 
                 let (low, high) = field(key).unwrap_or((0, 0));
                 let mut v = value.as_f64().unwrap_or(0.0);
                 if changes.adds(key) {
-                    let sum = float_or_zero(result.get(key).unwrap_or(&Value::Null)) + v;
+                    let sum = float_or_zero(result.get(key).unwrap_or(grainy_core::defaults().value(key))) + v;
                     // Python max(low, min(high, sum)): the second argument only when strictly beyond.
                     let upper = if sum < high as f64 { sum } else { high as f64 };
                     v = if upper > low as f64 { upper } else { low as f64 };
@@ -321,6 +351,8 @@ pub fn raw_retarget(settings: &Value, info: &Value, fitting: &dyn Fitting) -> Re
         result.insert("raw_mode".into(), "legacy".into());
         result.insert("raw_neutral".into(), Value::Null);
         result.insert("dcp_profile".into(), Value::Null);
+        result.remove("embedded_gain_map");
+        result.remove("dcp_amount");
     } else if let Some(profile) = result.get("dcp_profile").filter(|v| truthy(v)) {
         if !fitting.camera_matches(profile, info) {
             result.insert("dcp_profile".into(), Value::Null);
@@ -389,12 +421,14 @@ pub fn copied_settings(
     keys: &BTreeSet<String>,
     fitting: &dyn Fitting,
 ) -> Result<Value> {
+    let selected = grainy_core::settings::copy_keys_with_extensions(keys);
+    let keys = &selected;
     let (source_map, target) = (object(source)?, object(settings)?);
     let mut value = target.clone();
     for key in keys {
         if let Some(v) = source_map.get(key) {
             value.insert(key.clone(), v.clone());
-        } else if key == "ai_denoise" {
+        } else if key == "ai_denoise" || grainy_core::settings::OPTIONAL_KEYS.contains(&key.as_str()) {
             value.remove(key);
         }
     }

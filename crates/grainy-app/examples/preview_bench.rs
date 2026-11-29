@@ -64,7 +64,7 @@ fn context(path: &Path, gpu: bool, monitor: Option<&Profile>) -> (AppContext, mp
 }
 
 fn shown(cx: &mut AppContext, wake: &mpsc::Receiver<()>) {
-    drop(shown_delta(cx, wake));
+    shown_delta(cx, wake).clear();
 }
 
 fn shown_delta(cx: &mut AppContext, wake: &mpsc::Receiver<()>) -> eframe::egui::TexturesDelta {
@@ -425,6 +425,26 @@ fn main() {
             std::env::set_var("APPDATA", scratch.path().join("Roaming"));
         }
         interactive::interactive(path, &profile, group, scratch.path());
+        return;
+    }
+    if group == "preset-hover" {
+        let (mut cx, wake) = context(path, true, Some(&profile));
+        let (_, _, settings) = grainy_app::document::catalog::import::preview(path, &[]).expect("import preview");
+        let settings = settings.expect("RAW import defaults");
+        cx.edit_state_mut().replace(settings.clone(), "Import");
+        cx.set_foldout("presets", true);
+        shown(&mut cx, &wake);
+        let mut samples = Vec::new();
+        for name in ["Soft daylight", "Amber film", "Crisp landscape"] {
+            let start = Instant::now();
+            grainy_app::commands::presets::hover(&mut cx, Some(&format!("preset:{name}")));
+            shown(&mut cx, &wake);
+            samples.push(elapsed(start));
+            assert_eq!(cx.settings(), &settings);
+        }
+        grainy_app::commands::presets::hover(&mut cx, None);
+        shown(&mut cx, &wake);
+        report("preset hover to texture", samples);
         return;
     }
     if group == "worker-case" {

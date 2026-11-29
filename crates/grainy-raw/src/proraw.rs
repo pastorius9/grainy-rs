@@ -102,10 +102,50 @@ impl ProfileGainTableMap {
         })
     }
 
+    /// Float32 ProfileGainTableMap2, in the enclosing TIFF byte order. Unit input
+    /// power gives the same lookup coordinates as a first-generation gain table.
+    pub fn parse_v2(data: &[u8], little: bool) -> Result<Self> {
+        if data.len() < 80 {
+            return Err(invalid("Truncated ProfileGainTableMap2"));
+        }
+        let word = |i| crate::tiff::u32_at(&data[i..], little);
+        if word(64) != 3 || f32::from_bits(word(68)) != 1.0 {
+            return Err(invalid("Unsupported gain table sample type or input power"));
+        }
+        let n = (word(0) as usize)
+            .checked_mul(word(4) as usize)
+            .and_then(|v| v.checked_mul(word(40) as usize))
+            .ok_or_else(|| invalid("Gain table size overflow"))?;
+        if n == 0 || n > 4_000_000 || data.len() != 80 + 4 * n {
+            return Err(invalid("Invalid gain table size"));
+        }
+        let double = |i| {
+            let bytes = data[i..i + 8].try_into().unwrap();
+            if little {
+                f64::from_le_bytes(bytes)
+            } else {
+                f64::from_be_bytes(bytes)
+            }
+        };
+        let map = Self {
+            map_points_v: word(0),
+            map_points_h: word(4),
+            map_points_n: word(40),
+            map_spacing_v: double(8),
+            map_spacing_h: double(16),
+            map_origin_v: double(24),
+            map_origin_h: double(32),
+            map_input_weights: std::array::from_fn(|i| f32::from_bits(word(44 + 4 * i))),
+            table: (0..n).map(|i| f32::from_bits(word(80 + 4 * i))).collect(),
+        };
+        map.validate()?;
+        Ok(map)
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         if !(1..=512).contains(&self.map_points_v)
             || !(1..=512).contains(&self.map_points_h)
-            || !(1..=256).contains(&self.map_points_n)
+            || !(1..=4096).contains(&self.map_points_n)
             || self.table.len() != (self.map_points_v * self.map_points_h * self.map_points_n) as usize
             || ![self.map_spacing_v, self.map_spacing_h].iter().all(|v| v.is_finite() && *v > 0.)
             || ![self.map_origin_v, self.map_origin_h].iter().all(|v| v.is_finite())
@@ -315,4 +355,31 @@ fn gain_map_validates_cached_shape_and_uses_sensor_axes() {
     map.table.pop();
     let info = crate::rawcolor::CameraInfo { gain_table_map: Some(map), ..Default::default() };
     assert!(crate::rawcolor::CameraSource::new(image, info).is_err());
+}
+
+#[test]
+fn gain_map2_reads_both_tiff_byte_orders_and_rejects_truncation() {
+    for le in [false, true] {
+        let mut data = vec![0; 88];
+        let word = |n: u32| if le { n.to_le_bytes() } else { n.to_be_bytes() };
+        let double = |n: f64| if le { n.to_le_bytes() } else { n.to_be_bytes() };
+        for (i, n) in [
+            (0, 1),
+            (4, 1),
+            (40, 2),
+            (44, 1f32.to_bits()),
+            (64, 3),
+            (68, 1f32.to_bits()),
+            (80, 2f32.to_bits()),
+            (84, 1f32.to_bits()),
+        ] {
+            data[i..i + 4].copy_from_slice(&word(n));
+        }
+        for i in [8, 16] {
+            data[i..i + 8].copy_from_slice(&double(1.));
+        }
+        let map = ProfileGainTableMap::parse_v2(&data, le).unwrap();
+        assert_eq!(map.table, [2., 1.]);
+        assert!(ProfileGainTableMap::parse_v2(&data[..87], le).is_err());
+    }
 }
