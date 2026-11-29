@@ -146,6 +146,7 @@ pub struct LensState {
     database: Option<Arc<Database>>,
     error: Option<String>,
     loading: bool,
+    inspected: Option<(u64, u64, Vec<String>)>,
     /// What was asked while the database was being read, and for which photo.
     pending: Option<(Want, u64, u64)>,
     /// The message boxes shown so far (title, text); the oracle's are modal, tests read them here.
@@ -154,6 +155,7 @@ pub struct LensState {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Want {
+    Inspect,
     Auto,
     Choose,
 }
@@ -162,6 +164,7 @@ impl LensState {
     /// Uses `database` (tests).
     pub fn set_database(&mut self, database: Database) {
         self.database = Some(Arc::new(database));
+        self.inspected = None;
         self.error = None;
     }
 
@@ -228,9 +231,40 @@ fn with_database(cx: &mut AppContext, want: Want) {
 
 fn run(cx: &mut AppContext, database: &Arc<Database>, want: Want) {
     match want {
+        Want::Inspect => {
+            let id = cx.doc.current_id();
+            let generation = cx.document_generation;
+            let matches = database.match_metadata(&cx.doc.photo_info(id));
+            let names = matches.candidates.iter().map(|r| r.model.clone()).collect();
+            cx.state::<LensState>().inspected = Some((id, generation, names));
+        }
         Want::Auto => auto_with(cx, database),
         Want::Choose => choose_with(cx, database),
     }
+}
+
+/// Look up availability only when a photo's lens panel is visible. This never applies edits.
+pub fn panel_label(cx: &mut AppContext) -> String {
+    if !photo_open(cx) || truthy(cx.settings().value("lensfun")) {
+        return auto_label(cx.settings());
+    }
+    let id = cx.doc.current_id();
+    let generation = cx.document_generation;
+    let state = cx.state::<LensState>();
+    let current = state.inspected.as_ref().is_some_and(|(photo, seen, _)| (*photo, *seen) == (id, generation));
+    if !current && !state.loading {
+        with_database(cx, Want::Inspect);
+    }
+    if let Some((photo, seen, names)) = &cx.state::<LensState>().inspected {
+        if (*photo, *seen) == (id, generation) {
+            return match names.as_slice() {
+                [] => crate::text::tr("일치하는 렌즈 프로파일이 없습니다."),
+                [name] => tr_with("렌즈 프로파일을 찾았습니다: {0}", &[name]),
+                _ => crate::text::tr("일치하는 렌즈 프로파일이 여러 개입니다. 프로파일을 선택하세요."),
+            };
+        }
+    }
+    tr("렌즈 데이터베이스를 읽는 중…")
 }
 
 // ---- the commands --------------------------------------------------------------------------------------------

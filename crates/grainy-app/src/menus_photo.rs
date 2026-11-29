@@ -179,6 +179,8 @@ pub fn menu(cx: &mut AppContext) -> Vec<Node> {
     for (title, kind, command) in [
         ("JPG (작은 크기 · 2048px)", "small", "export.quick_small"),
         ("JPG (원본 크기)", "large", "export.quick_large"),
+        ("JPEG XL (품질 85)", "jxl", "export.quick_jxl"),
+        ("JPEG XL (무손실)", "jxl-lossless", "export.quick_jxl_lossless"),
         ("원본 + 설정", "original", "export.quick_original"),
     ] {
         let item = b.item(&mut quick, title, &format!("quick-export-{kind}"), command, !f.export_running);

@@ -3,7 +3,11 @@ use std::{env, fs, path::Path};
 const DAV: &str = "vendor/dav1d";
 const AVIF: &str = "vendor/libavif";
 
+#[path = "native/jxl/build.rs"]
+mod jxl;
+
 fn main() {
+    jxl::build();
     println!("cargo:rerun-if-changed=native");
     println!("cargo:rerun-if-changed={DAV}");
     println!("cargo:rerun-if-changed={AVIF}");

@@ -17,6 +17,11 @@ thiserror.workspace = true
 roxmltree.workspace = true
 sha2.workspace = true
 
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[build-dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
 [dev-dependencies]
 grainy-testkit.workspace = true
 grainy-engine = { path = "../grainy-engine" }

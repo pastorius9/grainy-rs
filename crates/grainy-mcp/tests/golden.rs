@@ -276,3 +276,18 @@ fn tool_call_wrapper_maps_outcomes_like_the_oracle() {
 fn unknown_tool_in_the_wrapper_is_a_fault() {
     assert!(call_checked("nope", &json!({}), || Ok(vec![])).is_err());
 }
+
+#[test]
+fn jpeg_xl_tool_accepts_its_full_quality_range() {
+    let schema = tools::schema("export_photos").unwrap();
+    for quality in [0, 39, 85, 100] {
+        check(schema, &json!({"format":"JPEG XL","quality":quality,"jxl_depth":16}), "arguments").unwrap();
+    }
+    for value in [
+        json!({"format":"JPEG XL","quality":101}),
+        json!({"format":"JPEG XL","jxl_depth":12}),
+        json!({"format":"JPEG","quality":39}),
+    ] {
+        assert!(check(schema, &value, "arguments").is_err());
+    }
+}

@@ -258,6 +258,12 @@ pub fn check(schema: &Value, value: &Value, path: &str) -> Result<(), ServiceErr
             }
         }
     }
+    if let Some(condition) = schema.get("if") {
+        let branch = if check(condition, value, path).is_ok() { "then" } else { "else" };
+        if let Some(branch) = schema.get(branch) {
+            check(branch, value, path)?;
+        }
+    }
     Ok(())
 }
 

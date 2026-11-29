@@ -178,6 +178,10 @@ def repo_text(rel: str) -> str:
 
 
 VENDORED = [
+    ('JPEG XL encoder: libjxl 0.13.0, Highway, Brotli and skcms (static)', [],
+     [f'crates/grainy-codecs/vendor/libjxl/{name}' for name in
+      ('NOTICE', 'LICENSE', 'PATENTS', 'LICENSE-highway', 'LICENSE-highway-BSD3', 'LICENSE-brotli', 'LICENSE-skcms',
+       'LICENSE-apngdis', 'NOTICE-highway-random')]),
     ('LibRaw 0.22.1 (RAW decoding; compiled into the program)', [
         'Copyright LibRaw LLC and the contributors identified in its source files.',
         'Source: https://github.com/LibRaw/LibRaw/releases/tag/0.22.1 (unmodified retained source files).',

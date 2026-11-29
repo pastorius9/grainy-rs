@@ -244,9 +244,10 @@ pub struct ExportRequest {
     pub grayscale: bool,
     /// `dither`.
     pub dither: bool,
-    /// The pure-Rust JPEG XL encoder only writes lossless files: the oracle's distance mode needs libjxl.
-    /// Without this flag a JPEG XL export fails with a clear message instead of ignoring the quality.
+    /// Encode a mathematically lossless JXL frame.
     pub jxl_lossless: bool,
+    /// JPEG XL sample depth (false selects 16 bits).
+    pub jxl_8bit: bool,
 }
 
 impl Default for ExportRequest {
@@ -262,6 +263,7 @@ impl Default for ExportRequest {
             grayscale: false,
             dither: false,
             jxl_lossless: false,
+            jxl_8bit: false,
         }
     }
 }
@@ -648,6 +650,7 @@ where
         dither: request.dither,
         hdr_enabled: s.bool("hdr"),
         jxl_lossless: request.jxl_lossless,
+        jxl_8bit: request.jxl_8bit,
     };
     Ok(grainy_codecs::export_image(&developed, source_path, output_path, &options, &cms)?)
 }

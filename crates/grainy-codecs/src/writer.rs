@@ -1,6 +1,6 @@
 use crate::metadata::{get, u32_at};
 use crate::pixels::box_bytes;
-use crate::{codec, invalid, validate, ColorManager, ColorModel, Error, Metadata, Profile, Result, SizeLimit};
+use crate::{codec, invalid, validate, ColorManager, ColorModel, Metadata, Profile, Result, SizeLimit};
 use grainy_core::Image;
 use rayon::prelude::*;
 use std::{
@@ -28,7 +28,7 @@ pub enum ExportFormat {
     Avif,
     /// 10-bit Rec.2100 PQ AVIF, from scene-linear working RGB.
     AvifHdr,
-    /// JPEG XL; built-in encoding requires explicit lossless mode (see jxl_lossless).
+    /// JPEG XL with sRGB samples and an ICC profile.
     JpegXl,
 }
 /// Options for the file-writing portion of `luma/engine.py export_image`.
@@ -56,8 +56,10 @@ pub struct ExportOptions {
     pub dither: bool,
     /// HDR opt-in; input pixels for TiffHdr32 must already be scene-linear.
     pub hdr_enabled: bool,
-    /// Explicit alternative to libjxl's unsupported distance mode; never silently ignores quality.
+    /// Encode mathematically lossless JPEG XL.
     pub jxl_lossless: bool,
+    /// Use eight-bit samples for JPEG XL (sixteen by default).
+    pub jxl_8bit: bool,
 }
 impl Default for ExportOptions {
     fn default() -> Self {
@@ -74,6 +76,7 @@ impl Default for ExportOptions {
             dither: false,
             hdr_enabled: false,
             jxl_lossless: false,
+            jxl_8bit: false,
         }
     }
 }
@@ -324,7 +327,6 @@ fn avif_metadata(file: &[u8], icc_profile: Option<&[u8]>, b: &Blocks<'_>) -> Res
 
 /// Port of `luma/engine.py export_image` after development: convert, size, quantize, exclusive-create and write.
 /// Ordinary input is encoded working RGB, as returned by develop(output_space=None). HDR input is linear.
-/// JPEG XL distance encoding is explicitly unavailable; opt into its pure Rust lossless alternative.
 pub fn export_image(
     developed: &Image,
     source: impl AsRef<Path>,
@@ -342,12 +344,6 @@ pub fn export_image(
     }
     if options.format == ExportFormat::JpegXl && options.color_space != "sRGB" {
         return Err(invalid("JPEG XL only supports sRGB"));
-    }
-    if options.format == ExportFormat::JpegXl && !options.jxl_lossless {
-        return Err(Error::Unsupported(format!(
-            "JPEG XL distance {} / effort 7 needs libjxl; set jxl_lossless explicitly for zune-jpegxl",
-            crate::jxl_distance(options.quality)?
-        )));
     }
     let timing = grainy_core::timing::Span::new("export.prepare");
     let hdr = matches!(options.format, ExportFormat::TiffHdr32 | ExportFormat::AvifHdr);
@@ -544,18 +540,7 @@ pub fn export_image(
             }
         }
         ExportFormat::Avif => encode_avif(&eight(&result), w, h, options.quality.max(1.), &blocks)?,
-        ExportFormat::JpegXl => {
-            let p = crate::pixels::direct_quantize16_ne_bytes(&result);
-            let options = zune_core::options::EncoderOptions::new(
-                w,
-                h,
-                zune_core::colorspace::ColorSpace::RGB,
-                zune_core::bit_depth::BitDepth::Sixteen,
-            );
-            let mut data = Vec::with_capacity(p.len() / 2 + 4096);
-            zune_jpegxl::JxlSimpleEncoder::new(&p, options).encode(&mut data).map_err(codec)?;
-            crate::jxl_container(&data, exif.as_deref(), xmp.as_deref())?
-        }
+        ExportFormat::JpegXl => crate::jxl::encode(&result, options, &icc, exif.as_deref(), xmp.as_deref())?,
     };
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;

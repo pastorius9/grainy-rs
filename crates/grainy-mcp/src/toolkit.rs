@@ -1147,6 +1147,8 @@ impl GrainyTools {
         let options = grainy_service::export::ExportOptions {
             format: get(a, "format").as_str().unwrap_or("JPEG").to_owned(),
             quality: get(a, "quality").as_i64().unwrap_or(90),
+            jxl_lossless: get(a, "jxl_lossless").as_bool().unwrap_or(a.get("quality").is_none()),
+            jxl_8bit: get(a, "jxl_depth").as_i64() == Some(8),
             longest: size.clone(),
             color_space: get(a, "color_space").as_str().unwrap_or("sRGB").to_owned(),
             keep_metadata: truthy(get(a, "keep_metadata")),

@@ -5,7 +5,7 @@
 use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
-pub const ENGLISH: [(&str, &str); 114] = [
+pub const ENGLISH: [(&str, &str); 122] = [
     ("Grainy RS {0}의 달라진 점", "What's new in Grainy RS {0}"),
     ("Grainy RS가 {0} 버전으로 업데이트되었습니다.", "Grainy RS has been updated to version {0}."),
     ("AI에게 시키기 (로그인·모델 선택)…", "Ask AI (Sign In · Model)…"),
@@ -113,14 +113,22 @@ pub const ENGLISH: [(&str, &str); 114] = [
     ("아니요", "No"),
     ("원본 파일은 그대로 남습니다.", "The original files stay where they are."),
     ("준비됨", "Ready"),
+    ("렌즈 프로파일을 찾았습니다: {0}", "Lens profile found: {0}"),
+    ("일치하는 렌즈 프로파일이 없습니다.", "No matching lens profile found."),
+    ("일치하는 렌즈 프로파일이 여러 개입니다. 프로파일을 선택하세요.", "Multiple lens profiles match. Choose a profile."),
+    ("무손실", "Lossless"),
+    ("JPEG XL (품질 85)", "JPEG XL (quality 85)"),
+    ("JPEG XL (무손실)", "JPEG XL (lossless)"),
+    ("8비트", "8-bit"),
+    ("16비트", "16-bit"),
     ("저장", "Save"),
     (
         "밝기 차이가 거의 없어 자동톤을 적용하지 않았습니다.",
         "Auto Tone was not applied: the photo has almost no tonal range.",
     ),
     (
-        "렌즈 보정 데이터베이스는 Lensfun(https://lensfun.github.io/)의 것으로, CC BY-SA 3.0 라이선스(https://creativecommons.org/licenses/by-sa/3.0/)에 따라 수정 없이 들어 있습니다. 저작권은 Lensfun 기여자들에게 있습니다.",
-        "The lens correction database is Lensfun's (https://lensfun.github.io/), included unmodified under the CC BY-SA 3.0 licence (https://creativecommons.org/licenses/by-sa/3.0/). Copyright: the Lensfun contributors.",
+        "렌즈 보정 데이터: Lensfun 프로젝트 및 기여자, CC BY-SA 3.0",
+        "Lens correction data: Lensfun project and contributors, CC BY-SA 3.0",
     ),
     ("파이썬 Grainy 라이브러리 가져오기…", "Import the Python Grainy Library…"),
     ("Grainy RS 라이브러리를 연 상태에서 가져오세요.", "Open a Grainy RS library first, then import."),

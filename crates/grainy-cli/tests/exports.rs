@@ -67,6 +67,7 @@ fn request(options: &Value) -> ExportRequest {
         grayscale: options["grayscale"].as_bool().unwrap(),
         dither: options["dither"].as_bool().unwrap(),
         jxl_lossless: format == ExportFormat::JpegXl,
+        jxl_8bit: false,
     }
 }
 
@@ -507,17 +508,17 @@ fn sources_that_cannot_be_read_yet_fail_with_a_message_and_no_file() {
 
 #[test]
 fn a_failed_export_leaves_nothing_behind() {
-    // JPEG XL needs the lossless opt-in: without it the message says why and no file appears.
-    let dir = scratch("jxl_opt_in");
+    // Invalid quality must fail before publishing a partial JPEG XL file.
+    let dir = scratch("jxl_invalid_quality");
     let output = dir.join("out.jxl");
     let error = export_photo(
         source("png8.png"),
         &output,
         &Map::new(),
-        &ExportRequest { format: ExportFormat::JpegXl, ..Default::default() },
+        &ExportRequest { format: ExportFormat::JpegXl, quality: 101., ..Default::default() },
     )
     .unwrap_err();
-    assert!(error.to_string().contains("libjxl"), "{error}");
+    assert!(error.to_string().contains("quality"), "{error}");
     asserts_no_file(&output);
 }
 
@@ -730,4 +731,25 @@ fn info_prints_the_metadata_as_json() {
     assert_eq!(info["source_orientation"], 6);
     let missing = cli().args(["info", "nowhere.png"]).output().unwrap();
     assert_eq!(missing.status.code(), Some(1));
+}
+
+#[test]
+fn cli_jxl_quality_depth_and_lossless() {
+    let dir = scratch("cli-jxl");
+    let input = source("png8.png");
+    for (label, args, bits) in [
+        ("low", vec!["--quality", "0", "--jxl-depth", "8"], 8),
+        ("high", vec!["--quality", "100", "--jxl-depth", "8"], 8),
+        ("lossless", vec!["--lossless"], 16),
+        ("legacy", vec![], 16),
+    ] {
+        let path = dir.join(format!("{label}.jxl"));
+        let result = cli().arg("render").arg(&input).arg("-o").arg(&path).args(args).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let decoded = grainy_codecs::decode_bitmap(&path, &Default::default()).unwrap();
+        assert_eq!(decoded.bit_depth, bits);
+    }
+    assert_ne!(std::fs::read(dir.join("low.jxl")).unwrap(), std::fs::read(dir.join("high.jxl")).unwrap());
+    let decoded = |name| grainy_codecs::decode_bitmap(dir.join(name), &Default::default()).unwrap().samples;
+    assert_eq!(decoded("lossless.jxl"), decoded("legacy.jxl"));
 }

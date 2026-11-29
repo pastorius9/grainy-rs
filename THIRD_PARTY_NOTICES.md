@@ -19,6 +19,13 @@ crate of the release build with its version and licence. Per-crate details are i
 LibRaw's parallel decoders use the MSVC OpenMP runtime (`vcomp140.dll`, part of the Microsoft Visual C++
 Redistributable), which is shipped beside the Windows executables.
 
+- **libjxl 0.13.0** (JPEG XL encoding, BSD-3-Clause with patent grant), statically linked with
+  **Highway 1.2.0** (Apache-2.0 or BSD-3-Clause), **Brotli 1.2.1** (MIT), and **skcms**
+  (2025-09-16, BSD-3-Clause). The upstream build files use Apache-2.0. The source-only
+  APNG Disassembler 2.8 (zlib) and Highway contrib random generator (CC0-1.0) retain their notices.
+  [Source archive](https://static.crates.io/crates/jpegxl-src/jpegxl-src-0.13.0.crate).
+  [Exact revisions and licence texts](crates/grainy-codecs/vendor/libjxl/NOTICE).
+
 ## Code ported from other projects
 
 | Source | Where | Licence |
@@ -32,12 +39,10 @@ Redistributable), which is shipped beside the Windows executables.
 
 ## Data
 
-- **Lensfun lens database** (built into the program): the 55 XML files of Lensfun 0.3.4.0 as shipped with
-  lensfunpy 1.18.0, unmodified, in `crates/grainy-lens/data/lensfun/`. Copyright Lensfun contributors and the
-  calibration contributors named in the XML files. Source: <https://lensfun.github.io/>,
-  <https://github.com/lensfun/lensfun/tree/master/data/db>. Licence: Creative Commons Attribution-ShareAlike 3.0
-  Unported (CC BY-SA 3.0), <https://creativecommons.org/licenses/by-sa/3.0/legalcode>. The database stays under
-  this licence, separately from Grainy's MIT code. Attribution does not imply endorsement.
+- **Lens correction data: Lensfun project and contributors, CC BY-SA 3.0**. The application embeds all 56
+  unmodified [upstream XML files](https://github.com/lensfun/lensfun/tree/37238fcef563196fb798f6151cb9023968b26c40/data/db) in compressed form. The calibration contributors are credited
+  in the files. The [CC BY-SA 3.0 Unported licence](https://creativecommons.org/licenses/by-sa/3.0/legalcode)
+  applies separately to the data. See `crates/grainy-lens/data/lensfun/NOTICE`.
 - **CIE colorimetric data** (`crates/grainy-color/assets/`, `crates/grainy-film/assets/film/colorimetry.json`):
   CC BY-SA 4.0, see the NOTICE files there.
 - **Film and paper data** (`crates/grainy-film/assets/film/`): numbers from the makers' published data sheets;

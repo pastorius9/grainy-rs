@@ -143,8 +143,8 @@ def exercise(c: Checks, app: Path, cli: Path, tmp: Path, timeout: float):
     if report:
         lens = report.get('lens_database', {})
         count = lens.get('lenses')
-        c.check(lens.get('source') == 'builtin' and isinstance(count, int) and count > 0,
-                'the built-in lens database is found',
+        c.check(lens.get('source') == 'builtin' and (lens.get('files'), count, lens.get('cameras')) == (56, 1580, 1059),
+                'the complete bundled Lensfun database is found',
                 f"{lens.get('files')} XML files, {count} lenses, {lens.get('cameras')} cameras"
                 if lens.get('source') == 'builtin' and 'error' not in lens else str(lens))
         c.check(report.get('offline') is True, 'the network switch is off in the app')
@@ -172,9 +172,12 @@ def exercise(c: Checks, app: Path, cli: Path, tmp: Path, timeout: float):
     c.check(render.returncode == 0 and size == (320, 214), f'{cli.name} render', f'{size}')
     hdr_settings = tmp / 'hdr-settings.json'
     hdr_settings.write_text('{"hdr":true,"exposure":1}', encoding='utf-8')
-    for fmt, filename in [('AVIF', 'sdr.avif'), ('AVIF HDR 10-bit', 'hdr.avif'), ('JPEG XL', 'lossless.jxl')]:
+    for fmt, filename in [('AVIF', 'sdr.avif'), ('AVIF HDR 10-bit', 'hdr.avif'),
+                          ('JPEG XL', 'lossless.jxl'), ('JPEG XL', 'quality85.jxl')]:
         encoded = out / filename
         args = [cli, 'render', source, '-o', encoded, '--format', fmt, '--longest', '96']
+        if filename == 'quality85.jxl':
+            args += ['--quality', '85', '--jxl-depth', '8', '--keep-metadata']
         if fmt == 'AVIF HDR 10-bit':
             args += ['--settings', hdr_settings]
         write = subprocess.run(args, cwd=tmp, env=env, capture_output=True, text=True, encoding='utf-8',

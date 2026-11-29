@@ -39,6 +39,22 @@
       {
        "checked": null,
        "enabled": true,
+       "key": "quick-export-jxl",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (품질 85)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
+       "key": "quick-export-jxl-lossless",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (무손실)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
        "key": "quick-export-original",
        "sub": false,
        "tip": "원본 파일과 Grainy 보정값 XMP를 함께 복사합니다.",
@@ -675,6 +691,22 @@
       {
        "checked": null,
        "enabled": true,
+       "key": "quick-export-jxl",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (품질 85)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
+       "key": "quick-export-jxl-lossless",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (무손실)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
        "key": "quick-export-original",
        "sub": false,
        "tip": "원본 파일과 Grainy 보정값 XMP를 함께 복사합니다.",
@@ -1305,6 +1337,22 @@
        "sub": false,
        "tip": null,
        "title": "JPG (원본 크기)"
+      },
+      {
+       "checked": null,
+       "enabled": false,
+       "key": "quick-export-jxl",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (품질 85)"
+      },
+      {
+       "checked": null,
+       "enabled": false,
+       "key": "quick-export-jxl-lossless",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (무손실)"
       },
       {
        "checked": null,
@@ -1945,6 +1993,22 @@
       {
        "checked": null,
        "enabled": true,
+       "key": "quick-export-jxl",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (품질 85)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
+       "key": "quick-export-jxl-lossless",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (무손실)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
        "key": "quick-export-original",
        "sub": false,
        "tip": "원본 파일과 Grainy 보정값 XMP를 함께 복사합니다.",
@@ -2576,6 +2640,22 @@
        "sub": false,
        "tip": null,
        "title": "JPG (원본 크기)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
+       "key": "quick-export-jxl",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (품질 85)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
+       "key": "quick-export-jxl-lossless",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (무손실)"
       },
       {
        "checked": null,
@@ -3218,6 +3298,22 @@
       {
        "checked": null,
        "enabled": false,
+       "key": "quick-export-jxl",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (품질 85)"
+      },
+      {
+       "checked": null,
+       "enabled": false,
+       "key": "quick-export-jxl-lossless",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (무손실)"
+      },
+      {
+       "checked": null,
+       "enabled": false,
        "key": "quick-export-original",
        "sub": false,
        "tip": "원본 파일과 Grainy 보정값 XMP를 함께 복사합니다.",
@@ -3843,6 +3939,22 @@
        "sub": false,
        "tip": null,
        "title": "JPG (원본 크기)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
+       "key": "quick-export-jxl",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (품질 85)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
+       "key": "quick-export-jxl-lossless",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (무손실)"
       },
       {
        "checked": null,
@@ -4477,6 +4589,22 @@
        "sub": false,
        "tip": null,
        "title": "JPG (원본 크기)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
+       "key": "quick-export-jxl",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (품질 85)"
+      },
+      {
+       "checked": null,
+       "enabled": true,
+       "key": "quick-export-jxl-lossless",
+       "sub": false,
+       "tip": null,
+       "title": "JPEG XL (무손실)"
       },
       {
        "checked": null,

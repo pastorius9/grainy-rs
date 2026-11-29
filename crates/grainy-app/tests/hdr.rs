@@ -152,8 +152,7 @@ fn the_export_dialog_lists_the_hdr_tiff() {
             ("grayscale", fields.grayscale),
             ("dither", fields.dither),
         ] {
-            // The legacy dialog exposed a quality control for the lossless JPEG XL encoder.
-            let expected = enabled[key].as_bool().unwrap() && !(name == "JPEG XL" && key == "quality");
+            let expected = enabled[key].as_bool().unwrap();
             assert_eq!(value, expected, "{name} {key}");
         }
     }

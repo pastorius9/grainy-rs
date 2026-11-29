@@ -467,16 +467,6 @@ fn invalid_input_is_fallible_and_outputs_are_exclusive() {
     assert!(export_image(&a, "missing", &occupied, &ExportOptions::default(), &cms).is_err());
     assert_eq!(fs::read(occupied).unwrap(), b"already delivered");
     assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
-    let p = output().join("unsupported-jxl.jxl");
-    assert!(export_image(
-        &a,
-        "missing",
-        &p,
-        &ExportOptions { format: ExportFormat::JpegXl, ..Default::default() },
-        &cms
-    )
-    .is_err());
-    assert!(!p.exists());
 }
 
 #[test]
@@ -507,6 +497,63 @@ fn parallel_rows_and_strides_are_deterministic() {
                 let serial = one.install(|| resize(&contiguous, side).unwrap());
                 let parallel = four.install(|| resize(input, side).unwrap());
                 assert_eq!(serial.mapv(f32::to_bits), parallel.mapv(f32::to_bits));
+            }
+        }
+    }
+}
+
+#[test]
+fn jxl_quality_depth_and_metadata_round_trip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let image = Image::from_shape_fn((96, 128, 3), |(y, x, c)| {
+        ((x * 373 + y * (103 + c * 57) + (x ^ y) * (c + 1) * 251) % 65536) as f32 / 65535.
+    });
+    let cms = Cms::default();
+    let source = root().join("metadata_jpg/input.jpg");
+    let icc = cms.profile_bytes(&Profile::Named("sRGB".into())).unwrap();
+    for eight in [true, false] {
+        let max = if eight { 255. } else { 65535. };
+        let samples: Vec<f32> = if eight {
+            quantize8(&image).unwrap().iter().map(|&v| f32::from(v)).collect()
+        } else {
+            quantize16(&image).unwrap().iter().map(|&v| f32::from(v)).collect()
+        };
+        let mut previous = 0.;
+        for (quality, lossless) in [(0, false), (50, false), (100, false), (100, true)] {
+            let path = tmp.path().join(format!("{eight}-{quality}-{lossless}.jxl"));
+            let options = ExportOptions {
+                format: ExportFormat::JpegXl,
+                quality: f64::from(quality),
+                jxl_lossless: lossless,
+                jxl_8bit: eight,
+                keep_metadata: true,
+                keywords: "Lens test".into(),
+                ..Default::default()
+            };
+            export_image(&image, &source, &path, &options, &cms).unwrap();
+            let mut decoded = jxl_oxide::JxlImage::builder().open(&path).unwrap();
+            assert_eq!(decoded.image_header().metadata.bit_depth.bits_per_sample(), if eight { 8 } else { 16 });
+            assert_eq!(decoded.original_icc(), Some(icc.as_slice()));
+            assert!(decoded.aux_boxes().first_exif().unwrap().has_data());
+            let xmp = decoded.aux_boxes().first_xml().unwrap();
+            assert!(std::str::from_utf8(xmp).unwrap().contains("Lens test"));
+            assert_eq!(read_metadata(&source).unwrap()["camera"], read_metadata(&path).unwrap()["camera"]);
+            if !lossless {
+                decoded
+                    .request_color_encoding(jxl_oxide::EnumColourEncoding::srgb(jxl_oxide::RenderingIntent::Relative));
+            }
+            let frame = decoded.render_frame(0).unwrap();
+            let mut values = vec![0.; samples.len()];
+            assert_eq!(frame.stream().write_to_buffer(&mut values), values.len());
+            if lossless {
+                assert!(values.iter().zip(&samples).all(|(v, s)| (v * max).round() == *s));
+            } else {
+                let mse = values.iter().zip(&samples).map(|(v, s)| f64::from(v - s / max).powi(2)).sum::<f64>()
+                    / values.len() as f64;
+                let psnr = -10. * mse.log10();
+                println!("{}-bit JXL quality {quality}: {psnr:.3} dB", if eight { 8 } else { 16 });
+                assert!(psnr > previous, "{psnr} <= {previous}");
+                previous = psnr;
             }
         }
     }

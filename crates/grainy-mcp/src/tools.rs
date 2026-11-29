@@ -218,6 +218,10 @@ fn tool(
     if !required.is_empty() {
         schema.insert("required".into(), json!(required));
     }
+    if name == "export_photos" {
+        schema.insert("if".into(), json!({"required":["format"],"properties":{"format":{"enum":["JPEG XL"]}}}));
+        schema.insert("else".into(), json!({"properties":{"quality":{"minimum":40}}}));
+    }
     let mut notes = object(json!({"title": title}));
     for (k, v) in annotations(read_only, idempotent) {
         notes.insert(k, v);
@@ -318,7 +322,9 @@ fn raw_definitions() -> Vec<Value> {
         &target(MAX_TARGETS),
         &object(json!({
             "format": {"type": "string", "enum": EXPORT_FORMATS},
-            "quality": {"type": "integer", "minimum": 40, "maximum": 100},
+            "quality": {"type": "integer", "minimum": 0, "maximum": 100, "description": "JPEG XL: 0-100 (lossless when omitted); other formats: 40-100."},
+            "jxl_lossless": {"type": "boolean"},
+            "jxl_depth": {"type": "integer", "enum": [8, 16]},
             "longest": {"type": "integer", "minimum": 0, "maximum": 30000, "description": "Long side px; 0 = full size."},
             "width": {"type": "integer", "minimum": 1, "maximum": 30000},
             "height": {"type": "integer", "minimum": 1, "maximum": 30000},
