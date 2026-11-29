@@ -2,6 +2,19 @@
 //! "worker", "engine", "auto", "buttons", "latency", "sliders", "present" or "verify".
 //! Each timing row gives a median in ms and the sample count. Worker timings end at
 //! AppContext::show_frame's egui texture update. "present" also fences a headless GPU draw.
+//!
+//! The shared-device cases use the fresh import's ISO-dependent settings. `zoom` and `drag`
+//! time the worker to a GPU fence. `pixel-check` hashes RGBA, both clipping overlays, channel
+//! flags and bins. `view-zoom` and `view-button` drive the zoom command and toolbar button
+//! through the real layout. `view-switch <second RAW>` measures thumbnail and developed views.
+//! The view cases import copies into a temporary catalog, draw the whole UI offscreen, and
+//! fence each frame of a 60 Hz simulated display. `view-step` holds the slider until it changes the picture,
+//! `view-click` releases it on the next tick, and `view-stroke` counts distinct photo strips during a drag.
+//! `GRAINY_BENCH_DWELL_MS` sets the time spent in Fit before zooming or switching.
+//! `zoom-after-fallback <second RAW>` measures the second photo on the same worker after a whole-frame zoom.
+
+#[path = "preview_bench/interactive.rs"]
+mod interactive;
 
 use std::path::Path;
 use std::sync::{mpsc, Arc};
@@ -65,6 +78,37 @@ fn shown_delta(cx: &mut AppContext, wake: &mpsc::Receiver<()>) -> eframe::egui::
     }
 }
 
+fn draw(
+    device: &eframe::wgpu::Device,
+    queue: &eframe::wgpu::Queue,
+    renderer: &mut eframe::egui_wgpu::Renderer,
+    view: &eframe::wgpu::TextureView,
+    jobs: &[eframe::egui::ClippedPrimitive],
+    screen: &eframe::egui_wgpu::ScreenDescriptor,
+    after_paint: impl FnOnce(&mut eframe::wgpu::CommandEncoder),
+) {
+    use eframe::wgpu;
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let extra = renderer.update_buffers(device, queue, &mut encoder, jobs, screen);
+    {
+        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        renderer.render(&mut pass.forget_lifetime(), jobs, screen);
+    }
+    after_paint(&mut encoder);
+    let submission = queue.submit(extra.into_iter().chain([encoder.finish()]));
+    device
+        .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(Duration::from_secs(30)) })
+        .expect("draw");
+}
+
 /// Submit the worker's actual egui texture delta, draw the photo and fence the offscreen GPU.
 /// This endpoint includes texture upload and sampling, with no monitor refresh or swapchain wait.
 fn present(path: &Path, profile: &Profile) {
@@ -117,27 +161,7 @@ fn present(path: &Path, profile: &Profile) {
             egui::Color32::WHITE,
         );
         let jobs = [egui::ClippedPrimitive { clip_rect: rect, primitive: egui::epaint::Primitive::Mesh(mesh) }];
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let extra = renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen);
-        {
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
-        }
-        let submission = queue.submit(extra.into_iter().chain([encoder.finish()]));
-        device
-            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: Some(Duration::from_secs(30)) })
-            .expect("draw");
+        draw(&device, &queue, &mut renderer, &view, &jobs, &screen, |_| {});
         if i > 0 {
             ready.push(queued);
             painted.push(elapsed(start));
@@ -370,6 +394,31 @@ fn main() {
     let path = Path::new(args.first().expect("RAW file"));
     let profile = Profile::from_bytes(std::fs::read(args.get(1).expect("monitor ICC")).expect("read ICC"));
     let group = args.get(2).and_then(|s| s.to_str()).unwrap_or("all");
+    if matches!(
+        group,
+        "zoom"
+            | "zoom-after-fallback"
+            | "drag"
+            | "pixel-check"
+            | "view-zoom"
+            | "view-button"
+            | "view-switch"
+            | "view-step"
+            | "view-click"
+            | "view-stroke"
+    ) {
+        // Set up the disposable profile before the benchmark creates any worker or GPU threads.
+        let scratch = tempfile::tempdir().expect("temporary preview benchmark");
+        std::env::set_var("GRAINY_RS_HOME", scratch.path().join("app"));
+        std::env::set_var("GRAINY_OFFLINE", "1");
+        #[cfg(windows)]
+        {
+            std::env::set_var("LOCALAPPDATA", scratch.path().join("Local"));
+            std::env::set_var("APPDATA", scratch.path().join("Roaming"));
+        }
+        interactive::interactive(path, &profile, group, scratch.path());
+        return;
+    }
     if group == "worker-case" {
         let gpu = args.get(3).is_some_and(|v| v == "on");
         let icc = args.get(4).is_some_and(|v| v == "icc");

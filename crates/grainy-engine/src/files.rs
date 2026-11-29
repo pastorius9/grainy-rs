@@ -13,7 +13,7 @@
 //! (see [`Cms`]).
 
 mod full_preview;
-pub use full_preview::load_full_preview;
+pub use full_preview::{load_full_preview, PreparedFull};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
