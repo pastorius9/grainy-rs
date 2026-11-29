@@ -634,7 +634,7 @@ impl CatalogDocument {
     fn refresh_history(&mut self) {
         self.history.clear();
         let Some(open) = &self.open else { return };
-        match self.catalog.histories(open.id as i64) {
+        match self.catalog.develop_history(open.id as i64) {
             Ok(rows) => {
                 for row in rows {
                     let label = row["label"].as_str().unwrap_or("").to_owned();
@@ -931,12 +931,20 @@ impl Document for CatalogDocument {
         Ok(())
     }
 
-    fn history(&self) -> Vec<HistoryEntry> {
+    fn history_rows(&self) -> std::borrow::Cow<'_, [HistoryEntry]> {
+        std::borrow::Cow::Borrowed(&self.history)
+    }
+
+    fn clear_history(&mut self) -> Result<(), String> {
         if self.read_only {
-            // The stored history of the original, then nothing of the in-memory steps (they are not rows).
-            return self.history.clone();
+            return Err("read-only".into());
         }
-        self.history.clone()
+        self.flush()?;
+        if let Some(open) = &self.open {
+            self.catalog.clear_history(open.id as i64).map_err(err)?;
+            self.history.clear();
+        }
+        Ok(())
     }
 
     fn stored_settings_of(&self, id: u64) -> Result<Settings, String> {

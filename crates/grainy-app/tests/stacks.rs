@@ -407,6 +407,25 @@ fn restoring_a_snapshot_is_one_undo_step() {
     assert_eq!(cx.doc.edit().settings().f32("exposure"), -0.5);
 }
 
+#[test]
+fn every_stored_step_can_be_snapshotted_without_restoring_it() {
+    let (_dir, doc) = golden_library("develop-history");
+    let mut cx = context(doc);
+    cx.doc.select(cx.doc.index_of(2).unwrap());
+    for i in 1..=84 {
+        cx.doc.edit_mut().set("contrast", i);
+        cx.doc.edit_mut().commit("Contrast");
+    }
+    cx.doc.flush().unwrap();
+    let step = cx.doc.history_rows()[82].settings.clone().unwrap();
+    assert_eq!(step.i64("contrast"), 1);
+    cx.doc.stack_op(StackOp::SnapshotStep { name: "First".into(), settings: step }).unwrap();
+    cx.doc.clear_history().unwrap();
+    assert!(cx.doc.history_rows().is_empty());
+    assert_eq!(cx.settings().i64("contrast"), 84);
+    assert_eq!(st::list(&mut cx)[0].settings.i64("contrast"), 1);
+}
+
 /// The query the stacks use is part of the document's options: `collapsed` reaches `library_query`.
 #[test]
 fn collapsed_is_a_list_option() {
