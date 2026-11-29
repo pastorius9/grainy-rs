@@ -5,12 +5,13 @@
 use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
-pub const ENGLISH: [(&str, &str); 123] = [
-    ("DNG 내장 게인 맵","Embedded DNG gain map"),
+pub const ENGLISH: [(&str, &str); 124] = [
+    ("DNG 내장 게인 맵", "Embedded DNG gain map"),
     ("크리에이티브 프로파일", "Creative profiles"),
     ("프로파일 추가…", "Add profile…"),
     ("그림자 색조", "Shadows Tint"),
-        ("프로파일 강도", "Profile amount"),
+    ("프리셋 강도", "Preset amount"),
+    ("프로파일 강도", "Profile amount"),
     ("입력", "Input"),
     ("출력", "Output"),
     ("이 단계에서 스냅샷 만들기", "Create snapshot from this step"),

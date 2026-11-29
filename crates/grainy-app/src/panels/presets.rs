@@ -161,7 +161,7 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
         None => {}
     }
     if let Some(mut amount) = presets::amount(cx) {
-        let slider = ui.add(egui::Slider::new(&mut amount, 0.0..=200.0).suffix("%").text(tr("강도")));
+        let slider = ui.add(egui::Slider::new(&mut amount, 0.0..=200.0).suffix("%").text(tr("프리셋 강도")));
         if slider.changed() || slider.drag_stopped() {
             presets::change_amount(cx, amount, !slider.dragged());
         }
