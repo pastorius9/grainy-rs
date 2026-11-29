@@ -743,6 +743,10 @@ fn raw_harness<'a>(tag: &str) -> (Harness<'a, GrainyApp>, PathBuf) {
         app
     });
     settle(&mut harness);
+    // The reference window starts with the drive collapsed. Import can expand it
+    // while publishing the first photo, depending on when the folder tree arrives.
+    harness.state_mut().cx.state::<grainy_app::session_state::ColumnState>().expanded.clear();
+    settle(&mut harness);
     (harness, dir)
 }
 
