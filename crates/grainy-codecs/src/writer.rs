@@ -204,13 +204,23 @@ fn encode_avif(pixels: &[u8], w: usize, h: usize, quality: f64, b: &Blocks<'_>) 
         .with_min_len(grainy_core::parallel::TILE_PIXELS)
         .map(|&[r, g, b]| ravif::RGB8::new(r, g, b))
         .collect();
-    let encoded = ravif::Encoder::new()
-        .with_quality(quality as f32)
-        .with_speed(6)
-        .with_bit_depth(ravif::BitDepth::Eight)
-        .with_num_threads(None)
-        .encode_rgb(ravif::Img::new(&rgb, w, h))
-        .map_err(codec)?;
+    let run_ravif = || {
+        ravif::Encoder::new()
+            .with_quality(quality as f32)
+            .with_speed(6)
+            .with_bit_depth(ravif::BitDepth::Eight)
+            .with_num_threads(None)
+            .encode_rgb(ravif::Img::new(&rgb, w, h))
+            .map_err(codec)
+    };
+    // ravif derives AV1 tile count from `rayon::current_num_threads()`; when invoked inside a
+    // scoped batch worker pool, hop onto a plain scoped OS thread so ravif uses the global Rayon
+    // pool and produces bit-identical AVIF pixels in both single-photo and batch exports.
+    let encoded = if rayon::current_thread_index().is_some() {
+        std::thread::scope(|s| s.spawn(run_ravif).join().unwrap_or_else(|_| Err(invalid("AVIF encoder panicked"))))?
+    } else {
+        run_ravif()?
+    };
     avif_metadata(&encoded.avif_file, Some(b.icc), b)
 }
 
@@ -564,4 +574,28 @@ pub fn export_image(
     stage.flush()?;
     stage.persist_noclobber(output).map_err(|e| e.error)?;
     Ok((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_avif_in_scoped_pool_matches_global_pool_bytes() {
+        let (w, h) = (128usize, 96usize);
+        let mut pixels = vec![0u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 3;
+                pixels[i] = ((x * 2 + y) & 0xff) as u8;
+                pixels[i + 1] = ((x + y * 3) & 0xff) as u8;
+                pixels[i + 2] = (((x * 5) ^ (y * 7)) & 0xff) as u8;
+            }
+        }
+        let blocks = Blocks { icc: &[], exif: None, iptc: None, xmp: None };
+        let global = encode_avif(&pixels, w, h, 90.0, &blocks).expect("global AVIF encode");
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("scoped pool");
+        let scoped = pool.install(|| encode_avif(&pixels, w, h, 90.0, &blocks)).expect("scoped AVIF encode");
+        assert_eq!(global, scoped, "scoped-pool AVIF output must match global-pool output bit-for-bit");
+    }
 }
