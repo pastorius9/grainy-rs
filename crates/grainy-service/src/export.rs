@@ -655,6 +655,30 @@ pub trait Exporter: Sync {
     fn export_image(&self, job: &ExportJob<'_>) -> std::result::Result<Value, Failure>;
     /// `quick_export.copy_original(record, destination)` for the `Original` format.
     fn copy_original(&self, record: &Value, destination: &Path) -> std::result::Result<Value, Failure>;
+    /// Optional per-worker wrapper used by parallel batch exports to scope thread pools and reusable
+    /// per-worker scratch buffers to the worker thread's lifetime.
+    fn run_worker(&self, active_workers: usize, work: &mut (dyn FnMut() + Send)) {
+        let _ = active_workers;
+        work();
+    }
+}
+
+fn estimated_work(record: &Value) -> u64 {
+    let info = get(record, "info");
+    let w = int_or_zero(get(info, "width")).max(0) as u64;
+    let h = int_or_zero(get(info, "height")).max(0) as u64;
+    let path = text(get(record, "path"));
+    let base = if w > 0 && h > 0 {
+        w.saturating_mul(h)
+    } else {
+        std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+    };
+    let is_xtrans = Path::new(&path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("raf"));
+    if is_xtrans {
+        base.saturating_mul(2)
+    } else {
+        base
+    }
 }
 
 /// Port of `photo_service.export_records`: export new files with their sizes and bytes. `workers` is
@@ -723,15 +747,22 @@ pub fn export_records(
     let results: Vec<Outcome> = if workers <= 1 || plans.len() < 2 {
         plans.iter().map(one).collect()
     } else {
+        let active_workers = workers.min(plans.len());
+        // Schedule heaviest photos (largest megapixel count / X-Trans RAW) first so slow jobs
+        // overlap with the batch instead of creating a single-threaded tail; slots preserve plan order.
+        let mut order: Vec<usize> = (0..plans.len()).collect();
+        order.sort_by(|&a, &b| estimated_work(&plans[b].0).cmp(&estimated_work(&plans[a].0)).then_with(|| a.cmp(&b)));
         let next = std::sync::atomic::AtomicUsize::new(0);
         let slots: Vec<Mutex<Option<Outcome>>> = plans.iter().map(|_| Mutex::new(None)).collect();
         std::thread::scope(|scope| {
-            for _ in 0..workers.min(plans.len()) {
-                scope.spawn(|| loop {
-                    let i = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(plan) = plans.get(i) else { break };
-                    let r = one(plan);
-                    *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            for _ in 0..active_workers {
+                scope.spawn(|| {
+                    exporter.run_worker(active_workers, &mut || loop {
+                        let k = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(&i) = order.get(k) else { break };
+                        let r = one(&plans[i]);
+                        *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                    });
                 });
             }
         });

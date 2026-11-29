@@ -510,6 +510,26 @@ pub fn load_preview(
     Ok((loaded, seed.map(|photo| AnalysisSeed { photo, size: analysis_size, path: path.to_owned() })))
 }
 
+/// Run one parallel batch export worker inside a scoped Rayon thread pool with bounded LibRaw
+/// OpenMP threads and per-thread `chroma_guided` scratch reuse (freed immediately on worker exit).
+/// Isolating each worker prevents cross-worker Rayon barrier contention, OpenMP oversubscription,
+/// and repeated gigabyte-scale OS zero-page fault storms across photos in the same batch.
+pub fn run_export_worker(active_workers: usize, mut work: impl FnMut() + Send) {
+    let workers = active_workers.max(1);
+    let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let threads_per_worker = (cpus / workers).max(1);
+    let omp_threads = if workers >= 4 { 1 } else { threads_per_worker.clamp(1, 8) };
+    let mut run = || {
+        let _scratch = grainy_detail::noise::BatchScratchGuard::enter();
+        grainy_raw::with_max_threads(omp_threads, &mut work);
+    };
+    if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(threads_per_worker).build() {
+        pool.install(run);
+    } else {
+        run();
+    }
+}
+
 /// Port of luma/engine.py `export_image(source_path, output_path, settings, format, quality, longest,
 /// color_space, keep_metadata, user_metadata, keywords, grayscale, dither)` for every source (RAW files included). Returns the
 /// exported (width, height).

@@ -482,6 +482,10 @@ impl Exporter for AppExporter {
             .map_err(|e| Failure::new("OSError", e.to_string()))?;
         Ok(json!([w, h]))
     }
+
+    fn run_worker(&self, active_workers: usize, work: &mut (dyn FnMut() + Send)) {
+        grainy_engine::files::run_export_worker(active_workers, work);
+    }
 }
 
 /// What an export run reports (`photo_service.export_records`' result).

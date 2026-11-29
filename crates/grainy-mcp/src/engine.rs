@@ -390,4 +390,8 @@ impl grainy_service::export::Exporter for EngineExporter {
             grainy_library::quick_export::copy_original(record, destination).map_err(|e| failed("OSError", e))?;
         Ok(serde_json::json!([w, h]))
     }
+
+    fn run_worker(&self, active_workers: usize, work: &mut (dyn FnMut() + Send)) {
+        grainy_engine::files::run_export_worker(active_workers, work);
+    }
 }
