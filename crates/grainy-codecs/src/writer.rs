@@ -2,7 +2,7 @@ use crate::metadata::{get, u32_at};
 use crate::pixels::box_bytes;
 use crate::{codec, invalid, validate, ColorManager, ColorModel, Error, Metadata, Profile, Result, SizeLimit};
 use grainy_core::Image;
-use ndarray::Array3;
+use rayon::prelude::*;
 use std::{
     borrow::Cow,
     io::{Cursor, Write},
@@ -90,16 +90,14 @@ fn encode_png(
     xmp: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let _timing = grainy_core::timing::Span::new("export.png_encode");
-    let mut data = vec![];
+    let mut data = Vec::with_capacity(pixels.len() / 2 + 4096);
     {
         let mut encoder = png::Encoder::new(&mut data, w, h);
         encoder.set_color(if gray { png::ColorType::Grayscale } else { png::ColorType::Rgb });
         encoder.set_depth(if sixteen { png::BitDepth::Sixteen } else { png::BitDepth::Eight });
-        // PNG16 export is a lossless pixel contract, not a compressed-byte contract.
-        // fdeflate avoids the dominant balanced-DEFLATE cost on camera exports.
-        if sixteen {
-            encoder.set_compression(png::Compression::Fast);
-        }
+        // PNG export is a lossless pixel contract, not a compressed-byte contract.
+        // Fast (fdeflate) avoids the dominant balanced-DEFLATE cost on camera exports.
+        encoder.set_compression(png::Compression::Fast);
         let mut writer = encoder.write_header().map_err(codec)?;
         let mut zip = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::new(6));
         zip.write_all(icc)?;
@@ -147,7 +145,8 @@ fn encode_tiff<T: tiff::encoder::colortype::ColorType>(
 where
     [T::Inner]: tiff::encoder::TiffValue,
 {
-    let mut cursor = Cursor::new(vec![]);
+    let cap = std::mem::size_of_val(pixels).saturating_add(b.icc.len()).saturating_add(65536);
+    let mut cursor = Cursor::new(Vec::with_capacity(cap));
     {
         let mut tiff = tiff::encoder::TiffEncoder::new(&mut cursor).map_err(codec)?;
         let mut image = tiff.new_image::<T>(w, h).map_err(codec)?;
@@ -197,11 +196,14 @@ fn infe(id: u16, kind: &[u8; 4], content: Option<&[u8]>) -> Result<Vec<u8>> {
     fullbox(b"infe", 2, &p)
 }
 
-fn encode_avif(pixels: &Array3<u8>, quality: f64, b: &Blocks<'_>) -> Result<Vec<u8>> {
-    let (h, w, _) = pixels.dim();
-    let contiguous = pixels.as_standard_layout();
-    let slice = contiguous.as_slice().ok_or_else(|| invalid("noncontiguous AVIF pixels"))?;
-    let rgb: Vec<ravif::RGB8> = slice.as_chunks::<3>().0.iter().map(|&[r, g, b]| ravif::RGB8::new(r, g, b)).collect();
+fn encode_avif(pixels: &[u8], w: usize, h: usize, quality: f64, b: &Blocks<'_>) -> Result<Vec<u8>> {
+    let rgb: Vec<ravif::RGB8> = pixels
+        .as_chunks::<3>()
+        .0
+        .par_iter()
+        .with_min_len(grainy_core::parallel::TILE_PIXELS)
+        .map(|&[r, g, b]| ravif::RGB8::new(r, g, b))
+        .collect();
     let encoded = ravif::Encoder::new()
         .with_quality(quality as f32)
         .with_speed(6)
@@ -233,14 +235,16 @@ fn avif_metadata(file: &[u8], icc_profile: Option<&[u8]>, b: &Blocks<'_>) -> Res
         properties.push(box_bytes(b"colr", &icc)?);
     }
     // Rebuild a simple one-image HEIF container so ICC, EXIF and XMP are all first-class items.
-    let mut items = vec![(1u16, *b"av01", av1.to_vec())];
+    let mut items: Vec<(u16, [u8; 4], Cow<'_, [u8]>)> = vec![(1u16, *b"av01", Cow::Borrowed(av1))];
     if let Some(exif) = b.exif {
-        let mut p = vec![0; 4];
-        p.extend(exif.strip_prefix(b"Exif\0\0").unwrap_or(exif));
-        items.push((2, *b"Exif", p));
+        let stripped = exif.strip_prefix(b"Exif\0\0").unwrap_or(exif);
+        let mut p = Vec::with_capacity(4 + stripped.len());
+        p.extend_from_slice(&[0; 4]);
+        p.extend_from_slice(stripped);
+        items.push((2, *b"Exif", Cow::Owned(p)));
     }
     if let Some(xmp) = b.xmp {
-        items.push((3, *b"mime", xmp.to_vec()));
+        items.push((3, *b"mime", Cow::Borrowed(xmp)));
     }
     let ftyp = box_bytes(
         b"ftyp",
@@ -294,9 +298,17 @@ fn avif_metadata(file: &[u8], icc_profile: Option<&[u8]>, b: &Blocks<'_>) -> Res
     };
     let meta = build_meta(0)?;
     let start = u32::try_from(ftyp.len() + meta.len() + 8).map_err(codec)?;
-    let mut out = ftyp;
-    out.extend(build_meta(start)?);
-    out.extend(box_bytes(b"mdat", &items.into_iter().flat_map(|(_, _, v)| v).collect::<Vec<_>>())?);
+    let mdat_payload: usize = items.iter().map(|(_, _, v)| v.len()).sum();
+    let mdat_len =
+        u32::try_from(mdat_payload).ok().and_then(|n| n.checked_add(8)).ok_or_else(|| invalid("box exceeds 4 GiB"))?;
+    let mut out = Vec::with_capacity(ftyp.len() + meta.len() + 8 + mdat_payload);
+    out.extend_from_slice(&ftyp);
+    out.extend_from_slice(&build_meta(start)?);
+    out.extend_from_slice(&mdat_len.to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    for (_, _, v) in &items {
+        out.extend_from_slice(v);
+    }
     Ok(out)
 }
 
@@ -346,41 +358,39 @@ pub fn export_image(
             return Err(invalid("cannot overwrite source"));
         }
     }
-    let direct_rgb8 = options.format == ExportFormat::Jpeg
-        && options.working_space != "ProPhoto"
-        && options.color_space == "sRGB"
-        && options.longest.is_none();
-    let mut result = if direct_rgb8 {
+    let direct_sdr = !hdr && options.working_space != "ProPhoto" && options.color_space == "sRGB";
+    let mut needs_clip = direct_sdr;
+    let mut result = if direct_sdr || hdr {
         Cow::Borrowed(developed)
     } else {
-        let mut result = if hdr {
-            developed.clone()
-        } else if options.working_space == "ProPhoto" || options.color_space != "sRGB" {
-            let source = cms.profile_bytes(&Profile::Named(
-                if options.working_space == "ProPhoto" { "Luma Wide" } else { "sRGB" }.into(),
-            ))?;
-            cms.convert(
-                developed,
-                ColorModel::Rgb,
-                &source,
-                &cms.profile_bytes(&Profile::Named(options.color_space.clone()))?,
-            )?
-        } else {
-            developed.clone()
-        };
-        if result.dim() != developed.dim() {
+        let source = cms.profile_bytes(&Profile::Named(
+            if options.working_space == "ProPhoto" { "Luma Wide" } else { "sRGB" }.into(),
+        ))?;
+        let mut converted = cms.convert(
+            developed,
+            ColorModel::Rgb,
+            &source,
+            &cms.profile_bytes(&Profile::Named(options.color_space.clone()))?,
+        )?;
+        if converted.dim() != developed.dim() {
             return Err(invalid("CMS export shape mismatch"));
         }
-        validate(&result)?;
-        if !hdr {
-            grainy_color::clip01_in_place(&mut result);
-        }
-        Cow::Owned(result)
+        validate(&converted)?;
+        grainy_color::clip01_in_place(&mut converted);
+        Cow::Owned(converted)
     };
     drop(timing);
     if let Some(limit) = options.longest {
-        let side = crate::export_longest((result.shape()[0], result.shape()[1]), limit)?;
-        result = Cow::Owned(crate::resize_export(&result, side, hdr)?);
+        let (rh, rw) = (result.shape()[0], result.shape()[1]);
+        let side = crate::export_longest((rh, rw), limit)?;
+        if rh.max(rw) > side {
+            result = Cow::Owned(if needs_clip {
+                needs_clip = false;
+                crate::pixels::resize_export_clipped(&result, side, hdr)?
+            } else {
+                crate::resize_export(&result, side, hdr)?
+            });
+        }
     }
     let (h, w, _) = result.dim();
     let width = u32::try_from(w).map_err(codec)?;
@@ -389,7 +399,7 @@ pub fn export_image(
         && options.color_space == "sRGB"
         && matches!(options.format, ExportFormat::Jpeg | ExportFormat::Png | ExportFormat::Tiff8 | ExportFormat::Tiff16)
     {
-        if direct_rgb8 {
+        if needs_clip {
             crate::pixels::jpeg_neutral_gray(&result, 1e-4)
         } else {
             crate::neutral_gray(&result, 1e-4)
@@ -438,49 +448,64 @@ pub fn export_image(
     let iptc =
         if options.keep_metadata { Some(crate::iptc_bytes(&options.user_metadata, &options.keywords)) } else { None };
     let blocks = Blocks { icc: &icc, exif: exif.as_deref(), xmp: xmp.as_deref(), iptc: iptc.as_deref() };
-    let eight = |a: &Image| if options.dither { crate::quantize8_dithered(a) } else { crate::quantize8(a) };
+    let eight = |a: &Image| {
+        if options.dither {
+            crate::pixels::jpeg_dithered8(a)
+        } else {
+            crate::pixels::jpeg_rgb8(a)
+        }
+    };
     use tiff::encoder::colortype as ct;
     let bytes = match options.format {
-        ExportFormat::Png => encode_png(
-            &eight(frame)?.into_raw_vec_and_offset().0,
-            width,
-            height,
-            gray.is_some(),
-            false,
-            &icc,
-            exif.as_deref(),
-            xmp.as_deref(),
-        )?,
+        ExportFormat::Png => {
+            let pixels = eight(frame);
+            encode_png(&pixels, width, height, gray.is_some(), false, &icc, exif.as_deref(), xmp.as_deref())?
+        }
         ExportFormat::Png16 => {
-            let timing = grainy_core::timing::Span::new("export.quantize16");
-            let p: Vec<_> = crate::quantize16(&result)?.iter().flat_map(|v| v.to_be_bytes()).collect();
-            drop(timing);
+            let p = crate::pixels::direct_quantize16_be_bytes(&result);
             encode_png(&p, width, height, false, true, &icc, exif.as_deref(), xmp.as_deref())?
         }
         ExportFormat::Jpeg => {
-            let pixels = match (direct_rgb8, options.dither) {
-                (true, true) => crate::pixels::jpeg_dithered8(frame),
-                (true, false) => crate::pixels::jpeg_rgb8(frame),
-                (false, _) => eight(frame)?.into_raw_vec_and_offset().0,
-            };
-            let mut encoded =
-                encode_jpeg(&pixels, width, height, gray.is_some(), options.quality, &icc, exif.as_deref())?;
+            let pixels = eight(frame);
+            let encoded = encode_jpeg(&pixels, width, height, gray.is_some(), options.quality, &icc, exif.as_deref())?;
             drop(pixels);
-            if let Some(packet) = xmp.as_deref() {
-                // XMP in JPEG uses an APP1 segment separate from the EXIF APP1.
+            if xmp.is_some() || options.keep_metadata {
+                if !encoded.starts_with(b"\xff\xd8") {
+                    return Err(invalid("not JPEG"));
+                }
+                let iptc_seg = if options.keep_metadata {
+                    Some(crate::metadata::iptc_app13_segment(&options.user_metadata, &options.keywords)?)
+                } else {
+                    None
+                };
                 const NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
-                let len = u16::try_from(2 + NS.len() + packet.len())
-                    .map_err(|_| invalid("XMP metadata exceeds the JPEG APP1 segment limit"))?;
-                let prefix = [b"\xff\xe1".as_slice(), &len.to_be_bytes(), NS, packet].concat();
-                encoded.splice(2..2, prefix);
+                let xmp_len = match xmp.as_deref() {
+                    Some(packet) => Some(
+                        u16::try_from(2 + NS.len() + packet.len())
+                            .map_err(|_| invalid("XMP metadata exceeds the JPEG APP1 segment limit"))?,
+                    ),
+                    None => None,
+                };
+                let extra = iptc_seg.as_ref().map_or(0, Vec::len) + xmp_len.map_or(0, |l| 2 + usize::from(l));
+                let mut out = Vec::with_capacity(encoded.len() + extra);
+                out.extend_from_slice(b"\xff\xd8");
+                if let Some(seg) = iptc_seg {
+                    out.extend_from_slice(&seg);
+                }
+                if let (Some(packet), Some(len)) = (xmp.as_deref(), xmp_len) {
+                    out.extend_from_slice(b"\xff\xe1");
+                    out.extend_from_slice(&len.to_be_bytes());
+                    out.extend_from_slice(NS);
+                    out.extend_from_slice(packet);
+                }
+                out.extend_from_slice(&encoded[2..]);
+                out
+            } else {
+                encoded
             }
-            if options.keep_metadata {
-                encoded = crate::metadata::inject_iptc(&encoded, &options.user_metadata, &options.keywords)?;
-            }
-            encoded
         }
         ExportFormat::Tiff8 => {
-            let p = eight(frame)?.into_raw_vec_and_offset().0;
+            let p = eight(frame);
             if gray.is_some() {
                 encode_tiff::<ct::Gray8>(&p, width, height, &blocks)?
             } else {
@@ -488,7 +513,7 @@ pub fn export_image(
             }
         }
         ExportFormat::Tiff16 => {
-            let p = crate::quantize16(frame)?.into_raw_vec_and_offset().0;
+            let p = crate::pixels::direct_quantize16(frame);
             if gray.is_some() {
                 encode_tiff::<ct::Gray16>(&p, width, height, &blocks)?
             } else {
@@ -496,7 +521,9 @@ pub fn export_image(
             }
         }
         ExportFormat::TiffHdr32 => {
-            encode_tiff::<ct::RGB32Float>(&result.iter().copied().collect::<Vec<_>>(), width, height, &blocks)?
+            let std_res = result.as_standard_layout();
+            let slice = std_res.as_slice().ok_or_else(|| invalid("noncontiguous HDR TIFF pixels"))?;
+            encode_tiff::<ct::RGB32Float>(slice, width, height, &blocks)?
         }
         ExportFormat::AvifHdr => {
             let encoded = crate::hdr_avif::encode(&result, options.working_space == "ProPhoto", options.quality)?;
@@ -506,16 +533,16 @@ pub fn export_image(
                 avif_metadata(&encoded, None, &blocks)?
             }
         }
-        ExportFormat::Avif => encode_avif(&eight(&result)?, options.quality.max(1.), &blocks)?,
+        ExportFormat::Avif => encode_avif(&eight(&result), w, h, options.quality.max(1.), &blocks)?,
         ExportFormat::JpegXl => {
-            let p: Vec<_> = crate::quantize16(&result)?.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            let p = crate::pixels::direct_quantize16_ne_bytes(&result);
             let options = zune_core::options::EncoderOptions::new(
                 w,
                 h,
                 zune_core::colorspace::ColorSpace::RGB,
                 zune_core::bit_depth::BitDepth::Sixteen,
             );
-            let mut data = vec![];
+            let mut data = Vec::with_capacity(p.len() / 2 + 4096);
             zune_jpegxl::JxlSimpleEncoder::new(&p, options).encode(&mut data).map_err(codec)?;
             crate::jxl_container(&data, exif.as_deref(), xmp.as_deref())?
         }
@@ -534,7 +561,7 @@ pub fn export_image(
     }
     let mut stage = builder.tempfile_in(parent)?;
     stage.write_all(&bytes)?;
-    stage.as_file().sync_all()?;
+    stage.flush()?;
     stage.persist_noclobber(output).map_err(|e| e.error)?;
     Ok((w, h))
 }
