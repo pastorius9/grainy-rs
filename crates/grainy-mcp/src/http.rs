@@ -374,10 +374,25 @@ fn route(
         early(writer, 401, &challenge, service);
         return false;
     }
-    let Some(length) = request.header("Content-Length") else {
+    if request.header("Transfer-Encoding").is_some() {
+        early(writer, 400, &[], service);
+        return false;
+    }
+    let content_lengths: Vec<&str> = request
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("Content-Length"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if content_lengths.is_empty() {
         early(writer, 411, &[], service);
         return false;
-    };
+    }
+    if content_lengths.len() > 1 {
+        early(writer, 400, &[], service);
+        return false;
+    }
+    let length = content_lengths[0];
     let Ok(size) = length.trim().parse::<i64>() else {
         early(writer, 400, &[], service);
         return false;
@@ -396,8 +411,8 @@ fn route(
         return false;
     }
     reader.get_mut().until = Instant::now() + Duration::from_secs(BODY_SECONDS);
-    let mut body = vec![0u8; size as usize];
-    if reader.read_exact(&mut body).is_err() {
+    let mut body = Vec::new();
+    if reader.by_ref().take(size as u64).read_to_end(&mut body).is_err() || body.len() != size as usize {
         return false;
     }
     let close = request.header("Connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));

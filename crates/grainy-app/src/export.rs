@@ -106,9 +106,37 @@ pub fn naming_ok(naming: &str) -> bool {
         return false;
     };
     let platform = grainy_library::Platform::native();
+    let reserved = matches!(
+        name.split('.').next().unwrap_or(&name).to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
     !name.trim().is_empty()
+        && name != "."
+        && name != ".."
+        && !reserved
         && grainy_library::pathx::name(platform, &name) == name
-        && !name.chars().any(|c| "<>:\"/\\|?*".contains(c))
+        && !name.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control())
 }
 
 impl ExportOptions {

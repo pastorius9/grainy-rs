@@ -106,12 +106,24 @@ pub fn capture_exposure(info: &Value) -> Result<f64> {
     let shutter = number(info, "shutter")?;
     let iso = number(info, "iso")?;
     let aperture = number(info, "aperture")?;
-    Ok((shutter * iso / (aperture * aperture)).log2())
+    let ratio = shutter * iso / (aperture * aperture);
+    let ev = if ratio.is_finite() && ratio > 0.0 {
+        ratio.log2()
+    } else {
+        shutter.log2() + iso.log2() - 2.0 * aperture.log2()
+    };
+    if !ev.is_finite() {
+        return Err(Error::value(INVALID));
+    }
+    Ok(ev)
 }
 
 fn exposure_of(settings: &Value) -> Result<f64> {
     match settings.get("exposure") {
-        Some(Value::Number(n)) => n.as_f64().ok_or_else(|| Error::Type("exposure is not a number".into())),
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| Error::Type("exposure is not a number".into())),
         Some(Value::Bool(b)) => Ok(f64::from(u8::from(*b))),
         Some(_) => Err(Error::Type("unsupported operand type(s) for +: 'float' and a non-number".into())),
         None => Err(Error::Type("KeyError: 'exposure'".into())),
@@ -129,7 +141,11 @@ pub fn match_exposure(reference: &Value, target: &Value) -> Result<Settings> {
     let mut result: Map<String, Value> =
         target_settings.as_object().cloned().ok_or_else(|| Error::Type("settings must be a dict".into()))?;
     let target_info = target.get("info").ok_or_else(|| Error::Type("KeyError: 'info'".into()))?;
-    let value = (total - capture_exposure(target_info)?).clamp(-5.0, 5.0);
+    let raw = total - capture_exposure(target_info)?;
+    if !raw.is_finite() {
+        return Err(Error::value(INVALID));
+    }
+    let value = raw.clamp(-5.0, 5.0);
     result.insert("exposure".into(), serde_json::json!(value));
     Ok(Settings(result))
 }
@@ -137,8 +153,11 @@ pub fn match_exposure(reference: &Value, target: &Value) -> Result<Settings> {
 /// `np.percentile` of a sorted-on-the-fly array (linear method), computed as numpy does: virtual index
 /// `(n-1)*q`, then `a + (b-a)*gamma`, or `b - (b-a)*(1-gamma)` from gamma 0.5 on.
 pub fn percentile(values: &[f64], q: f64) -> f64 {
+    if values.is_empty() || !q.is_finite() {
+        return f64::NAN;
+    }
     let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(f64::total_cmp);
     let n = sorted.len();
     let quantile = q / 100.0;
     let virtual_index = (n as f64 - 1.0) * quantile;
@@ -149,7 +168,8 @@ pub fn percentile(values: &[f64], q: f64) -> f64 {
     } else if virtual_index <= 0.0 {
         (0, 0)
     } else {
-        (previous as usize, previous as usize + 1)
+        let p = (previous as usize).min(n - 1);
+        (p, (p + 1).min(n - 1))
     };
     let (a, b) = (sorted[previous], sorted[next]);
     let diff = b - a;

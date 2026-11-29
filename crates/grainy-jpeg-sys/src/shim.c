@@ -10,6 +10,8 @@
 #include "jerror.h"
 
 #define GRAINY_JPEG_LIMIT ((size_t)512 * 1024 * 1024)
+#define GRAINY_JPEG_MAX_PIXELS ((size_t)256 * 1024 * 1024)
+#define GRAINY_JPEG_MAX_SCANS 256
 typedef struct {
     unsigned char *data;
     size_t len;
@@ -30,6 +32,19 @@ static void fail(j_common_ptr info) {
     snprintf(error->result->error, sizeof(error->result->error), "%s", text);
     longjmp(error->jump, 1);
 }
+static void fail_message(j_common_ptr info, const char *text) {
+    GrainyJpegError *error = (GrainyJpegError *)info->err;
+    snprintf(error->result->error, sizeof(error->result->error), "%s", text);
+    longjmp(error->jump, 1);
+}
+static void check_progress(j_common_ptr info) {
+    if (info->is_decompressor) {
+        j_decompress_ptr dinfo = (j_decompress_ptr)info;
+        if (dinfo->input_scan_number > GRAINY_JPEG_MAX_SCANS) {
+            fail_message(info, "JPEG exceeds maximum scan count");
+        }
+    }
+}
 static void quiet(j_common_ptr info) { (void)info; }
 static int message(GrainyJpegResult *result, const char *text) {
     snprintf(result->error, sizeof(result->error), "%s", text);
@@ -43,7 +58,11 @@ static boolean truncated(j_decompress_ptr info) {
 
 int grainy_jpeg_decode(const unsigned char *input, size_t len, size_t target,
                       GrainyJpegResult *result) {
-    typedef struct { struct jpeg_decompress_struct info; GrainyJpegError error; } Context;
+    typedef struct {
+        struct jpeg_decompress_struct info;
+        GrainyJpegError error;
+        struct jpeg_progress_mgr progress;
+    } Context;
     Context *ctx;
     size_t stride, count;
     unsigned int scale;
@@ -68,6 +87,10 @@ int grainy_jpeg_decode(const unsigned char *input, size_t len, size_t target,
     ctx->info.src->fill_input_buffer = truncated;
     jpeg_read_header(&ctx->info, TRUE);
     if (ctx->info.data_precision != 8) ERREXIT1(&ctx->info, JERR_BAD_PRECISION, ctx->info.data_precision);
+    if (!ctx->info.image_width || !ctx->info.image_height
+        || (size_t)ctx->info.image_width > GRAINY_JPEG_MAX_PIXELS / ctx->info.image_height) {
+        fail_message((j_common_ptr)&ctx->info, "JPEG dimensions exceed decoder limits");
+    }
     result->full_width = ctx->info.image_width;
     result->full_height = ctx->info.image_height;
     switch (ctx->info.num_components) {
@@ -75,6 +98,27 @@ int grainy_jpeg_decode(const unsigned char *input, size_t len, size_t target,
         case 3: ctx->info.out_color_space = JCS_RGB; break;
         case 4: ctx->info.out_color_space = JCS_CMYK; break;
         default: ERREXIT(&ctx->info, JERR_BAD_J_COLORSPACE);
+    }
+    if (jpeg_has_multiple_scans(&ctx->info)) {
+        size_t coef_bytes = 0;
+        int ci;
+        for (ci = 0; ci < ctx->info.num_components; ++ci) {
+            const jpeg_component_info *comp = &ctx->info.comp_info[ci];
+            size_t h = (size_t)comp->h_samp_factor;
+            size_t v = (size_t)comp->v_samp_factor;
+            size_t bw = (((size_t)comp->width_in_blocks + h - 1) / h) * h;
+            size_t bh = (((size_t)comp->height_in_blocks + v - 1) / v) * v;
+            size_t block_bytes = DCTSIZE2 * sizeof(JCOEF);
+            size_t part;
+            if (!bw || !bh || bw > GRAINY_JPEG_LIMIT / block_bytes / bh) {
+                fail_message((j_common_ptr)&ctx->info, "JPEG progressive coefficient buffer exceeds memory limit");
+            }
+            part = bw * bh * block_bytes;
+            if (part > GRAINY_JPEG_LIMIT - coef_bytes) {
+                fail_message((j_common_ptr)&ctx->info, "JPEG progressive coefficient buffer exceeds memory limit");
+            }
+            coef_bytes += part;
+        }
     }
     scale = 1;
     if (target) {
@@ -93,6 +137,8 @@ int grainy_jpeg_decode(const unsigned char *input, size_t len, size_t target,
     count = stride * ctx->info.output_height;
     result->data = (unsigned char *)malloc(count);
     if (!result->data) ERREXIT1(&ctx->info, JERR_OUT_OF_MEMORY, 0);
+    ctx->progress.progress_monitor = check_progress;
+    ctx->info.progress = &ctx->progress;
     jpeg_start_decompress(&ctx->info);
     result->width = ctx->info.output_width;
     result->height = ctx->info.output_height;

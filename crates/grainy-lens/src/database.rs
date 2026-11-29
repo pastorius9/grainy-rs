@@ -128,8 +128,14 @@ fn escape(s: &str, attribute: bool) -> String {
     s
 }
 
+const MAX_XML_DEPTH: usize = 64;
+const MAX_XML_FILE_BYTES: usize = 32 * 1024 * 1024;
+
 // ElementTree's default serializer, including comments and the lens element's trailing whitespace.
-fn serialize(node: Node<'_, '_>, out: &mut String) {
+fn serialize(node: Node<'_, '_>, out: &mut String, depth: usize) -> Result<()> {
+    if depth > MAX_XML_DEPTH {
+        return Err(invalid("렌즈 보정 XML 중첩 한도를 초과했습니다."));
+    }
     if node.is_text() {
         out.push_str(&escape(node.text().unwrap_or(""), false));
     } else if node.is_comment() {
@@ -151,13 +157,14 @@ fn serialize(node: Node<'_, '_>, out: &mut String) {
         } else {
             out.push('>');
             for child in node.children() {
-                serialize(child, out);
+                serialize(child, out, depth + 1)?;
             }
             out.push_str("</");
             out.push_str(node.tag_name().name());
             out.push('>');
         }
     }
+    Ok(())
 }
 
 fn calibration(n: Node<'_, '_>, kind: &str) -> Result<Calibration> {
@@ -187,8 +194,11 @@ fn numeric_run(s: &str) -> Option<(f32, f32)> {
     let s = s.trim();
     let end = s.find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-').unwrap_or(s.len());
     let mut parts = s[..end].split('-');
-    let a = parts.next()?.parse().ok()?;
-    let b = parts.next().and_then(|v| v.parse().ok()).unwrap_or(a);
+    let a: f32 = parts.next()?.parse().ok()?;
+    let b: f32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(a);
+    if !a.is_finite() || !b.is_finite() || a < 0. || b < 0. {
+        return None;
+    }
     Some((a, b))
 }
 
@@ -260,6 +270,18 @@ pub(crate) fn parse_lens(node: Node<'_, '_>) -> Result<Lens> {
     if aperture.1 == 0. {
         aperture.1 = vignetting.iter().map(|c| c.aperture).reduce(f32::max).unwrap_or(0.);
     }
+    if focal.0 < 0. || focal.1 < 0. || !focal.0.is_finite() || !focal.1.is_finite() {
+        return Err(invalid("invalid focal length range in lens XML"));
+    }
+    if focal.1 > 0. && focal.0 > focal.1 {
+        focal = (focal.1, focal.0);
+    }
+    if aperture.0 < 0. || aperture.1 < 0. || !aperture.0.is_finite() || !aperture.1.is_finite() {
+        return Err(invalid("invalid aperture range in lens XML"));
+    }
+    if aperture.1 > 0. && aperture.0 > aperture.1 {
+        aperture = (aperture.1, aperture.0);
+    }
     let ratio = text(node, "aspect-ratio");
     let aspect = if let Some((a, b)) = ratio.split_once(':') {
         number(Some(a), 0.)? / number(Some(b), 1.)?
@@ -267,7 +289,14 @@ pub(crate) fn parse_lens(node: Node<'_, '_>) -> Result<Lens> {
         number((!ratio.is_empty()).then_some(ratio.as_str()), 1.5)?
     };
     let crop = child_number(node, "cropfactor", 1.)?;
-    if crop <= 0. || aspect <= 0. || !aspect.is_finite() || !(1. / aspect).is_finite() {
+    if crop <= 0.
+        || crop > 1000.
+        || aspect <= 0.
+        || !aspect.is_finite()
+        || !(1. / aspect).is_finite()
+        || !(aspect.max(1. / aspect) as f64).powi(2).is_finite()
+        || (aspect.max(1. / aspect) * aspect.max(1. / aspect)).is_infinite()
+    {
         return Err(invalid("non-positive calibration crop/aspect"));
     }
     Ok(Lens {
@@ -318,7 +347,15 @@ impl Database {
         files.sort();
         let mut db = Self::default();
         for path in files {
-            db.add_xml(&std::fs::read_to_string(&path)?, &path.file_name().unwrap_or_default().to_string_lossy())?;
+            use std::io::Read;
+            let file = std::fs::File::open(&path)?;
+            let mut bytes = Vec::new();
+            file.take(MAX_XML_FILE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_XML_FILE_BYTES {
+                return Err(invalid("렌즈 데이터베이스 XML 파일이 지원 크기를 넘었습니다."));
+            }
+            let text = String::from_utf8(bytes).map_err(|_| invalid("렌즈 데이터베이스 XML이 UTF-8이 아닙니다."))?;
+            db.add_xml(&text, &path.file_name().unwrap_or_default().to_string_lossy())?;
         }
         db.sort();
         Ok(db)
@@ -393,7 +430,7 @@ impl Database {
                         self.matching_lenses.push(lens.clone());
                     }
                     let mut xml = String::from("<lensdatabase version=\"1\">");
-                    serialize(n, &mut xml);
+                    serialize(n, &mut xml, 0)?;
                     if let Some(t) = n.next_sibling().filter(Node::is_text).and_then(|n| n.text()) {
                         xml.push_str(&escape(t, false));
                     }

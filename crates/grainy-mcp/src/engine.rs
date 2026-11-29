@@ -132,9 +132,12 @@ fn u8_pixels(rgb: &Image) -> Array3<u8> {
 /// Port of `photo_images.render_preview`: H×W×3 sRGB bytes of the photo with its current edits, long side at
 /// most `longest` (as `reference_view.render_photo`).
 pub fn render_preview(record: &Value, longest: usize, directory: &Path) -> Result<Array3<u8>, Error> {
+    if longest == 0 {
+        return Err(Error::Failed(failed("ValueError", "longest must be positive")));
+    }
     let map = settings_of(record);
     let settings = Settings(map.clone());
-    let size = 4096.min(1024.max(2 * longest));
+    let size = 4096.min(1024.max(longest.saturating_mul(2)));
     let (photo, info) = source(record, &settings, size, directory).map_err(Error::Failed)?;
     let saved = get(record, "info");
     let (h, w, _) = photo.pixels().dim();
@@ -174,6 +177,12 @@ pub fn cached_thumbnail(directory: &Path, ident: i64) -> Result<Option<Array3<u8
     let decoded = grainy_jpeg_sys::decode(&image, None).map_err(|e| Error::Failed(failed("OSError", e)))?;
     let (h, w) = (decoded.height as usize, decoded.width as usize);
     let channels = decoded.channels as usize;
+    let Some(expected) = h.checked_mul(w).and_then(|n| n.checked_mul(channels)) else {
+        return Ok(None);
+    };
+    if h == 0 || w == 0 || channels == 0 || decoded.pixels.len() < expected {
+        return Ok(None);
+    }
     let mut pixels = Array3::<u8>::zeros((h, w, 3));
     for y in 0..h {
         for x in 0..w {

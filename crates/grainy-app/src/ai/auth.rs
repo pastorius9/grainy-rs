@@ -140,9 +140,10 @@ pub fn check_status(
     let stop = process.stopper();
     let read = |reader: Option<Box<dyn std::io::Read + Send>>| {
         std::thread::spawn(move || {
+            use std::io::Read;
             let mut out = Vec::new();
-            if let Some(mut reader) = reader {
-                let _ = reader.read_to_end(&mut out);
+            if let Some(reader) = reader {
+                let _ = reader.take(1024 * 1024).read_to_end(&mut out);
             }
             out
         })
@@ -165,7 +166,6 @@ pub fn check_status(
             return AuthStatus::new("timeout", "");
         }
     };
-    stop();
     let text =
         |h: std::thread::JoinHandle<Vec<u8>>| String::from_utf8_lossy(&h.join().unwrap_or_default()).into_owned();
     parse_status(profile.key, code, &text(out), &text(err))

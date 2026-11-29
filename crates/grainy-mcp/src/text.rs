@@ -114,8 +114,16 @@ pub fn font_folders(system: FontSystem, var: &dyn Fn(&str) -> Option<String>) ->
 }
 
 /// `os.walk(folder)` from the top, looking for a file called `name`: each folder's files first, then its subfolders
-/// in listing order; links to folders are not followed.
+/// in listing order; links to folders are not followed. Bounded to 32 levels deep.
 fn walk(folder: &Path, name: &str) -> Option<PathBuf> {
+    walk_depth(folder, name, 0)
+}
+
+fn walk_depth(folder: &Path, name: &str, depth: usize) -> Option<PathBuf> {
+    const MAX_FONT_WALK_DEPTH: usize = 32;
+    if depth > MAX_FONT_WALK_DEPTH {
+        return None;
+    }
     let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(folder).ok()?.flatten().collect();
     let mut folders = Vec::new();
     for entry in &entries {
@@ -128,7 +136,7 @@ fn walk(folder: &Path, name: &str) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    folders.iter().find_map(|sub| walk(sub, name))
+    folders.iter().find_map(|sub| walk_depth(sub, name, depth + 1))
 }
 
 /// Port of `ImageFont.truetype(name)`'s search: the name as given (absolute, or relative to the working folder),
@@ -202,13 +210,14 @@ impl Font {
     fn sized(font: &'static FontVec, size: u32) -> Self {
         let size = size as f32;
         // Pillow sets the size in pixels per em; ab_glyph scales by ascent - descent.
-        let upem = font.units_per_em().unwrap_or(1000.0);
+        let upem = font.units_per_em().filter(|u| u.is_finite() && *u > 0.0).unwrap_or(1000.0);
         let scale = PxScale::from(size * font.height_unscaled() / upem);
         Self { font, advances: None, scale, size }
     }
 
     fn per_unit(&self) -> f32 {
-        self.size / self.font.units_per_em().unwrap_or(1000.0)
+        let upem = self.font.units_per_em().filter(|u| u.is_finite() && *u > 0.0).unwrap_or(1000.0);
+        self.size / upem
     }
 
     /// `font.getmetrics()`: (ascent, descent) in whole pixels, rounded outwards as FreeType's size metrics.

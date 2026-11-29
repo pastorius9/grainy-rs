@@ -117,14 +117,15 @@ impl Catalog {
                 match exists(source) {
                     Ok(true) => (), // OS move never happened, or the user restored the original.
                     Ok(false) if source.parent().is_some_and(Path::is_dir) => {
-                        let saved: BTreeSet<PhotoIdentity> = serde_json::from_str(&record)?;
-                        let ids = self
-                            .identities_at(path)?
-                            .into_iter()
-                            .filter(|entry| saved.contains(entry))
-                            .map(|(id, _)| id)
-                            .collect::<Vec<_>>();
-                        self.delete_photos(&ids)?;
+                        if let Ok(saved) = serde_json::from_str::<BTreeSet<PhotoIdentity>>(&record) {
+                            let ids = self
+                                .identities_at(path)?
+                                .into_iter()
+                                .filter(|entry| saved.contains(entry))
+                                .map(|(id, _)| id)
+                                .collect::<Vec<_>>();
+                            self.delete_photos(&ids)?;
+                        }
                     }
                     _ => continue, // Offline or inaccessible volume: preserve edits and intent.
                 }

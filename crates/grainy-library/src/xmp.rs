@@ -5,7 +5,10 @@ use crate::pyformat::{parse_int_text, py_str};
 use crate::{Error, Result};
 use grainy_core::Settings;
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+const MAX_XML_DEPTH: usize = 128;
 
 /// `library.NS['x']`.
 pub const NS_X: &str = "adobe:ns:meta/";
@@ -53,7 +56,7 @@ pub struct Element {
 impl Element {
     /// `Element(tag)`.
     pub fn new(tag: &str) -> Self {
-        Element { tag: tag.into(), ..Default::default() }
+        Element { tag: tag.into(), attrib: Vec::new(), text: None, tail: None, children: Vec::new() }
     }
     /// `element.set(key, value)`.
     pub fn set(&mut self, key: &str, value: impl Into<String>) {
@@ -69,11 +72,23 @@ impl Element {
     }
     /// `element.iter(tag)`: itself and all descendants with the tag, in document order.
     pub fn iter<'a>(&'a self, tag: &str, out: &mut Vec<&'a Element>) {
-        if self.tag == tag {
-            out.push(self);
+        let mut stack = vec![self];
+        while let Some(element) = stack.pop() {
+            if element.tag == tag {
+                out.push(element);
+            }
+            for child in element.children.iter().rev() {
+                stack.push(child);
+            }
         }
-        for child in &self.children {
-            child.iter(tag, out);
+    }
+}
+
+impl Drop for Element {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(mut node) = stack.pop() {
+            stack.append(&mut node.children);
         }
     }
 }
@@ -85,23 +100,39 @@ fn clark(namespace: Option<&str>, local: &str) -> String {
     }
 }
 
-fn convert(node: roxmltree::Node<'_, '_>) -> Element {
+fn start_element(node: roxmltree::Node<'_, '_>) -> Element {
     let name = node.tag_name();
     let mut element = Element::new(&clark(name.namespace(), name.name()));
     for attribute in node.attributes() {
         element.attrib.push((clark(attribute.namespace(), attribute.name()), attribute.value().to_owned()));
     }
-    let mut buffer = String::new();
-    for child in node.children() {
-        if child.is_element() {
-            flush(&mut buffer, &mut element);
-            element.children.push(convert(child));
-        } else if child.is_text() {
-            buffer.push_str(child.text().unwrap_or(""));
+    element
+}
+
+fn convert(root: roxmltree::Node<'_, '_>) -> Result<Element> {
+    let mut stack = vec![(start_element(root), String::new(), root.children())];
+    'outer: while let Some(mut frame) = stack.pop() {
+        for child in &mut frame.2 {
+            if child.is_element() {
+                if stack.len() + 1 >= MAX_XML_DEPTH {
+                    return Err(Error::Data("XMP 문서의 중첩이 지원 범위를 넘었습니다.".into()));
+                }
+                flush(&mut frame.1, &mut frame.0);
+                stack.push(frame);
+                stack.push((start_element(child), String::new(), child.children()));
+                continue 'outer;
+            } else if child.is_text() {
+                frame.1.push_str(child.text().unwrap_or(""));
+            }
+        }
+        flush(&mut frame.1, &mut frame.0);
+        if let Some(parent) = stack.last_mut() {
+            parent.0.children.push(frame.0);
+        } else {
+            return Ok(frame.0);
         }
     }
-    flush(&mut buffer, &mut element);
-    element
+    Err(Error::Data("XMP 문서 구문을 읽지 못했습니다.".into()))
 }
 
 fn flush(buffer: &mut String, element: &mut Element) {
@@ -117,17 +148,19 @@ fn flush(buffer: &mut String, element: &mut Element) {
 
 /// `ET.fromstring(text)`: comments and processing instructions are dropped, as the oracle's parser does.
 pub fn parse_xml(text: &str) -> Result<Element> {
-    let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    let options = roxmltree::ParsingOptions { allow_dtd: false, ..Default::default() };
     let document = roxmltree::Document::parse_with_options(text, options).map_err(|e| Error::Parse(e.to_string()))?;
-    Ok(convert(document.root_element()))
+    convert(document.root_element())
 }
 
 fn decode(data: &[u8]) -> Result<String> {
     if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
         let little = data[0] == 0xff;
-        let units: Vec<u16> = data[2..]
-            .as_chunks::<2>()
-            .0
+        let (chunks, remainder) = data[2..].as_chunks::<2>();
+        if !remainder.is_empty() {
+            return Err(Error::value("truncated UTF-16 sequence"));
+        }
+        let units: Vec<u16> = chunks
             .iter()
             .map(|c| if little { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
             .collect();
@@ -138,19 +171,25 @@ fn decode(data: &[u8]) -> Result<String> {
 }
 
 fn has_doctype_or_entity(text: &str) -> bool {
-    let chars: Vec<char> = text.chars().collect();
+    let bytes = text.as_bytes();
     let mut i = 0;
-    while i + 1 < chars.len() {
-        if chars[i] == '<' && chars[i + 1] == '!' {
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'!' {
             let mut j = i + 2;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
+            while j < bytes.len() {
+                if let Some(ch) = text[j..].chars().next() {
+                    if ch.is_whitespace() {
+                        j += ch.len_utf8();
+                        continue;
+                    }
+                }
+                break;
             }
-            for word in ["doctype", "entity"] {
+            for word in [b"doctype".as_slice(), b"entity".as_slice()] {
                 let n = word.len();
-                if j + n <= chars.len() && chars[j..j + n].iter().collect::<String>().to_lowercase() == word {
-                    let after = chars.get(j + n);
-                    if after.is_none_or(|c| !(c.is_alphanumeric() || *c == '_')) {
+                if j + n <= bytes.len() && bytes[j..j + n].eq_ignore_ascii_case(word) {
+                    let after = text[j + n..].chars().next();
+                    if after.is_none_or(|c| !(c.is_alphanumeric() || c == '_')) {
                         return true;
                     }
                 }
@@ -172,38 +211,65 @@ pub fn xmp_root(data: &[u8]) -> Result<Element> {
     }
     let options = roxmltree::ParsingOptions { allow_dtd: false, ..Default::default() };
     match roxmltree::Document::parse_with_options(&text, options) {
-        Ok(document) => Ok(convert(document.root_element())),
+        Ok(document) => convert(document.root_element()),
         Err(_) => Err(Error::Data("XMP 문서 구문을 읽지 못했습니다.".into())),
     }
 }
 
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
 fn escape_cdata(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !is_xml_char(c) {
+            continue;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn escape_attrib(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\r', "&#13;")
-        .replace('\n', "&#10;")
-        .replace('\t', "&#09;")
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if !is_xml_char(c) {
+            continue;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            '\n' => out.push_str("&#10;"),
+            '\t' => out.push_str("&#09;"),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 struct Names {
     namespaces: Vec<(String, String)>,
-    qnames: Vec<(String, String)>,
+    namespace_map: HashMap<String, String>,
+    qnames: HashMap<String, String>,
 }
 
 impl Names {
     fn add(&mut self, qname: &str) {
-        if self.qnames.iter().any(|(k, _)| k == qname) {
+        if self.qnames.contains_key(qname) {
             return;
         }
         let value = if let Some(rest) = qname.strip_prefix('{') {
             let (uri, tag) = rest.rsplit_once('}').unwrap_or((rest, ""));
-            let mut prefix = self.namespaces.iter().find(|(u, _)| u == uri).map(|(_, p)| p.clone());
+            let mut prefix = self.namespace_map.get(uri).cloned();
             if prefix.is_none() {
                 prefix = NAMESPACE_MAP.iter().find(|(u, _)| *u == uri).map(|(_, p)| (*p).to_owned());
                 if prefix.is_none() {
@@ -211,8 +277,9 @@ impl Names {
                 }
                 let chosen = prefix.clone().unwrap_or_default();
                 if chosen != "xml" {
-                    self.namespaces.push((uri.to_owned(), chosen));
+                    self.namespaces.push((uri.to_owned(), chosen.clone()));
                 }
+                self.namespace_map.insert(uri.to_owned(), chosen);
             }
             match prefix {
                 Some(p) if !p.is_empty() => format!("{p}:{tag}"),
@@ -221,61 +288,81 @@ impl Names {
         } else {
             qname.to_owned()
         };
-        self.qnames.push((qname.to_owned(), value));
+        self.qnames.insert(qname.to_owned(), value);
     }
     fn get<'a>(&'a self, qname: &'a str) -> &'a str {
-        self.qnames.iter().find(|(k, _)| k == qname).map(|(_, v)| v.as_str()).unwrap_or(qname)
+        self.qnames.get(qname).map(String::as_str).unwrap_or(qname)
     }
 }
 
-fn collect_names(element: &Element, names: &mut Names) {
-    names.add(&element.tag);
-    for (key, _) in &element.attrib {
-        names.add(key);
-    }
-    for child in &element.children {
-        collect_names(child, names);
+fn collect_names(root: &Element, names: &mut Names) {
+    let mut stack = vec![root];
+    while let Some(element) = stack.pop() {
+        names.add(&element.tag);
+        for (key, _) in &element.attrib {
+            names.add(key);
+        }
+        for child in element.children.iter().rev() {
+            stack.push(child);
+        }
     }
 }
 
-fn write_element(out: &mut String, element: &Element, names: &Names, namespaces: Option<&[(String, String)]>) {
-    let tag = names.get(&element.tag);
-    out.push('<');
-    out.push_str(tag);
-    if !element.attrib.is_empty() || namespaces.is_some_and(|n| !n.is_empty()) {
-        if let Some(list) = namespaces {
-            let mut sorted: Vec<&(String, String)> = list.iter().collect();
-            sorted.sort_by(|a, b| a.1.cmp(&b.1));
-            for (uri, prefix) in sorted {
-                let key = if prefix.is_empty() { String::new() } else { format!(":{prefix}") };
-                out.push_str(&format!(" xmlns{key}=\"{}\"", escape_attrib(uri)));
+fn write_element(out: &mut String, root: &Element, names: &Names, namespaces: Option<&[(String, String)]>) {
+    enum Step<'a> {
+        Open(&'a Element, Option<&'a [(String, String)]>),
+        Close(&'a Element, &'a str),
+    }
+    let mut stack = vec![Step::Open(root, namespaces)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Open(element, ns) => {
+                let tag = names.get(&element.tag);
+                out.push('<');
+                out.push_str(tag);
+                if !element.attrib.is_empty() || ns.is_some_and(|n| !n.is_empty()) {
+                    if let Some(list) = ns {
+                        let mut sorted: Vec<&(String, String)> = list.iter().collect();
+                        sorted.sort_by(|a, b| a.1.cmp(&b.1));
+                        for (uri, prefix) in sorted {
+                            let key = if prefix.is_empty() { String::new() } else { format!(":{prefix}") };
+                            out.push_str(&format!(" xmlns{key}=\"{}\"", escape_attrib(uri)));
+                        }
+                    }
+                    for (key, value) in &element.attrib {
+                        out.push_str(&format!(" {}=\"{}\"", names.get(key), escape_attrib(value)));
+                    }
+                }
+                let text = element.text.as_deref().unwrap_or("");
+                if !text.is_empty() || !element.children.is_empty() {
+                    out.push('>');
+                    out.push_str(&escape_cdata(text));
+                    stack.push(Step::Close(element, tag));
+                    for child in element.children.iter().rev() {
+                        stack.push(Step::Open(child, None));
+                    }
+                } else {
+                    out.push_str(" />");
+                    if let Some(tail) = element.tail.as_deref() {
+                        out.push_str(&escape_cdata(tail));
+                    }
+                }
+            }
+            Step::Close(element, tag) => {
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+                if let Some(tail) = element.tail.as_deref() {
+                    out.push_str(&escape_cdata(tail));
+                }
             }
         }
-        for (key, value) in &element.attrib {
-            out.push_str(&format!(" {}=\"{}\"", names.get(key), escape_attrib(value)));
-        }
-    }
-    let text = element.text.as_deref().unwrap_or("");
-    if !text.is_empty() || !element.children.is_empty() {
-        out.push('>');
-        out.push_str(&escape_cdata(text));
-        for child in &element.children {
-            write_element(out, child, names, None);
-        }
-        out.push_str("</");
-        out.push_str(tag);
-        out.push('>');
-    } else {
-        out.push_str(" />");
-    }
-    if let Some(tail) = element.tail.as_deref() {
-        out.push_str(&escape_cdata(tail));
     }
 }
 
 /// `ET.ElementTree(root).write(path, encoding='utf-8', xml_declaration=True)` as bytes.
 pub fn serialize(root: &Element) -> Vec<u8> {
-    let mut names = Names { namespaces: Vec::new(), qnames: Vec::new() };
+    let mut names = Names { namespaces: Vec::new(), namespace_map: HashMap::new(), qnames: HashMap::new() };
     collect_names(root, &mut names);
     let mut out = String::from("<?xml version='1.0' encoding='utf-8'?>\n");
     write_element(&mut out, root, &names, Some(&names.namespaces));
@@ -291,7 +378,7 @@ fn q(namespace: &str, local: &str) -> String {
 /// `photo` is the catalogue row as `Catalog::photo` returns it (`rating`, `label`, `settings`,
 /// `user_metadata`, `keywords`).
 pub fn write_sidecar(photo: &Value, path: &Path) -> Result<()> {
-    let mut root = if path.exists() {
+    let mut root = if std::fs::symlink_metadata(path).is_ok() {
         let data = sidecar_bytes(path)?;
         if data.len() > 16 * 1024 * 1024 {
             return Err(Error::Parse("XMP sidecar exceeds 16 MiB limit".into()));
@@ -303,7 +390,7 @@ pub fn write_sidecar(photo: &Value, path: &Path) -> Result<()> {
         let options = roxmltree::ParsingOptions { allow_dtd: false, ..Default::default() };
         let document =
             roxmltree::Document::parse_with_options(&text, options).map_err(|e| Error::Parse(e.to_string()))?;
-        convert(document.root_element())
+        convert(document.root_element())?
     } else {
         Element::new(&q(NS_X, "xmpmeta"))
     };
@@ -350,11 +437,13 @@ pub fn write_sidecar(photo: &Value, path: &Path) -> Result<()> {
     if cfg!(windows) {
         // `ElementTree.write(filename)` opens the file in text mode: every "\n" becomes "\r\n" on Windows.
         let mut translated = Vec::with_capacity(bytes.len() + 16);
+        let mut prev = 0u8;
         for b in bytes {
-            if b == b'\n' {
+            if b == b'\n' && prev != b'\r' {
                 translated.push(b'\r');
             }
             translated.push(b);
+            prev = b;
         }
         bytes = translated;
     }
@@ -420,14 +509,14 @@ pub fn read_sidecar(path: &Path) -> Result<Sidecar> {
     let keywords_of = |name: &str| -> Vec<Option<String>> {
         let tag = q(if name == "subject" { NS_DC } else { NS_LR }, name);
         let mut found = Vec::new();
-        fn descendants<'a>(element: &'a Element, out: &mut Vec<&'a Element>) {
-            for child in &element.children {
-                out.push(child);
-                descendants(child, out);
+        let mut all = Vec::new();
+        let mut stack: Vec<&Element> = root.children.iter().rev().collect();
+        while let Some(element) = stack.pop() {
+            all.push(element);
+            for child in element.children.iter().rev() {
+                stack.push(child);
             }
         }
-        let mut all = Vec::new();
-        descendants(&root, &mut all);
         for holder in all.into_iter().filter(|e| e.tag == tag) {
             for bag in holder.children.iter().filter(|e| e.tag == q(NS_RDF, "Bag")) {
                 for item in bag.children.iter().filter(|e| e.tag == q(NS_RDF, "li")) {
@@ -443,8 +532,9 @@ pub fn read_sidecar(path: &Path) -> Result<Sidecar> {
     }
     if !keywords.is_empty() {
         let mut unique: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for text in keywords.into_iter().flatten().filter(|t| !t.is_empty()) {
-            if !unique.contains(&text) {
+            if seen.insert(text.clone()) {
                 unique.push(text);
             }
         }

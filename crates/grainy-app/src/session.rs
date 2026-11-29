@@ -33,6 +33,14 @@ pub fn photo_files(paths: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn folder_files(folder: &Path, out: &mut Vec<PathBuf>) {
+    folder_files_depth(folder, out, 0);
+}
+
+fn folder_files_depth(folder: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    const MAX_FOLDER_DEPTH: usize = 64;
+    if depth > MAX_FOLDER_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
     entries.sort_by_key(|e| e.file_name().to_string_lossy().to_lowercase());
@@ -45,8 +53,8 @@ fn folder_files(folder: &Path, out: &mut Vec<PathBuf>) {
     }
     for entry in entries.iter().filter(|e| !hidden(&e.path())) {
         // Like the oracle's Path.rglob, do not recurse through directory links.
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            folder_files(&entry.path(), out);
+        if entry.file_type().is_ok_and(|kind| kind.is_dir() && !kind.is_symlink()) {
+            folder_files_depth(&entry.path(), out, depth + 1);
         }
     }
 }

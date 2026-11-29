@@ -114,12 +114,18 @@ pub fn light(name: &str) -> Result<Vec<f64>> {
     if let Some(digits) = name.strip_prefix('D') {
         if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
             let n: f64 = digits.parse().map_err(|_| Error::UnknownLight(name.to_owned()))?;
-            return Ok(daylight(n * 100.0 * 1.4388 / 1.4380));
+            let kelvin = n * 100.0 * 1.4388 / 1.4380;
+            if !kelvin.is_finite() || kelvin <= 0.0 {
+                return Err(Error::UnknownLight(name.to_owned()));
+            }
+            return Ok(daylight(kelvin));
         }
     }
     if let Some(number) = name.strip_suffix('K') {
         if let Ok(kelvin) = number.trim().parse::<f64>() {
-            return Ok(by_kelvin(kelvin));
+            if kelvin.is_finite() && kelvin > 0.0 {
+                return Ok(by_kelvin(kelvin));
+            }
         }
     }
     Err(Error::UnknownLight(name.to_owned()))
@@ -202,8 +208,14 @@ impl Dyes {
         let mut base = dyes.get("min").map(|c| sampled(c, Some(f64::NAN)));
         // peaks[band][dye]
         let peaks: [[f64; 3]; 3] = STATUS_A.map(|w| [0, 1, 2].map(|j| interp(w, wl, &columns[j])));
+        if [0, 1, 2].iter().any(|&j| !peaks[j][j].is_finite() || peaks[j][j] == 0.0) {
+            return Err(Error::BadData("invalid dye peak density".into()));
+        }
         let spectra: Vec<[f64; 3]> = (0..n).map(|i| [0, 1, 2].map(|j| columns[j][i] / peaks[j][j])).collect();
         let unmix = inv3(&[0, 1, 2].map(|b| [0, 1, 2].map(|j| peaks[b][j] / peaks[j][j])));
+        if unmix.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(Error::BadData("singular dye unmix matrix".into()));
+        }
         let base = match base.take() {
             Some(b) if !b.iter().all(|v| v.is_nan()) => {
                 let lowest = b.iter().copied().filter(|v| !v.is_nan()).fold(f64::INFINITY, f64::min);
@@ -225,6 +237,9 @@ impl Dyes {
             for k in 0..3 {
                 white[k] += t * w[k];
             }
+        }
+        if !white[1].is_finite() || white[1] <= 0.0 {
+            return Err(Error::BadData("invalid dye base white point".into()));
         }
         let adapt = adaptation(white).map(|r| r.map(|v| v / white[1]));
         let levels = crate::numeric::linspace(0.05, 3.5, 24);
@@ -264,6 +279,9 @@ impl Dyes {
                     }
                 }
                 let step = lstsq(&jacobian, &e.map(|v| -v));
+                if step.len() < 3 || step.iter().any(|v| !v.is_finite()) {
+                    break;
+                }
                 for k in 0..3 {
                     strength[k] = (strength[k] * step[k].clamp(-0.5, 0.5).exp()).clamp(0.05, 20.0);
                 }

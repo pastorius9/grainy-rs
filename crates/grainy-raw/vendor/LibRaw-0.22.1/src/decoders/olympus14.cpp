@@ -16,6 +16,7 @@ it under the terms of the one of two licenses as you choose:
  */
 
 #include "../../internal/libraw_cxx_defs.h"
+#include <cstring>
 #include <vector>
 
 
@@ -26,10 +27,10 @@ it under the terms of the one of two licenses as you choose:
   LibRaw_abstract_datastream *input;
   std::vector<uint8_t> buffer;
   uint8_t *bufp;
-  int pos, datasz;
+  int pos, datasz, eof_reads;
   bool is_buf;
   buffered_bitpump_t(LibRaw_abstract_datastream *in, int bufsz) : bitcount(0), bitstorage(0), input(in),
-	  buffer(bufsz),pos(0),datasz(0)
+	  buffer(bufsz),pos(0),datasz(0),eof_reads(0)
 	{
 	  is_buf = input->is_buffered();
 	  input->buffering_off();
@@ -110,7 +111,26 @@ void skip_bit(uint32_t &vbits)
   {
 	  int r = input->read(bufp, 1, buffer.size());
 	  pos = 0;
-	  datasz = r > b ? r : b; 
+	  if (r < 0)
+		  r = 0;
+	  if (r == 0)
+	  {
+		  if (++eof_reads > 8)
+			  throw LIBRAW_EXCEPTION_IO_EOF;
+	  }
+	  else
+	  {
+		  eof_reads = 0;
+	  }
+	  if (r < b)
+	  {
+		  std::memset(bufp + r, 0, static_cast<size_t>(b - r));
+		  datasz = b;
+	  }
+	  else
+	  {
+		  datasz = r;
+	  }
   }
 };
 
@@ -209,6 +229,14 @@ void LibRaw::olympus_load_raw()
 	const int32_t tag0x640 = imgdata.makernotes.olympus.tagX640; // usually 0
     const uint32_t tag0x643 = imgdata.makernotes.olympus.tagX643; // usually 2
 
+	if (tag0x640 < 0 || tag0x640 > 15 || tag0x643 > 15
+		|| imgdata.makernotes.olympus.tagX641 < 0 || imgdata.makernotes.olympus.tagX641 > 30
+		|| imgdata.makernotes.olympus.tagX644 < 0 || imgdata.makernotes.olympus.tagX644 > 31
+		|| imgdata.makernotes.olympus.tagX651 < 0 || imgdata.makernotes.olympus.tagX651 > 15
+		|| imgdata.makernotes.olympus.tagX652 > 65536
+		|| imgdata.makernotes.olympus.ValidBits < 1 || imgdata.makernotes.olympus.ValidBits > 16)
+		throw LIBRAW_EXCEPTION_IO_CORRUPT;
+
 	uint32_t context[4] = { 0,0,0,0 };
 	buffered_bitpump_t pump(libraw_internal_data.internal_data.input, 65536);
 
@@ -223,7 +251,7 @@ void LibRaw::olympus_load_raw()
 	const int32_t tag0x650 = imgdata.makernotes.olympus.tagX650;
 	const int32_t tag0x651 = imgdata.makernotes.olympus.tagX651;
 	const int32_t tag0x652 = MAX(1, imgdata.makernotes.olympus.tagX652);
-	const uint16_t datamax = 1<<imgdata.makernotes.olympus.ValidBits;
+	const uint32_t datamax = 1u << imgdata.makernotes.olympus.ValidBits;
 
     const int32_t raw_width = imgdata.sizes.raw_width;
     ushort * const raw_image = imgdata.rawdata.raw_image;
@@ -258,7 +286,9 @@ void LibRaw::olympus_load_raw()
 		  else
 			  wbits = tag0x649;
 
-		  if (wbits > tag0x651) 
+		  if (wbits < 0)
+            wbits = 0;
+		  if (wbits > tag0x651)
             wbits = tag0x651;
 
           int32_t gcode = oly_code(&pump, wbits, tag0x640, tag0x643, tag0x652, &glc, &t640bits, &t643bits);

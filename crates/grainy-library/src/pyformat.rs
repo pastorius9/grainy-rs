@@ -7,6 +7,9 @@ use chrono::{NaiveDate, NaiveDateTime};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
+const MAX_FORMAT_WIDTH: usize = 4096;
+const MAX_FORMAT_OUTPUT_LEN: usize = 65_536;
+
 /// One piece of a parsed format string.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Piece {
@@ -240,6 +243,9 @@ fn format_depth(template: &str, args: &[(&str, Arg)], depth: u32) -> Result<Stri
                 out.push_str(&apply_spec(&value, &spec)?);
             }
         }
+        if out.len() > MAX_FORMAT_OUTPUT_LEN {
+            return Err(Error::value("Formatted string exceeds maximum length"));
+        }
     }
     Ok(out)
 }
@@ -325,25 +331,33 @@ fn parse_spec(spec: &str, type_name: &str) -> Result<Spec> {
         result.zero = true;
         i += 1;
     }
-    let number = |i: &mut usize| -> Option<usize> {
+    let number = |i: &mut usize| -> Result<Option<usize>> {
         let start = *i;
         while *i < chars.len() && chars[*i].is_ascii_digit() {
             *i += 1;
         }
         if start == *i {
-            None
+            Ok(None)
         } else {
-            chars[start..*i].iter().collect::<String>().parse().ok()
+            let value = chars[start..*i]
+                .iter()
+                .collect::<String>()
+                .parse::<usize>()
+                .map_err(|_| Error::value("Format specifier width out of range"))?;
+            if value > MAX_FORMAT_WIDTH {
+                return Err(Error::value("Format specifier width out of range"));
+            }
+            Ok(Some(value))
         }
     };
-    result.width = number(&mut i);
+    result.width = number(&mut i)?;
     if i < chars.len() && matches!(chars[i], ',' | '_') {
         result.grouping = Some(chars[i]);
         i += 1;
     }
     if i < chars.len() && chars[i] == '.' {
         i += 1;
-        result.precision = Some(number(&mut i).ok_or_else(|| Error::value("Format specifier missing precision"))?);
+        result.precision = Some(number(&mut i)?.ok_or_else(|| Error::value("Format specifier missing precision"))?);
     }
     if i < chars.len() {
         result.kind = Some(chars[i]);
@@ -481,6 +495,9 @@ fn apply_spec(value: &Arg, spec: &str) -> Result<String> {
 
 /// `datetime.strptime(text, '%Y:%m:%d %H:%M:%S')`, `None` where Python raises `ValueError`.
 pub fn strptime_exif(text: &str) -> Option<NaiveDateTime> {
+    if text.len() > 4096 {
+        return None;
+    }
     let chars: Vec<char> = text.chars().collect();
     // Alternatives of each regex group, in the order Python's `_strptime` lists them.
     type Alt = &'static [fn(char) -> bool];
@@ -646,9 +663,12 @@ pub fn parse_int_text(text: &str) -> Option<i64> {
         return None;
     }
     let clean: String = digits.chars().filter(|c| *c != '_').collect();
-    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_digit()) {
+    if clean.is_empty() || clean.len() > 32 || !clean.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    let value: i64 = clean.parse().ok()?;
-    Some(if negative { -value } else { value })
+    if negative {
+        format!("-{clean}").parse::<i64>().ok()
+    } else {
+        clean.parse::<i64>().ok()
+    }
 }

@@ -52,6 +52,13 @@ pub fn copy_stat(source: &Path, target: &Path) -> io::Result<()> {
 /// copy. On a mismatch or failure the half-written target is removed (it is ours: it did not exist before).
 pub fn copy_new_verified(source: &Path, target: &Path) -> Result<()> {
     let mut input = File::open(source).map_err(|e| Error::os(&e, source, true))?;
+    let source_meta = input.metadata().map_err(|e| Error::os(&e, source, true))?;
+    if !source_meta.is_file() {
+        return Err(Error::Os {
+            message: "only regular files can be copied".into(),
+            kind: io::ErrorKind::Unsupported,
+        });
+    }
     let mut publish = || -> io::Result<()> {
         let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let mut stage = tempfile::NamedTempFile::new_in(parent)?;
@@ -61,13 +68,20 @@ pub fn copy_new_verified(source: &Path, target: &Path) -> Result<()> {
         if digest_bytes(source)? != digest_bytes(stage.path())? {
             return Err(io::Error::other("copy differs from the source"));
         }
-        copy_stat(source, stage.path())?;
-        // Windows tempfile publication normalizes the temporary file's attributes.
-        #[cfg(windows)]
-        let permissions = input.metadata()?.permissions();
-        let _published = stage.persist_noclobber(target).map_err(|e| e.error)?;
-        #[cfg(windows)]
-        _published.set_permissions(permissions)?;
+        // Apply timestamps before publishing; apply permissions only after persist_noclobber so a
+        // read-only attribute on Windows never prevents temp cleanup on failure.
+        let mut times = fs::FileTimes::new();
+        if let Ok(modified) = source_meta.modified() {
+            times = times.set_modified(modified);
+        }
+        if let Ok(accessed) = source_meta.accessed() {
+            times = times.set_accessed(accessed);
+        }
+        stage.as_file().set_times(times)?;
+        let permissions = source_meta.permissions();
+        let published = stage.persist_noclobber(target).map_err(|e| e.error)?;
+        // Once published, best-effort permissions so exFAT/SMB filesystems don't report a false error.
+        let _ = published.set_permissions(permissions);
         Ok(())
     };
     publish().map_err(|e| Error::os(&e, target, true))
@@ -76,7 +90,7 @@ pub fn copy_new_verified(source: &Path, target: &Path) -> Result<()> {
 /// `shutil.move` for one file, without ever replacing an existing target: a rename, or, across volumes, a
 /// verified copy followed by removing the source.
 pub fn move_file(source: &Path, target: &Path) -> Result<()> {
-    if target.exists() {
+    if fs::symlink_metadata(target).is_ok() {
         return Err(Error::Os {
             message: format!("[Errno 17] File exists: {}", crate::pathx::py_repr(&crate::pathx::text(target))),
             kind: io::ErrorKind::AlreadyExists,
@@ -91,7 +105,12 @@ pub fn move_file(source: &Path, target: &Path) -> Result<()> {
     }
 }
 
-fn tree(root: &Path, base: &Path, out: &mut Vec<(std::path::PathBuf, Option<[u8; 32]>)>) -> io::Result<()> {
+const MAX_DIR_DEPTH: usize = 128;
+
+fn tree(root: &Path, base: &Path, depth: usize, out: &mut Vec<(std::path::PathBuf, Option<[u8; 32]>)>) -> io::Result<()> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(io::Error::other("directory tree nesting exceeds limit"));
+    }
     for entry in fs::read_dir(base)? {
         let entry = entry?;
         let kind = entry.file_type()?;
@@ -101,15 +120,23 @@ fn tree(root: &Path, base: &Path, out: &mut Vec<(std::path::PathBuf, Option<[u8;
         }
         if kind.is_dir() {
             out.push((relative, None));
-            tree(root, &entry.path(), out)?;
-        } else {
+            tree(root, &entry.path(), depth + 1, out)?;
+        } else if kind.is_file() {
             out.push((relative, Some(digest_bytes(&entry.path())?)));
+        } else {
+            return Err(io::Error::other("a special file cannot be moved across volumes"));
         }
     }
     Ok(())
 }
 
-fn copy_tree(source: &Path, target: &Path) -> Result<()> {
+fn copy_tree(source: &Path, target: &Path, depth: usize) -> Result<()> {
+    if depth > MAX_DIR_DEPTH {
+        return Err(Error::Os {
+            message: "directory tree nesting exceeds limit".into(),
+            kind: io::ErrorKind::Unsupported,
+        });
+    }
     fs::create_dir(target).map_err(|e| Error::os(&e, target, false))?;
     for entry in fs::read_dir(source).map_err(|e| Error::os(&e, source, false))? {
         let entry = entry.map_err(|e| Error::os(&e, source, false))?;
@@ -122,9 +149,14 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
             });
         }
         if kind.is_dir() {
-            copy_tree(&entry.path(), &destination)?;
-        } else {
+            copy_tree(&entry.path(), &destination, depth + 1)?;
+        } else if kind.is_file() {
             copy_new_verified(&entry.path(), &destination)?;
+        } else {
+            return Err(Error::Os {
+                message: "a special file cannot be moved across volumes".into(),
+                kind: io::ErrorKind::Unsupported,
+            });
         }
     }
     if let Ok(meta) = fs::metadata(source) {
@@ -136,7 +168,7 @@ fn copy_tree(source: &Path, target: &Path) -> Result<()> {
 /// `shutil.move` for a folder to a new place: a rename (the parent folders are created first, as the oracle's
 /// copy fallback does), or across volumes a verified copy of the whole tree followed by removing the source.
 pub fn move_dir(source: &Path, target: &Path) -> Result<()> {
-    if target.exists() {
+    if fs::symlink_metadata(target).is_ok() {
         return Err(Error::Os {
             message: format!("[Errno 17] File exists: {}", crate::pathx::py_repr(&crate::pathx::text(target))),
             kind: io::ErrorKind::AlreadyExists,
@@ -161,11 +193,11 @@ fn move_dir_across_volumes(source: &Path, target: &Path) -> Result<()> {
         .tempdir_in(parent(target))
         .map_err(|e| Error::os(&e, target, false))?;
     let incoming = stage.path().join("incoming");
-    copy_tree(source, &incoming)?;
+    copy_tree(source, &incoming, 0)?;
     publish_from_held_source(source, |original| {
         let (mut a, mut b) = (Vec::new(), Vec::new());
-        tree(original, original, &mut a).map_err(|e| Error::os(&e, source, false))?;
-        tree(&incoming, &incoming, &mut b).map_err(|e| Error::os(&e, target, false))?;
+        tree(original, original, 0, &mut a).map_err(|e| Error::os(&e, source, false))?;
+        tree(&incoming, &incoming, 0, &mut b).map_err(|e| Error::os(&e, target, false))?;
         a.sort();
         b.sort();
         if a != b {

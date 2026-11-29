@@ -12,6 +12,38 @@ mod jbrd;
 pub use exif::*;
 pub use jbrd::*;
 
+const MAX_AUX_BOX_BYTES: usize = 32 * 1024 * 1024;
+
+struct BoundedVec {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedVec {
+    fn new(limit: usize) -> Self {
+        Self { buf: Vec::new(), limit }
+    }
+    fn into_vec(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl Write for BoundedVec {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().checked_add(buf.len()).is_none_or(|n| n > self.limit) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "auxiliary box exceeds decompressed size limit",
+            ));
+        }
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AuxBoxReader {
     data: DataKind,
@@ -24,7 +56,7 @@ enum DataKind {
     Init,
     NoData,
     Raw(Vec<u8>),
-    Brotli(Box<DecompressorWriter<Vec<u8>>>),
+    Brotli(Box<DecompressorWriter<BoundedVec>>),
 }
 
 impl std::fmt::Debug for DataKind {
@@ -53,7 +85,7 @@ impl AuxBoxReader {
                 self.data = DataKind::Raw(Vec::new());
             }
             DataKind::NoData | DataKind::Brotli(_) => {
-                panic!();
+                self.done = true;
             }
             DataKind::Raw(_) => {}
         }
@@ -66,11 +98,15 @@ impl AuxBoxReader {
 
         match self.data {
             DataKind::Init => {
-                let writer = DecompressorWriter::new(Vec::<u8>::new(), 4096);
+                let writer = DecompressorWriter::new(BoundedVec::new(MAX_AUX_BOX_BYTES), 4096);
                 self.data = DataKind::Brotli(Box::new(writer));
             }
             DataKind::NoData | DataKind::Raw(_) => {
-                panic!();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid auxiliary box state",
+                )
+                .into());
             }
             DataKind::Brotli(_) => {}
         }
@@ -86,12 +122,26 @@ impl AuxBoxReader {
 
         match self.data {
             DataKind::Init => {
+                if data.len() > MAX_AUX_BOX_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "auxiliary box exceeds size limit",
+                    )
+                    .into());
+                }
                 self.data = DataKind::Raw(data.to_vec());
             }
             DataKind::NoData => {
-                unreachable!();
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unexpected auxiliary box data").into());
             }
             DataKind::Raw(ref mut buf) => {
+                if buf.len().checked_add(data.len()).is_none_or(|n| n > MAX_AUX_BOX_BYTES) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "auxiliary box exceeds size limit",
+                    )
+                    .into());
+                }
                 buf.extend_from_slice(data);
             }
             DataKind::Brotli(ref mut writer) => {
@@ -118,7 +168,7 @@ impl AuxBoxReader {
                 let inner = writer.into_inner().inspect_err(|_| {
                     tracing::warn!("Brotli decompressor reported an error");
                 });
-                let buf = inner.unwrap_or_else(|buf| buf);
+                let buf = inner.unwrap_or_else(|buf| buf).into_vec();
                 self.data = DataKind::Raw(buf);
             }
         }

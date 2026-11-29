@@ -115,7 +115,7 @@ pub fn sync_index_on(platform: Platform, db: &Connection, cancel: &AtomicBool) -
                         cancelled(cancel)?;
                     }
                     let folder = platform.parent(path);
-                    let date = capture_date(metadata, extras)?;
+                    let date = capture_date(metadata, extras).unwrap_or_default();
                     upsert.execute(params![
                         id,
                         folder,
@@ -466,6 +466,13 @@ fn extension(platform: Platform, path: &str) -> String {
 
 /// Port of `library.matches`, including nested rules and saved Adobe smart descriptors.
 pub fn matches(photo: &Value, rules: &Value, now: NaiveDateTime, platform: Platform) -> Result<bool> {
+    matches_depth(photo, rules, now, platform, 0)
+}
+
+fn matches_depth(photo: &Value, rules: &Value, now: NaiveDateTime, platform: Platform, depth: usize) -> Result<bool> {
+    if depth > 64 {
+        return Err(invalid("rule nesting exceeds limit"));
+    }
     let i = info(photo)?;
     let mut values = object(photo)?.clone();
     values.extend(object(&i)?.clone());
@@ -483,7 +490,7 @@ pub fn matches(photo: &Value, rules: &Value, now: NaiveDateTime, platform: Platf
                 let a = expected.as_array().ok_or_else(|| invalid("compound rules must be an array"))?;
                 let mut hits = Vec::new();
                 for r in a {
-                    hits.push(matches(photo, r, now, platform)?);
+                    hits.push(matches_depth(photo, r, now, platform, depth + 1)?);
                 }
                 if key == "any" {
                     hits.iter().any(|v| *v)
@@ -576,15 +583,18 @@ fn date_match(node: &Value, actual: NaiveDateTime, now: NaiveDateTime) -> Result
         let found = start <= actual && actual <= now;
         return Ok(if op == "notInLast" { !found } else { found });
     }
+    let sub_days = |d: i64| -> Result<NaiveDate> {
+        today.checked_sub_signed(Delta::days(d)).ok_or_else(|| invalid("date out of range"))
+    };
     let start = match op {
         "today" => today,
-        "yesterday" => today - Delta::days(1),
-        "thisWeek" => today - Delta::days(i64::from(today.weekday().num_days_from_monday())),
+        "yesterday" => sub_days(1)?,
+        "thisWeek" => sub_days(i64::from(today.weekday().num_days_from_monday()))?,
         "thisMonth" => today.with_day(1).ok_or_else(|| invalid("invalid date"))?,
         "thisYear" => today.with_ordinal(1).ok_or_else(|| invalid("invalid date"))?,
         "inLast" | "notInLast" => match unit {
-            "days" => today - Delta::days(n),
-            "weeks" => today - Delta::weeks(n),
+            "days" => sub_days(n)?,
+            "weeks" => today.checked_sub_signed(Delta::weeks(n)).ok_or_else(|| invalid("date out of range"))?,
             "months" | "years" => {
                 let months = n * if unit == "years" { 12 } else { 1 };
                 today

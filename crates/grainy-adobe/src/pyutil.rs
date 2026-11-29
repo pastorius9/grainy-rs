@@ -119,6 +119,13 @@ fn repr_string(s: &str) -> String {
 
 /// Python's `repr()` of a value that came from JSON (`json.loads`).
 pub fn json_repr(v: &Value) -> String {
+    json_repr_depth(v, 0)
+}
+
+fn json_repr_depth(v: &Value, depth: usize) -> String {
+    if depth > 128 {
+        return "...".into();
+    }
     match v {
         Value::Null => "None".into(),
         Value::Bool(true) => "True".into(),
@@ -131,11 +138,16 @@ pub fn json_repr(v: &Value) -> String {
             }
         }
         Value::String(s) => repr_string(s),
-        Value::Array(a) => format!("[{}]", a.iter().map(json_repr).collect::<Vec<_>>().join(", ")),
+        Value::Array(a) => {
+            format!("[{}]", a.iter().map(|x| json_repr_depth(x, depth + 1)).collect::<Vec<_>>().join(", "))
+        }
         Value::Object(m) => {
             format!(
                 "{{{}}}",
-                m.iter().map(|(k, v)| format!("{}: {}", repr_string(k), json_repr(v))).collect::<Vec<_>>().join(", ")
+                m.iter()
+                    .map(|(k, v)| format!("{}: {}", repr_string(k), json_repr_depth(v, depth + 1)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )
         }
     }
@@ -231,7 +243,7 @@ pub fn datetime_from_iso(text: &str) -> Option<IsoDateTime> {
             8
         }
     } else if b[4] == b'W' {
-        if b[7].is_ascii_digit() {
+        if b.get(7).is_some_and(u8::is_ascii_digit) {
             8
         } else {
             7

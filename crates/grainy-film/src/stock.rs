@@ -74,10 +74,16 @@ impl Stock {
         let channels = if kind == "bw-negative" { 1 } else { 3 };
         let lines: &[&str] = if channels == 1 { &["v"] } else { &["r", "g", "b"] };
         let reference = f(&data["log_h_ref"]);
+        if !reference.is_finite() {
+            return Err(Error::BadData(format!("{id}: non-finite log_h_ref")));
+        }
         let matrix = exposure_matrix(&data, lines)?;
         let x = linspace(reference + SPAN.0, reference + SPAN.1, SAMPLES);
         let grid: Vec<f32> = x.iter().map(|&v| v as f32).collect();
         let dx = x[1] - x[0];
+        if !dx.is_finite() || dx <= 0.0 {
+            return Err(Error::BadData(format!("{id}: invalid exposure grid step")));
+        }
         let mut density: Vec<Vec<f64>> = lines
             .iter()
             .map(|k| {
@@ -190,6 +196,9 @@ impl Stock {
                 }
             }
             let step = lstsq(&jacobian, &e);
+            if step.len() < n || step.iter().any(|v| !v.is_finite()) {
+                break;
+            }
             for (l, s) in lights.iter_mut().zip(step) {
                 *l -= s;
             }
@@ -334,7 +343,7 @@ fn exposure_matrix(data: &Value, lines: &[&str]) -> Result<Vec<[f64; 3]>> {
     };
     let balance = data.get("balance").and_then(Value::as_str).unwrap_or("daylight");
     let spectrum = light(balance)?;
-    Ok(columns
+    columns
         .iter()
         .map(|s| {
             let mut m = [0.0; 3];
@@ -345,9 +354,12 @@ fn exposure_matrix(data: &Value, lines: &[&str]) -> Result<Vec<[f64; 3]>> {
                 }
             }
             let sum = m[0] + m[1] + m[2];
-            m.map(|v| v / sum)
+            if !sum.is_finite() || sum == 0.0 {
+                return Err(Error::BadData("zero exposure sensitivity".into()));
+            }
+            Ok(m.map(|v| v / sum))
         })
-        .collect())
+        .collect()
 }
 
 /// Port of `Stock.printing_density`: each layer's contrast matched to the green layer's around the
@@ -357,12 +369,14 @@ fn printing_density(density: &[Vec<f64>], x: &[f64], reference: f64) -> Vec<Vec<
     let xs: Vec<f64> = near.iter().map(|&i| x[i]).collect();
     let slopes: Vec<f64> =
         density.iter().map(|d| polyfit_slope(&xs, &near.iter().map(|&i| d[i]).collect::<Vec<_>>())).collect();
+    let green_slope = slopes.get(1).copied().unwrap_or(1.0);
     density
         .iter()
         .zip(&slopes)
         .map(|(d, s)| {
             let at = interp(reference, x, d);
-            let scale = slopes[1] / s.max(1e-6);
+            let denom = if s.is_finite() { s.max(1e-6) } else { 1.0 };
+            let scale = if green_slope.is_finite() { green_slope / denom } else { 1.0 };
             d.iter().map(|v| at + (v - at) * scale).collect()
         })
         .collect()

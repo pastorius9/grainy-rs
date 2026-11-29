@@ -251,7 +251,10 @@ impl Host for AppHost<'_> {
                 if cx.state_ref::<HostState>().is_some_and(|s| s.closing) || cx.doc.library_folder() != library {
                     return;
                 }
-                let Ok(payload) = result else { return };
+                let payload = match result {
+                    Ok(payload) => payload,
+                    Err(message) => Box::new(message) as Payload,
+                };
                 if let Some(mut host) = AppHost::new(cx) {
                     done(&mut host, payload);
                 }

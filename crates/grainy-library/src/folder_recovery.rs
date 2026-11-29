@@ -58,7 +58,7 @@ pub struct Descriptor {
 pub fn descriptor(image: &SmallRgb) -> Descriptor {
     Descriptor {
         value: image.pixels.mapv(|v| f32::from(v) / 255.0),
-        ratio: f64::from(image.width) / f64::from(image.height),
+        ratio: if image.height == 0 { 0.0 } else { f64::from(image.width) / f64::from(image.height) },
     }
 }
 
@@ -70,6 +70,9 @@ fn diff_abs(a: &Array3<f32>, axis: usize) -> Vec<f32> {
     let (h, w, c) = a.dim();
     let mut out = Vec::new();
     if axis == 0 {
+        if h < 2 {
+            return out;
+        }
         for y in 0..h - 1 {
             for x in 0..w {
                 for ch in 0..c {
@@ -78,6 +81,9 @@ fn diff_abs(a: &Array3<f32>, axis: usize) -> Vec<f32> {
             }
         }
     } else {
+        if w < 2 {
+            return out;
+        }
         for y in 0..h {
             for x in 0..w - 1 {
                 for ch in 0..c {
@@ -95,13 +101,15 @@ fn diff_abs(a: &Array3<f32>, axis: usize) -> Vec<f32> {
 pub fn compare(a: &Descriptor, b: &Descriptor) -> bool {
     let (x, ratio) = (&a.value, a.ratio);
     let (y, other) = (&b.value, b.ratio);
-    if (ratio / other - 1.0).abs() > 0.015 {
+    if !ratio.is_finite() || !other.is_finite() || other <= 0.0 || (ratio / other - 1.0).abs() > 0.015 {
         return false;
     }
-    if std_f32(&as_slice(x)) < 0.055_f32 {
+    let std = std_f32(&as_slice(x));
+    if !std.is_finite() || std < 0.055_f32 {
         return false;
     }
-    if mean_f32(&diff_abs(x, 0)) + mean_f32(&diff_abs(x, 1)) < 0.008_f32 {
+    let grad = mean_f32(&diff_abs(x, 0)) + mean_f32(&diff_abs(x, 1));
+    if !grad.is_finite() || grad < 0.008_f32 {
         return false;
     }
     let (bx, by) = (gaussian_blur5(x, 0.8), gaussian_blur5(y, 0.8));
@@ -177,6 +185,17 @@ fn same_token(stamp: Option<&Value>, token: Option<&str>) -> bool {
     }
 }
 
+fn read_bounded(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
 /// Port of `folder_recovery.read_evidence`: the descriptor of a photo's saved preview, `None` when there is none
 /// or it is stale.
 pub fn read_evidence(directory: &Path, row: &Row, thumbs: &dyn Thumbnailer) -> Option<Evidence> {
@@ -185,13 +204,11 @@ pub fn read_evidence(directory: &Path, row: &Row, thumbs: &dyn Thumbnailer) -> O
     if !meta_file.is_file() || meta_file.len() > 4 * 1024 * 1024 {
         return None;
     }
-    let payload = std::fs::read(&jpeg).ok()?;
+    let payload = read_bounded(&jpeg, 4 * 1024 * 1024)?;
     let mut meta: Option<Value> = None;
     if stamp.exists() {
-        if std::fs::metadata(&stamp).ok()?.len() > 8192 {
-            return None;
-        }
-        let text = std::fs::read_to_string(&stamp).ok()?;
+        let raw_stamp = read_bounded(&stamp, 8192)?;
+        let text = String::from_utf8(raw_stamp).ok()?;
         let value: Value = serde_json::from_str(&text).ok()?;
         let version_ok = value.get("version").and_then(Value::as_f64) == Some(grainy_catalog::preview::VERSION as f64);
         if !version_ok
@@ -331,8 +348,10 @@ pub fn recover_folders_with(
         )?;
         let mut cursor = stmt.query([])?;
         while let Some(r) = cursor.next()? {
-            let edits: String = r.get(3)?;
-            let settings = grainy_catalog::settings(&profiles::loads(catalog.connection(), &edits)?)?;
+            let edits: String = r.get(3).unwrap_or_default();
+            let settings = profiles::loads(catalog.connection(), &edits)
+                .and_then(|v| Ok(grainy_catalog::settings(&v)?))
+                .unwrap_or_else(|_| grainy_core::defaults());
             rows.push(Row {
                 id: r.get(0)?,
                 path: r.get(1)?,
@@ -537,8 +556,8 @@ impl Search<'_> {
                 if !fingerprint.as_ref().is_some_and(grainy_core::settings::truthy) {
                     fingerprint = None;
                     let stamp_path = self.directory.join("thumbnails").join(format!("{}.json", rows[i].id));
-                    if let Ok(text) = std::fs::read_to_string(&stamp_path) {
-                        if let Ok(stamp) = serde_json::from_str::<Value>(&text) {
+                    if let Some(raw) = read_bounded(&stamp_path, 8192) {
+                        if let Ok(stamp) = serde_json::from_slice::<Value>(&raw) {
                             if stamp.get("path").and_then(Value::as_str) == Some(rows[i].path.as_str())
                                 && same_token(stamp.get("token"), rows[i].token.as_deref())
                             {

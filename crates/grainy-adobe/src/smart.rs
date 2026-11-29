@@ -2,7 +2,7 @@
 //! metadata. Nothing here reads the clock: `evaluate` takes `now`.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use serde_json::{Map, Value};
@@ -124,9 +124,10 @@ fn lua_cmp(a: &Lua, b: &Lua) -> Ordering {
 /// Port of `smart_rules.finite`: a finite number (not a boolean), as given.
 pub fn finite(value: &Lua) -> Result<&Lua> {
     match value {
-        Lua::Int(_) | Lua::Float(_) => Ok(value),
+        Lua::Int(_) => Ok(value),
+        Lua::Float(f) if f.is_finite() => Ok(value),
         Lua::Huge(f) if f.is_infinite() => Err(Error::overflow("int too large to convert to float")),
-        Lua::Huge(_) => Ok(value),
+        Lua::Huge(f) if f.is_finite() => Ok(value),
         _ => Err(Error::data("숫자 검색 조건이 올바르지 않습니다.")),
     }
 }
@@ -422,16 +423,30 @@ pub fn window(node: &Value, now: NaiveDateTime) -> Result<(Moment, Moment)> {
         }
         _ => {}
     }
-    if n.fract() != 0.0 {
+    if !n.is_finite() || n.fract() != 0.0 {
         return Err(Error::type_error("integer argument expected, got float"));
     }
-    let months = n as i64 * if unit == "years" { 12 } else { 1 };
-    let absolute = i64::from(today.year()) * 12 + i64::from(today.month()) - 1 - months;
+    if n > 1.0e12 {
+        let min = NaiveDate::from_ymd_opt(1, 1, 1).ok_or_else(|| Error::value("date.min"))?;
+        return both(min, today);
+    }
+    if n < -1.0e12 {
+        return Err(Error::overflow("date value out of range"));
+    }
+    let months = (n as i64)
+        .checked_mul(if unit == "years" { 12 } else { 1 })
+        .ok_or_else(|| Error::overflow("date value out of range"))?;
+    let absolute = (i64::from(today.year()) * 12 + i64::from(today.month()) - 1)
+        .checked_sub(months)
+        .ok_or_else(|| Error::overflow("date value out of range"))?;
     let year = absolute.div_euclid(12);
     let month = absolute.rem_euclid(12) + 1;
     if year < 1 {
         let min = NaiveDate::from_ymd_opt(1, 1, 1).ok_or_else(|| Error::value("date.min"))?;
         return both(min, today);
+    }
+    if year > 9999 {
+        return Err(Error::value("year is out of range"));
     }
     let year = year as i32;
     let month = month as u32;
@@ -441,7 +456,10 @@ pub fn window(node: &Value, now: NaiveDateTime) -> Result<(Moment, Moment)> {
 }
 
 fn last_day(year: i32, month: u32) -> u32 {
-    let (ny, nm) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let Some(ny) = (if month == 12 { year.checked_add(1) } else { Some(year) }) else {
+        return 31;
+    };
+    let nm = if month == 12 { 1 } else { month + 1 };
     NaiveDate::from_ymd_opt(ny, nm, 1).and_then(|d| d.pred_opt()).map_or(28, |d| d.day())
 }
 
@@ -449,15 +467,35 @@ fn word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn has_word(haystack: &[char], word: &[char]) -> bool {
+fn has_word(haystack: &str, word: &str) -> bool {
     if word.is_empty() || haystack.len() < word.len() {
         return false;
     }
-    (0..=haystack.len() - word.len()).any(|i| {
-        haystack[i..i + word.len()] == *word
-            && (i == 0 || !word_char(haystack[i - 1]))
-            && haystack.get(i + word.len()).is_none_or(|c| !word_char(*c))
-    })
+    let starts_word = word.chars().next().is_some_and(word_char);
+    let mut pos = 0;
+    while pos + word.len() <= haystack.len() {
+        let Some(rel) = haystack[pos..].find(word) else {
+            return false;
+        };
+        let idx = pos + rel;
+        let before = haystack[..idx].chars().next_back();
+        let after = haystack[idx + word.len()..].chars().next();
+        if !before.is_some_and(word_char) && !after.is_some_and(word_char) {
+            return true;
+        }
+        let step = haystack[idx..].chars().next().map_or(1, char::len_utf8);
+        pos = idx + step;
+        if starts_word {
+            // Next match of a word-char-starting needle cannot begin immediately after a word char.
+            while let Some(c) = haystack[pos..].chars().next() {
+                if !word_char(c) {
+                    break;
+                }
+                pos += c.len_utf8();
+            }
+        }
+    }
+    false
 }
 
 fn contains(haystack: &str, needle: &str) -> bool {
@@ -496,7 +534,12 @@ fn require_object(node: &Value) -> Result<()> {
     }
 }
 
-fn test(rule: &Value, cx: &Context) -> Result<bool> {
+const MAX_RULE_DEPTH: usize = 64;
+
+fn test(rule: &Value, cx: &Context, depth: usize) -> Result<bool> {
+    if depth > MAX_RULE_DEPTH {
+        return Err(Error::data("검색 조건의 중첩이 지원 범위를 넘었습니다."));
+    }
     require_object(rule)?;
     if let Some(children) = rule.get("children").filter(|_| rule.get("combine").is_some()) {
         let combine = rule.get("combine").and_then(Value::as_str).unwrap_or("");
@@ -510,7 +553,7 @@ fn test(rule: &Value, cx: &Context) -> Result<bool> {
         match combine {
             "union" => {
                 for c in list {
-                    if test(c, cx)? {
+                    if test(c, cx, depth + 1)? {
                         return Ok(true);
                     }
                 }
@@ -518,7 +561,7 @@ fn test(rule: &Value, cx: &Context) -> Result<bool> {
             }
             "exclude" => {
                 for c in list {
-                    if test(c, cx)? {
+                    if test(c, cx, depth + 1)? {
                         return Ok(false);
                     }
                 }
@@ -526,7 +569,7 @@ fn test(rule: &Value, cx: &Context) -> Result<bool> {
             }
             _ => {
                 for c in list {
-                    if !test(c, cx)? {
+                    if !test(c, cx, depth + 1)? {
                         return Ok(false);
                     }
                 }
@@ -582,22 +625,24 @@ fn test(rule: &Value, cx: &Context) -> Result<bool> {
         if op == "endsWith" {
             return Ok(actual.ends_with(&value));
         }
-        let words: Vec<&str> = value.split(|c: char| is_space(c) || c == ',').filter(|w| !w.is_empty()).collect();
+        let mut seen = HashSet::new();
+        let words: Vec<&str> = value
+            .split(|c: char| is_space(c) || c == ',')
+            .filter(|w| !w.is_empty() && seen.insert(*w))
+            .collect();
         if words.is_empty() {
             return Ok(false);
         }
         if op == "words" {
-            let hay: Vec<char> = actual.chars().collect();
-            return Ok(words.iter().all(|w| has_word(&hay, &w.chars().collect::<Vec<_>>())));
+            return Ok(words.iter().all(|w| has_word(&actual, w)));
         }
-        let hits: Vec<bool> = words.iter().map(|w| contains(&actual, w)).collect();
         if op == "all" {
-            return Ok(hits.iter().all(|h| *h));
+            return Ok(words.iter().all(|w| contains(&actual, w)));
         }
         if op == "noneOf" {
-            return Ok(!hits.iter().any(|h| *h));
+            return Ok(!words.iter().any(|w| contains(&actual, w)));
         }
-        return Ok(hits.iter().any(|h| *h));
+        return Ok(words.iter().any(|w| contains(&actual, w)));
     }
     if let Some(key) = date_field(field) {
         let Some(actual) = lookup(&cx.values, key).and_then(|v| parse_date_in(v, cx.zone)) else {
@@ -740,7 +785,7 @@ pub fn evaluate_in(
     values.insert("edited".into(), info.get("_last_edit_time").cloned().unwrap_or(Value::Null));
     values.insert("copyname".into(), info.get("_copy_name").cloned().unwrap_or_else(|| Value::String(String::new())));
     let cx = Context { zone, values, info, now, path };
-    test(node, &cx)
+    test(node, &cx, 0)
 }
 
 /// `node['children']` as the oracle iterates it: a list gives its items; a string or a dict gives strings (not
@@ -761,12 +806,19 @@ fn iterate_children(node: &Value) -> Result<Vec<Value>> {
 /// Port of `smart_rules.sql_condition`: native SQL for the rules the catalog can answer (star, flag, colour
 /// label), with its parameters; `None` when any part cannot be expressed (a compound rule is never weakened).
 pub fn sql_condition(node: &Value) -> Result<Option<(String, Vec<Value>)>> {
+    sql_condition_depth(node, 0)
+}
+
+fn sql_condition_depth(node: &Value, depth: usize) -> Result<Option<(String, Vec<Value>)>> {
+    if depth > MAX_RULE_DEPTH {
+        return Err(Error::data("검색 조건의 중첩이 지원 범위를 넘었습니다."));
+    }
     require_object(node)?;
     if let Some(combine) = node.get("combine") {
         let children = iterate_children(node)?;
         let mut parts = Vec::new();
         for c in &children {
-            parts.push(sql_condition(c)?);
+            parts.push(sql_condition_depth(c, depth + 1)?);
         }
         if parts.iter().any(Option::is_none) {
             return Ok(None);
@@ -811,11 +863,18 @@ pub fn sql_condition(node: &Value) -> Result<Option<(String, Vec<Value>)>> {
 /// Port of `smart_rules.time_dependent`: whether a rule tree contains a relative date rule (its result changes
 /// with the clock). Accepts the stored `{KEY: rules}` form, `children` and the older `any`/`all` lists.
 pub fn time_dependent(rules: &Value) -> Result<bool> {
+    time_dependent_depth(rules, 0)
+}
+
+fn time_dependent_depth(rules: &Value, depth: usize) -> Result<bool> {
+    if depth > MAX_RULE_DEPTH {
+        return Err(Error::data("검색 조건의 중첩이 지원 범위를 넘었습니다."));
+    }
     let Value::Object(map) = rules else {
         return Ok(false);
     };
     if let Some(inner) = map.get(KEY) {
-        return time_dependent(inner);
+        return time_dependent_depth(inner, depth + 1);
     }
     if let Some(criteria) = map.get("criteria") {
         if matches!(criteria, Value::Array(_) | Value::Object(_)) {
@@ -841,7 +900,7 @@ pub fn time_dependent(rules: &Value) -> Result<bool> {
             None => {}
             Some(Value::Array(list)) => {
                 for child in list {
-                    if time_dependent(child)? {
+                    if time_dependent_depth(child, depth + 1)? {
                         return Ok(true);
                     }
                 }
@@ -861,6 +920,13 @@ pub fn time_dependent(rules: &Value) -> Result<bool> {
 
 /// Port of `smart_rules.describe(node, indent=0)`: a short indented description of a rule tree.
 pub fn describe(node: &Value, indent: usize) -> Result<String> {
+    describe_depth(node, indent, 0)
+}
+
+fn describe_depth(node: &Value, indent: usize, depth: usize) -> Result<String> {
+    if depth > MAX_RULE_DEPTH || indent > 1024 {
+        return Err(Error::data("검색 조건의 중첩이 지원 범위를 넘었습니다."));
+    }
     require_object(node)?;
     let pad = " ".repeat(indent);
     if let Some(combine) = node.get("combine") {
@@ -871,7 +937,7 @@ pub fn describe(node: &Value, indent: usize) -> Result<String> {
             _ => return Err(Error::key_repr(json_repr(combine))),
         };
         let children = iterate_children(node)?;
-        let lines: Result<Vec<String>> = children.iter().map(|c| describe(c, indent + 2)).collect();
+        let lines: Result<Vec<String>> = children.iter().map(|c| describe_depth(c, indent + 2, depth + 1)).collect();
         return Ok(format!("{pad}{title}\n{}", lines?.join("\n")));
     }
     let criteria = node.get("criteria").ok_or_else(|| Error::key("criteria"))?;

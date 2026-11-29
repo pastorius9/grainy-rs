@@ -165,6 +165,13 @@ impl Value {
 
     /// Python `repr(value)`.
     pub fn py_repr(&self) -> String {
+        self.py_repr_depth(0)
+    }
+
+    fn py_repr_depth(&self, depth: usize) -> String {
+        if depth > 128 {
+            return "...".into();
+        }
         match self {
             Value::Null => "None".into(),
             Value::Bool(true) => "True".into(),
@@ -172,10 +179,16 @@ impl Value {
             Value::Int(number) => number.to_string(),
             Value::Float(number) => float_repr(*number),
             Value::Str(text) => str_repr(text),
-            Value::List(items) => format!("[{}]", items.iter().map(Value::py_repr).collect::<Vec<_>>().join(", ")),
+            Value::List(items) => {
+                format!("[{}]", items.iter().map(|v| v.py_repr_depth(depth + 1)).collect::<Vec<_>>().join(", "))
+            }
             Value::Object(object) => format!(
                 "{{{}}}",
-                object.iter().map(|(k, v)| format!("{}: {}", str_repr(k), v.py_repr())).collect::<Vec<_>>().join(", ")
+                object
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", str_repr(k), v.py_repr_depth(depth + 1)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         }
     }
@@ -362,6 +375,10 @@ fn write_string(out: &mut String, text: &str, ensure_ascii: bool) {
 }
 
 fn write_value(out: &mut String, value: &Value, indent: Option<usize>, ensure_ascii: bool, depth: usize) {
+    if depth > 128 {
+        out.push_str("null");
+        return;
+    }
     let newline = |out: &mut String, depth: usize| {
         if let Some(width) = indent {
             out.push('\n');

@@ -297,10 +297,16 @@ pub fn triple_weights(whites: &[[f64; 2]; 3], white: [f64; 3]) -> Result<[f64; 3
         *w = 1.0 / (distance + 1e-8);
     }
     let total: f64 = weights.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Err(bad("non-finite triple illuminant weights"));
+    }
     weights = weights.map(|w| w / total);
     weights = weights.map(|w| w * w * (3.0 - 2.0 * w));
     weights = weights.map(|w| ((w - 0.02) / 0.98).clamp(0.0, 1.0));
     let total: f64 = weights.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return Err(bad("non-finite triple illuminant weights"));
+    }
     weights = weights.map(|w| w / total);
     weights[2] = (1.0 - weights[0] - weights[1]).max(0.0);
     Ok(weights)

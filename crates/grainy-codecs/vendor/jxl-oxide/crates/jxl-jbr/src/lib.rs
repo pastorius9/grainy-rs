@@ -24,10 +24,45 @@ const HEADER_ICC: &[u8] = b"ICC_PROFILE\0";
 const HEADER_EXIF: &[u8] = b"Exif\0\0";
 const HEADER_XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 
+const MAX_JBRD_BYTES: usize = 32 * 1024 * 1024;
+
+struct BoundedVec {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedVec {
+    fn new(limit: usize) -> Self {
+        Self { buf: Vec::new(), limit }
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.buf
+    }
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+}
+
+impl Write for BoundedVec {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().checked_add(buf.len()).is_none_or(|n| n > self.limit) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "jbrd box exceeds decompressed size limit",
+            ));
+        }
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// JPEG bitstream reconstruction data.
 pub struct JpegBitstreamData {
     header: Box<JpegBitstreamHeader>,
-    data_stream: Box<DecompressorWriter<Vec<u8>>>,
+    data_stream: Box<DecompressorWriter<BoundedVec>>,
 }
 
 impl std::fmt::Debug for JpegBitstreamData {
@@ -54,7 +89,7 @@ impl JpegBitstreamData {
 
         let bytes_read = bitstream.num_read_bits() / 8;
         let compressed_data = &data[bytes_read..];
-        let mut data_stream = Box::new(DecompressorWriter::new(Vec::new(), 4096));
+        let mut data_stream = Box::new(DecompressorWriter::new(BoundedVec::new(MAX_JBRD_BYTES), 4096));
         data_stream.write_all(compressed_data).map_err(Error::Brotli)?;
 
         Ok(Some(Self { header, data_stream }))
@@ -94,7 +129,7 @@ impl JpegBitstreamData {
         pool: &jxl_threadpool::JxlThreadPool,
     ) -> Result<JpegBitstreamReconstructor<'jbrd, 'frame, 'meta>> {
         let Self { ref header, ref data_stream } = *self;
-        JpegBitstreamReconstructor::new(header, data_stream.get_ref(), frame, icc_profile, exif, xmp, pool)
+        JpegBitstreamReconstructor::new(header, data_stream.get_ref().as_slice(), frame, icc_profile, exif, xmp, pool)
     }
 
     pub fn header(&self) -> &JpegBitstreamHeader {

@@ -19,10 +19,13 @@ pub(crate) fn migrate(c: &Catalog) -> Result<()> {
     if !browser && !c.directory.join("backups/before-browser-v3.sqlite").exists() && c.count_photos()? > 0 {
         c.backup(c.directory.join("backups/before-browser-v3.sqlite"))?;
     }
-    c.db.execute_batch(include_str!("../assets/catalog._migrate_browser.sql"))?;
-    if !browser {
-        c.db.execute("INSERT OR IGNORE INTO browser_dirty SELECT id FROM photos", [])?;
-    }
+    c.transaction(|| {
+        c.db.execute_batch(include_str!("../assets/catalog._migrate_browser.sql"))?;
+        if !browser {
+            c.db.execute("INSERT OR IGNORE INTO browser_dirty SELECT id FROM photos", [])?;
+        }
+        Ok(())
+    })?;
     c.db.execute_batch(include_str!("../assets/preview_store.migrate.sql"))?;
     if !exists(c, "profile_assets")?
         && !c.directory.join("backups/before-profile-assets-v1.sqlite").exists()
@@ -34,13 +37,16 @@ pub(crate) fn migrate(c: &Catalog) -> Result<()> {
     c.db.execute_batch(include_str!("../assets/dust_store.migrate.sql"))?;
     let mut roots = c.folder_roots()?;
     if roots.is_empty() {
-        for p in c.photos()? {
-            let parent = c.platform.parent(crate::string(&p["path"])?);
-            if !roots.iter().any(|r| c.platform.contains_folder(r, &parent)) {
-                c.db.execute("INSERT OR IGNORE INTO folder_roots VALUES(?)", [&parent])?;
-                roots.push(parent);
+        c.transaction(|| {
+            for p in c.photos()? {
+                let parent = c.platform.parent(crate::string(&p["path"])?);
+                if !roots.iter().any(|r| c.platform.contains_folder(r, &parent)) {
+                    c.db.execute("INSERT OR IGNORE INTO folder_roots VALUES(?)", [&parent])?;
+                    roots.push(parent);
+                }
             }
-        }
+            Ok(())
+        })?;
     }
     Ok(())
 }

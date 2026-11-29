@@ -264,6 +264,14 @@ struct Scanner<'a> {
 impl Scanner<'_> {
     /// `os.walk(root, followlinks=False)` top-down, one folder then its sub-folders in order.
     fn walk(&mut self, folder: &Path) -> Result<Walk, String> {
+        self.walk_depth(folder, 0)
+    }
+
+    fn walk_depth(&mut self, folder: &Path, depth: usize) -> Result<Walk, String> {
+        const MAX_SCAN_DEPTH: usize = 64;
+        if depth > MAX_SCAN_DEPTH {
+            return Ok(Walk::Go);
+        }
         let (dirs, mut files) = list(folder, &mut self.errors);
         let dirs: Vec<String> = dirs.into_iter().filter(|n| !is_link(&folder.join(n))).collect();
         if (self.cancel)() {
@@ -298,7 +306,7 @@ impl Scanner<'_> {
             return Ok(Walk::Stop);
         }
         for name in dirs {
-            if let Walk::Stop = self.walk(&folder.join(name))? {
+            if let Walk::Stop = self.walk_depth(&folder.join(name), depth + 1)? {
                 return Ok(Walk::Stop);
             }
         }
@@ -332,7 +340,13 @@ impl Scanner<'_> {
             if stat.len() > dcp::MAX_PROFILE_BYTES as u64 {
                 return Err("DCP가 4MB를 초과합니다.".to_owned());
             }
-            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            use std::io::Read;
+            let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let mut data = Vec::new();
+            file.take(dcp::MAX_PROFILE_BYTES as u64 + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+            if data.len() > dcp::MAX_PROFILE_BYTES {
+                return Err("DCP가 4MB를 초과합니다.".to_owned());
+            }
             summary.sha256 = grainy_library::fsops::file_digest(path).map_err(|e| e.to_string())?;
             let tags = dcp::read_tags(&data, Some(&IDENTITY)).map_err(|e| e.to_string())?;
             summary.name = tags.get(&50936).map(tag_text).unwrap_or(stem.clone());

@@ -4,7 +4,7 @@
 //! XML uses `roxmltree` (MIT/Apache-2.0), a small pure-Rust parser. Like the oracle, a document that declares a
 //! `DOCTYPE` or `ENTITY` is refused before parsing.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use grainy_core::{normalized, Settings};
@@ -180,10 +180,13 @@ pub fn curve(value: &Lua) -> Result<Vec<[f64; 2]>> {
     };
     let points: Vec<Pair> = match list.first() {
         Some(Lua::Str(_)) => {
-            let mut out = Vec::new();
+            if !(2..=256).contains(&list.len()) {
+                return Err(Error::value("커브 점의 수가 올바르지 않습니다."));
+            }
+            let mut out = Vec::with_capacity(list.len());
             for v in &list {
                 match v {
-                    Lua::Str(s) => out.push(Pair::Items(s.split(',').map(|p| Lua::Str(p.to_owned())).collect())),
+                    Lua::Str(s) => out.push(Pair::Items(s.split(',').take(3).map(|p| Lua::Str(p.to_owned())).collect())),
                     other => {
                         return Err(Error::attribute(format!(
                             "'{}' object has no attribute 'split'",
@@ -195,12 +198,15 @@ pub fn curve(value: &Lua) -> Result<Vec<[f64; 2]>> {
             out
         }
         Some(Lua::Table(_)) | Some(Lua::List(_)) => {
-            let mut out = Vec::new();
+            if !(2..=256).contains(&list.len()) {
+                return Err(Error::value("커브 점의 수가 올바르지 않습니다."));
+            }
+            let mut out = Vec::with_capacity(list.len());
             for v in &list {
                 out.push(match v {
                     Lua::Table(_) => Pair::Items(sequence(v)?),
-                    Lua::List(l) => Pair::Items(l.clone()),
-                    Lua::Str(s) => Pair::Text(s.chars().collect()),
+                    Lua::List(l) => Pair::Items(l.iter().take(3).cloned().collect()),
+                    Lua::Str(s) => Pair::Text(s.chars().take(3).collect()),
                     other => Pair::Other(other.type_name().to_owned()),
                 });
             }
@@ -209,6 +215,9 @@ pub fn curve(value: &Lua) -> Result<Vec<[f64; 2]>> {
         _ => {
             if list.len() % 2 == 1 {
                 return Err(Error::value("커브 좌표가 짝을 이루지 않습니다."));
+            }
+            if !(4..=512).contains(&list.len()) {
+                return Err(Error::value("커브 점의 수가 올바르지 않습니다."));
             }
             list.chunks(2).map(|c| Pair::Items(c.to_vec())).collect()
         }
@@ -290,27 +299,26 @@ fn decode_xmp(data: &[u8]) -> Result<String> {
 
 fn has_doctype(text: &str) -> bool {
     // re.search(r'<!\s*(DOCTYPE|ENTITY)\b', text, re.I)
-    let chars: Vec<char> = text.chars().collect();
+    let bytes = text.as_bytes();
     let mut i = 0;
-    while i + 1 < chars.len() {
-        if chars[i] == '<' && chars[i + 1] == '!' {
-            let mut j = i + 2;
-            while j < chars.len() && crate::pyutil::is_space(chars[j]) {
-                j += 1;
-            }
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'!' {
+            let after_bang = text[i + 2..].trim_start_matches(crate::pyutil::is_space);
             for word in ["DOCTYPE", "ENTITY"] {
-                let w: Vec<char> = word.chars().collect();
-                if j + w.len() <= chars.len()
-                    && chars[j..j + w.len()].iter().zip(&w).all(|(a, b)| a.to_ascii_uppercase() == *b)
+                if after_bang.len() >= word.len()
+                    && after_bang.is_char_boundary(word.len())
+                    && after_bang[..word.len()].eq_ignore_ascii_case(word)
                 {
-                    let after = chars.get(j + w.len());
-                    if !after.is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                    let next = after_bang[word.len()..].chars().next();
+                    if !next.is_some_and(|c| c.is_alphanumeric() || c == '_') {
                         return true;
                     }
                 }
             }
+            i += 2;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     false
 }
@@ -365,7 +373,12 @@ fn escape(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-fn serialize(node: roxmltree::Node, out: &mut String) {
+const MAX_XML_DEPTH: usize = 64;
+
+fn serialize(node: roxmltree::Node, out: &mut String, depth: usize) -> Result<()> {
+    if depth > MAX_XML_DEPTH {
+        return Err(Error::data("XMP 문서의 중첩이 지원 범위를 넘었습니다."));
+    }
     // A stable text for the element and its tail, like `ET.tostring(child)`; used to tell different complex
     // values apart (the namespace prefixes are not ElementTree's `ns0` naming).
     let name = node.tag_name();
@@ -376,17 +389,27 @@ fn serialize(node: roxmltree::Node, out: &mut String) {
     out.push_str(name.name());
     for a in node.attributes() {
         out.push_str(&format!(" {{{}}}{}=\"{}\"", a.namespace().unwrap_or(""), a.name(), escape(a.value())));
+        if out.len() > LIMIT {
+            return Err(Error::data("XMP 파일이 지원 크기를 넘었습니다."));
+        }
     }
     out.push('>');
     for c in node.children() {
         if c.is_element() {
-            serialize(c, out);
+            serialize(c, out, depth + 1)?;
         } else if c.is_text() {
             out.push_str(&escape(c.text().unwrap_or("")));
+        }
+        if out.len() > LIMIT {
+            return Err(Error::data("XMP 파일이 지원 크기를 넘었습니다."));
         }
     }
     out.push_str("</>");
     out.push_str(&escape(&tail_text(node)));
+    if out.len() > LIMIT {
+        return Err(Error::data("XMP 파일이 지원 크기를 넘었습니다."));
+    }
+    Ok(())
 }
 
 fn in_ns(node: roxmltree::Node, namespace: &str, name: Option<&str>) -> bool {
@@ -429,7 +452,7 @@ pub fn from_xmp_bytes(data: &[u8]) -> Result<Lua> {
                 put(key, Lua::List(items))?;
             } else if child.children().any(|c| c.is_element()) || child.attributes().count() > 0 {
                 let mut xml = String::new();
-                serialize(child, &mut xml);
+                serialize(child, &mut xml, 0)?;
                 put(key, Lua::table_of(vec![("xml", Lua::Str(xml))]))?;
             } else {
                 put(key, Lua::Str(child_text(child)))?;
@@ -533,10 +556,21 @@ struct Run<'a> {
     settings: Map<String, Value>,
     mapped: Vec<String>,
     omitted: Omitted,
+    omitted_index: HashMap<String, usize>,
     used: BTreeSet<String>,
 }
 
 impl Run<'_> {
+    fn omit(&mut self, key: &str, reason: &str) {
+        if let Some(&idx) = self.omitted_index.get(key) {
+            self.omitted.0[idx].1 = reason.to_owned();
+        } else {
+            let idx = self.omitted.0.len();
+            self.omitted.0.push((key.to_owned(), reason.to_owned()));
+            self.omitted_index.insert(key.to_owned(), idx);
+        }
+    }
+
     /// The oracle's inner `apply`: runs `action` on the value of `key` when present; the exceptions it catches
     /// (`ValueError`, `TypeError`, `KeyError`, `IndexError`) become an omitted entry, anything else propagates.
     fn apply(&mut self, key: &str, action: impl FnOnce(&mut Map<String, Value>, &Lua) -> Result<()>) -> Result<()> {
@@ -556,7 +590,7 @@ impl Run<'_> {
                         | crate::error::ErrorKind::Index
                 ) =>
             {
-                self.omitted.set(key, &e.message)
+                self.omit(key, &e.message)
             }
             Err(e) => return Err(e),
         }
@@ -598,8 +632,14 @@ pub fn convert(
     };
     let empty = Map::new();
     let settings = normalized(base.unwrap_or(&empty)).0;
-    let mut run =
-        Run { values: table, settings, mapped: Vec::new(), omitted: Omitted::default(), used: BTreeSet::new() };
+    let mut run = Run {
+        values: table,
+        settings,
+        mapped: Vec::new(),
+        omitted: Omitted::default(),
+        omitted_index: HashMap::new(),
+        used: BTreeSet::new(),
+    };
     if let Some(applied) = table.get_str("AlreadyApplied") {
         run.used.insert("AlreadyApplied".into());
         if boolean(applied)? {
@@ -722,7 +762,7 @@ pub fn convert(
             Ok((temperature, tint))
         })();
         match outcome {
-            Err(e) if e.is_value_error() => run.omitted.set("WhiteBalance", &e.message),
+            Err(e) if e.is_value_error() => run.omit("WhiteBalance", &e.message),
             Err(e) => return Err(e),
             Ok((temperature, tint)) => {
                 run.settings.insert("raw_mode".into(), Value::String("custom".into()));
@@ -782,7 +822,7 @@ pub fn convert(
                     crate::error::ErrorKind::Value | crate::error::ErrorKind::Data | crate::error::ErrorKind::Key
                 ) =>
             {
-                run.omitted.set("HasCrop", &e.message)
+                run.omit("HasCrop", &e.message)
             }
             Err(e) => return Err(e),
         }
@@ -790,7 +830,7 @@ pub fn convert(
     for key in table.keys() {
         if let Key::Str(key) = key {
             if !run.used.contains(key) && !INFORMATION.contains(&key.as_str()) {
-                run.omitted.set(key, UNSUPPORTED);
+                run.omit(key, UNSUPPORTED);
             }
         }
     }

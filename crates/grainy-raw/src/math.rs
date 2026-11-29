@@ -75,7 +75,13 @@ pub(crate) fn valid_matrix(a: Mat, bounded: bool) -> Result<Mat> {
     let norms: [f64; 3] = std::array::from_fn(|j| (0..3).map(|i| b[i][j] * b[i][j]).sum::<f64>().sqrt());
     let min = norms.iter().copied().fold(f64::INFINITY, f64::min);
     let max = norms.iter().copied().fold(0., f64::max);
-    if min == 0. || max / min > 1e6 {
+    if norms.iter().any(|v| !v.is_finite())
+        || !min.is_finite()
+        || !max.is_finite()
+        || min == 0.
+        || !(max / min).is_finite()
+        || max / min > 1e6
+    {
         return Err(invalid("ill-conditioned camera matrix"));
     }
     Ok(a)

@@ -36,6 +36,52 @@ pub fn capture_time(path: &str, metadata: Option<&Map<String, Value>>) -> Result
     Ok(grainy_core::local_time::wall_time_of(modified))
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn is_safe_generated_name(name: &str, reject_leading_space_or_dot: bool) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.chars().any(|c| "\\/:*?\"<>|".contains(c) || c.is_control()) {
+        return false;
+    }
+    if reject_leading_space_or_dot {
+        if name.trim_matches([' ', '.']) != name {
+            return false;
+        }
+    } else if name.ends_with([' ', '.']) {
+        return false;
+    }
+    !is_windows_reserved_name(name)
+}
+
 /// Port of `import_copy.check_template`: `ValueError` unless the name template uses only known fields and gives
 /// a valid file name.
 pub fn check_template(template: &str) -> Result<()> {
@@ -54,8 +100,7 @@ pub fn check_template(template: &str) -> Result<()> {
             ("camera", Arg::Str("Camera".into())),
         ],
     )?;
-    let bad = name.chars().any(|c| "\\/:*?\"<>|".contains(c));
-    if bad || name.trim_matches([' ', '.']) != name || name.is_empty() {
+    if !is_safe_generated_name(&name, true) {
         return Err(Error::value(tr("이름 규칙이 올바른 파일 이름을 만들지 않습니다.")));
     }
     Ok(())
@@ -144,7 +189,7 @@ pub fn plan(
             Some(v) if grainy_core::settings::truthy(v) => pyformat::py_str(v),
             _ => "camera".to_owned(),
         };
-        let camera: String = camera_text.chars().filter(|c| !"\\/:*?\"<>|".contains(*c)).collect();
+        let camera: String = camera_text.chars().filter(|c| !"\\/:*?\"<>|".contains(*c) && !c.is_control()).collect();
         let camera = camera.trim().to_owned();
         let camera = if camera.is_empty() { "camera".to_owned() } else { camera };
         let stem = stem_suffix(&name(platform, source)).0;
@@ -158,6 +203,9 @@ pub fn plan(
                 ("camera", Arg::Str(camera)),
             ],
         )?;
+        if !is_safe_generated_name(&file_name, false) {
+            return Err(Error::value(tr("이름 규칙이 올바른 파일 이름을 만들지 않습니다.")));
+        }
         let day = format!("{:04}-{:02}-{:02}", when.year(), when.month(), when.day());
         let folder = match subfolders {
             "none" => String::new(),
@@ -182,11 +230,11 @@ pub fn digest(path: &Path) -> io::Result<[u8; 32]> {
 /// Port of `import_copy._free`: `path`, or `path` with `-1`, `-2`, ... when it exists (never overwrite).
 pub fn free_name(platform: Platform, path: &str) -> String {
     let mut candidate = norm_str(platform, path);
-    let mut n = 1;
+    let mut n: u64 = 1;
     let (stem, suffix) = stem_suffix(&name(platform, path));
-    while Path::new(&candidate).exists() {
+    while fs::symlink_metadata(&candidate).is_ok() {
         candidate = with_name(platform, path, &format!("{stem}-{n}{suffix}"));
-        n += 1;
+        n = n.saturating_add(1);
     }
     candidate
 }
@@ -200,7 +248,9 @@ pub fn copy_verified(platform: Platform, source: &str, target: &str) -> Result<S
         let candidate = free_name(platform, target);
         match copy_new_verified(Path::new(source), Path::new(&candidate)) {
             Ok(()) => return Ok(candidate),
-            Err(Error::Os { kind: io::ErrorKind::AlreadyExists, .. }) if Path::new(&candidate).is_file() => continue,
+            Err(Error::Os { kind: io::ErrorKind::AlreadyExists, .. }) if fs::symlink_metadata(&candidate).is_ok() => {
+                continue
+            }
             Err(error) => return Err(error),
         }
     }

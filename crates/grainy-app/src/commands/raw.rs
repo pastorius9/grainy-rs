@@ -322,10 +322,19 @@ fn matrix_chosen(cx: &mut AppContext, file: PathBuf) {
     if cx.doc.current().is_none() {
         return;
     }
-    let read = std::fs::read(&file).map_err(|e| e.to_string()).and_then(|bytes| {
-        let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
-        camera_matrix_from(&text)
-    });
+    let read = std::fs::File::open(&file)
+        .map_err(|e| e.to_string())
+        .and_then(|f| {
+            use std::io::Read;
+            const MAX_MATRIX_BYTES: usize = 16 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            f.take(MAX_MATRIX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            if bytes.len() > MAX_MATRIX_BYTES {
+                return Err("프로파일 파일이 지원 크기(16MB)를 넘었습니다.".into());
+            }
+            let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            camera_matrix_from(&text)
+        });
     match read {
         Ok(matrix) => {
             let edit = cx.doc.edit_mut();

@@ -339,12 +339,24 @@ impl AskAi {
         self.profiles.iter().position(|p| p.key == key)
     }
 
+    fn cap_transcript(&mut self) {
+        const MAX_TRANSCRIPT_BYTES: usize = 256 * 1024;
+        if self.transcript.len() > MAX_TRANSCRIPT_BYTES {
+            let mut cut = self.transcript.len() - MAX_TRANSCRIPT_BYTES;
+            while cut < self.transcript.len() && !self.transcript.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.transcript.drain(..cut);
+        }
+    }
+
     /// `QPlainTextEdit.appendPlainText`: a new paragraph.
     fn append(&mut self, text: &str) {
         if !self.transcript.is_empty() {
             self.transcript.push('\n');
         }
         self.transcript.push_str(text);
+        self.cap_transcript();
     }
 
     /// Port of `detect_program(index)`.
@@ -440,7 +452,8 @@ impl AskAi {
 
     /// The install was confirmed: the installer starts in its own console (`installs.start`).
     pub fn install_confirmed(&mut self, index: usize, installer: &Installer, settings_folder: &Path) {
-        let key = self.profiles[index].key;
+        let Some(profile) = self.profiles.get(index) else { return };
+        let key = profile.key;
         let sys = self.sys.clone();
         self.login_help = Some(match self.installs.start(key, installer, settings_folder, sys.as_ref()) {
             Err(_) => tr("설치 창을 열지 못했습니다. 공식 안내에서 설치 방법을 확인해 주세요."),
@@ -501,7 +514,7 @@ impl AskAi {
         let send = !running
             && self.program.is_some()
             && link.enabled()
-            && self.program.is_some_and(|i| self.executables[i].is_some())
+            && self.program.is_some_and(|i| self.executables.get(i).is_some_and(Option::is_some))
             && key.is_none_or(|k| !self.installs.sessions.contains_key(k))
             && matches!(link.preferences().values.get("ai_notice_seen"), Some(v) if json_truthy(v));
         let connection = if !link.enabled() {
@@ -568,7 +581,7 @@ impl AskAi {
             return;
         }
         let Some(index) = self.program else { return };
-        let profile = self.profiles[index];
+        let Some(&profile) = self.profiles.get(index) else { return };
         let mut sent = prompt.clone();
         if !self.history.is_empty() && !profile.persistent {
             let mut recent = self.history.clone();
@@ -591,7 +604,7 @@ impl AskAi {
         let workspace = settings_folder.join("ai-workspace").join(profile.key).join(&self.run_key);
         self.workspaces.insert(workspace.clone());
         let request = Request {
-            executable: self.executables[index].clone().unwrap_or_default(),
+            executable: self.executables.get(index).cloned().flatten().unwrap_or_default(),
             workspace,
             server,
             prompt: sent,
@@ -628,6 +641,7 @@ impl AskAi {
                 let skip = joined.chars().count().saturating_sub(8000);
                 self.turn_text = joined.chars().skip(skip).collect();
                 self.transcript.push_str(&event.text);
+                self.cap_transcript();
             }
             "tool" => {
                 let text = match event.count {
@@ -637,8 +651,7 @@ impl AskAi {
                 self.append(&format!("\n{text}\n"));
             }
             "auth_error" => {
-                if let Some(index) = self.program {
-                    let profile = self.profiles[index];
+                if let Some(&profile) = self.program.and_then(|index| self.profiles.get(index)) {
                     self.auth_needed.insert(profile.key.into());
                     self.append(&tr_with(
                         "로그인이 필요합니다. '로그인…'을 눌러 {0}에 다시 로그인하세요.",

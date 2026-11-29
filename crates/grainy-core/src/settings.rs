@@ -162,6 +162,9 @@ impl Settings {
 /// Port of `processing.kelvin_rgb`: relative RGB of a Planckian-locus approximation at `kelvin`
 /// (float64 maths, float32 result, never below 0.02).
 pub fn kelvin_rgb(kelvin: f64) -> [f32; 3] {
+    if !kelvin.is_finite() {
+        return [1.0, 1.0, 1.0];
+    }
     let t = kelvin.clamp(2000.0, 50000.0) / 100.0;
     let red = if t <= 66.0 { 255.0 } else { 329.698727446 * (t - 60.0).powf(-0.1332047592) };
     let green = if t <= 66.0 {
@@ -196,9 +199,15 @@ pub fn white_balance(s: &Settings) -> [f32; 3] {
             gain[c] *= reference[c] / target[c];
         }
         let green = gain[1];
+        if green == 0.0 || !green.is_finite() {
+            return [1.0, 1.0, 1.0];
+        }
         for value in &mut gain {
             *value /= green;
         }
+    }
+    if gain.iter().any(|v| !v.is_finite()) {
+        return [1.0, 1.0, 1.0];
     }
     gain
 }
@@ -208,7 +217,14 @@ pub fn tone_white(s: &Settings) -> f64 {
     let lift = (1.0 + 2.0 * s.f64("lens_vignette") / 100.0).max(1.0);
     let gain = white_balance(s);
     let largest = gain.iter().copied().fold(f32::MIN, f32::max);
-    2f64.powf(s.f64("exposure")) * f64::from(largest) * lift
+    let result = 2f64.powf(s.f64("exposure")) * f64::from(largest) * lift;
+    if result.is_finite() {
+        result
+    } else if result.is_sign_positive() && result.is_infinite() {
+        f64::MAX
+    } else {
+        1.0
+    }
 }
 
 /// Port of `engine.normalized`: stored settings completed with defaults, unknown keys dropped, and the process
@@ -289,6 +305,13 @@ pub fn effective(settings: &Settings) -> Settings {
 
 /// Python `==` on JSON values: 0, 0.0 and False are equal. That controls edit no-ops.
 pub fn equivalent(a: &Value, b: &Value) -> bool {
+    equivalent_depth(a, b, 0)
+}
+
+fn equivalent_depth(a: &Value, b: &Value, depth: usize) -> bool {
+    if depth > 128 {
+        return false;
+    }
     fn integer(v: &Value) -> Option<i128> {
         match v {
             Value::Bool(b) => Some(i128::from(*b)),
@@ -297,9 +320,11 @@ pub fn equivalent(a: &Value, b: &Value) -> bool {
         }
     }
     match (a, b) {
-        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equivalent(a, b)),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equivalent_depth(a, b, depth + 1))
+        }
         (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| equivalent(a, b)))
+            a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| equivalent_depth(a, b, depth + 1)))
         }
         (Value::Number(_) | Value::Bool(_), Value::Number(_) | Value::Bool(_)) => match (integer(a), integer(b)) {
             (Some(a), Some(b)) => a == b,
@@ -310,5 +335,32 @@ pub fn equivalent(a: &Value, b: &Value) -> bool {
             (None, None) => a.as_f64() == b.as_f64(),
         },
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extreme_white_balance_and_deep_equivalent_do_not_produce_nan_or_overflow() {
+        let mut s = defaults();
+        s.set("temperature", 1.0e9);
+        s.set("tint", 1.0e9);
+        s.set("kelvin_enabled", true);
+        s.set("kelvin", f64::NAN);
+        s.set("exposure", 1.0e6);
+        let gain = white_balance(&s);
+        assert!(gain.iter().all(|v| v.is_finite()));
+        assert!(tone_white(&s).is_finite());
+
+        let mut a = json!(1);
+        let mut b = json!(1);
+        for _ in 0..200 {
+            a = json!([a]);
+            b = json!([b]);
+        }
+        assert!(!equivalent(&a, &b));
     }
 }

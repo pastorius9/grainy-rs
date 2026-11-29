@@ -49,11 +49,14 @@ pub fn inside(frame: &Image) -> ArrayView3<'_, f32> {
 }
 
 fn rows_of(view: ArrayView3<'_, f32>) -> Array2<f32> {
-    let (h, w, _) = view.dim();
+    let (h, w, c) = view.dim();
     let mut out = Array2::zeros((h * w, 3));
+    if c == 0 {
+        return out;
+    }
     for (mut row, pixel) in out.outer_iter_mut().zip(view.lanes(Axis(2))) {
-        for c in 0..3 {
-            row[c] = pixel[c];
+        for ch in 0..3 {
+            row[ch] = pixel[ch.min(c - 1)];
         }
     }
     out
@@ -67,6 +70,9 @@ pub fn analyse(source: &Image) -> ([f64; 3], [f64; 3]) {
 /// Port of `negative.ends`: `analyse` for rows of pixels already inside the picture. The values are float32
 /// numbers returned as Python floats.
 pub fn ends(inner: ArrayView2<'_, f32>) -> ([f64; 3], [f64; 3]) {
+    if inner.nrows() == 0 || inner.ncols() < 3 {
+        return ([FLOOR * 10.0; 3], [FLOOR; 3]);
+    }
     let limit = (FLOOR * 20.0) as f32;
     let floor = FLOOR as f32;
     let all: Vec<[f32; 3]> = inner.outer_iter().map(|r| [r[0], r[1], r[2]]).collect();
@@ -125,7 +131,7 @@ fn geometry(a: &Image, s: &Settings) -> Result<Image> {
     {
         return Err(Error::Unsupported("negative measurement with lens, perspective or straighten geometry".into()));
     }
-    let turns = (-s.i64("rotation")).rem_euclid(4);
+    let turns = (4 - s.i64("rotation").rem_euclid(4)) % 4;
     let mut a = a.view();
     for _ in 0..turns {
         // np.rot90(a, 1): out[i, j] = a[j, w - 1 - i]
@@ -137,18 +143,24 @@ fn geometry(a: &Image, s: &Settings) -> Result<Image> {
     }
     let crop = s.value("crop");
     if truthy(crop) {
+        if a.dim().0 == 0 || a.dim().1 == 0 {
+            return Ok(a.to_owned());
+        }
         let c: Vec<f64> =
             crop.as_array().map(|l| l.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default();
-        if c.len() != 4 {
+        if c.len() != 4 || c.iter().any(|v| !v.is_finite()) {
             return Err(Error::Unsupported("crop must have four values".into()));
         }
-        let (h, w) = (a.dim().0 as f64, a.dim().1 as f64);
+        let (hi, wi) = (a.dim().0, a.dim().1);
+        let (h, w) = (hi as f64, wi as f64);
         let round = |v: f64| v.round_ties_even();
         let l = (w - 1.0).min(0f64.max(round(c[0] * w)));
         let t = (h - 1.0).min(0f64.max(round(c[1] * h)));
         let r = (l + 1.0).max(w.min(round(c[2] * w)));
         let b = (t + 1.0).max(h.min(round(c[3] * h)));
-        let view = a.slice(s![t as usize..b as usize, l as usize..r as usize, ..]);
+        let (ti, li) = ((t as usize).min(hi - 1), (l as usize).min(wi - 1));
+        let (bi, ri) = ((b as usize).clamp(ti + 1, hi), (r as usize).clamp(li + 1, wi));
+        let view = a.slice(s![ti..bi, li..ri, ..]);
         return Ok(view.to_owned());
     }
     Ok(a.to_owned())
@@ -187,7 +199,16 @@ pub fn converted_together(samples: &[Array2<f32>], settings: &[Settings]) -> Vec
     let mut all = Array2::zeros((total, 3));
     let mut at = 0;
     for part in samples {
-        all.slice_mut(s![at..at + part.nrows(), ..]).assign(&part.slice(s![.., ..3]));
+        let cols = part.ncols();
+        if cols >= 3 {
+            all.slice_mut(s![at..at + part.nrows(), ..]).assign(&part.slice(s![.., ..3]));
+        } else if cols > 0 {
+            for (mut dst, src) in all.slice_mut(s![at..at + part.nrows(), ..]).outer_iter_mut().zip(part.outer_iter()) {
+                for ch in 0..3 {
+                    dst[ch] = src[ch.min(cols - 1)];
+                }
+            }
+        }
         at += part.nrows();
     }
     let (base, peak) = ends(all.view());
@@ -205,16 +226,23 @@ pub fn placed(settings: &Settings, pixels: ArrayView2<'_, f32>, base: [f64; 3], 
     result.set("negative_base", base.to_vec());
     result.set("negative_peak", peak.to_vec());
     result.set("negative_density", 0.0);
+    let cols = pixels.ncols();
     let n = pixels.nrows();
     let mut light: Vec<f32> = Vec::with_capacity(n);
     let conversion = Conversion::of(&result);
-    for row in pixels.outer_iter() {
-        let p = [row[0], row[1], row[2]];
-        let v = conversion.as_ref().map_or(p, |c| c.pixel(p));
-        light.push(v[0] * 0.2126 + v[1] * 0.7152 + v[2] * 0.0722);
+    if cols > 0 {
+        for row in pixels.outer_iter() {
+            let p = [row[0], row[1.min(cols - 1)], row[2.min(cols - 1)]];
+            let v = conversion.as_ref().map_or(p, |c| c.pixel(p));
+            light.push(v[0] * 0.2126 + v[1] * 0.7152 + v[2] * 0.0722);
+        }
     }
-    let middle = f64::from(median_f32(&mut light));
-    let density = (MIDDLE / middle.max(1e-4)).log2().clamp(DENSITY_RANGE.0, DENSITY_RANGE.1);
+    let middle = if light.is_empty() { MIDDLE } else { f64::from(median_f32(&mut light)) };
+    let density = if middle.is_finite() {
+        (MIDDLE / middle.max(1e-4)).log2().clamp(DENSITY_RANGE.0, DENSITY_RANGE.1)
+    } else {
+        0.0
+    };
     result.set("negative_density", (density * 20.0).round_ties_even() / 20.0);
     let builtin = BUILTIN.iter().any(|&(exposure, blacks)| {
         number(settings.0.get("exposure")) == Some(exposure) && number(settings.0.get("blacks")) == Some(blacks)
@@ -228,11 +256,19 @@ pub fn placed(settings: &Settings, pixels: ArrayView2<'_, f32>, base: [f64; 3], 
 
 /// Port of `negative.base_from`: the clear-film value from pixels the user pointed at.
 pub fn base_from(sample: &Image) -> [f64; 3] {
-    let (h, w, _) = sample.dim();
-    [0, 1, 2].map(|c| {
+    let (h, w, c) = sample.dim();
+    if h == 0 || w == 0 || c == 0 {
+        return [FLOOR * 10.0; 3];
+    }
+    [0, 1, 2].map(|ch| {
         let mut column: Vec<f32> = Vec::with_capacity(h * w);
-        column.extend(sample.slice(s![.., .., c]).iter().copied());
-        f64::from(median_f32(&mut column).max((FLOOR * 10.0) as f32))
+        column.extend(sample.slice(s![.., .., ch.min(c - 1)]).iter().copied());
+        let m = median_f32(&mut column);
+        if m.is_finite() {
+            f64::from(m.max((FLOOR * 10.0) as f32))
+        } else {
+            FLOOR * 10.0
+        }
     })
 }
 
@@ -257,6 +293,13 @@ impl Conversion {
         let peak = list("negative_peak");
         let range = s.f64("negative_range");
         let density = s.f64("negative_density");
+        if !range.is_finite()
+            || !density.is_finite()
+            || base.iter().any(|&v| !v.is_finite() || v <= 0.0)
+            || peak.iter().any(|&v| !v.is_finite())
+        {
+            return None;
+        }
         let ln2 = std::f64::consts::LN_2;
         let range_ln2 = (range * ln2) as f32;
         let scale = [0, 1, 2].map(|c| {
@@ -265,12 +308,17 @@ impl Conversion {
             let lower = if p.is_nan() { p } else { p.min(limit) };
             range_ln2 / npmath::ln(base[c] / lower)
         });
-        Some(Self {
-            log_base: base.map(npmath::ln),
-            scale,
-            offset: ((density - range) * ln2) as f32,
-            ceiling: (density * ln2) as f32,
-        })
+        let log_base = base.map(npmath::ln);
+        let offset = ((density - range) * ln2) as f32;
+        let ceiling = (density * ln2) as f32;
+        if scale.iter().any(|v| !v.is_finite())
+            || log_base.iter().any(|v| !v.is_finite())
+            || !offset.is_finite()
+            || !ceiling.is_finite()
+        {
+            return None;
+        }
+        Some(Self { log_base, scale, offset, ceiling })
     }
 
     #[inline]

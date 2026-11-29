@@ -153,6 +153,9 @@ pub fn find(text: Option<&str>) -> Found {
     if !partial.is_empty() {
         return Found::Suggestions(partial.iter().take(5).map(|e| e.name.clone()).collect());
     }
+    if wanted.chars().count() > 128 {
+        return Found::Suggestions(Vec::new());
+    }
     // {key(name): name}: a later entry with the same key replaces the name, keeping the first position.
     let mut names: Vec<(String, String)> = Vec::new();
     for e in entries {
@@ -312,7 +315,12 @@ mod difflib {
         }
         let mut scored: Vec<(f64, &str)> = Vec::new();
         for &x in possibilities {
-            let m = Matcher { a: x.chars().collect(), b: &b, b2j: &b2j };
+            let a: Vec<char> = x.chars().collect();
+            let total = a.len() + b.len();
+            if total > 0 && (2.0 * a.len().min(b.len()) as f64 / total as f64) < cutoff {
+                continue;
+            }
+            let m = Matcher { a, b: &b, b2j: &b2j };
             // real_quick_ratio and quick_ratio are upper bounds of ratio: only ratio decides.
             let r = m.ratio();
             if r >= cutoff {

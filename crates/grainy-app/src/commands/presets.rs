@@ -344,7 +344,14 @@ pub fn import_file(store: &mut Store, path: &Path) -> Result<Outcome, String> {
         let sidecar = grainy_library::xmp::read_sidecar(path).map_err(text)?;
         found = sidecar.settings.map(|s| Value::Object(s.0));
     } else if suffix != ".lrtemplate" {
-        let bytes = std::fs::read(path).map_err(text)?;
+        use std::io::Read;
+        const MAX_PRESET_BYTES: usize = 16 * 1024 * 1024;
+        let file = std::fs::File::open(path).map_err(text)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PRESET_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(text)?;
+        if bytes.len() > MAX_PRESET_BYTES {
+            return Err("프리셋 파일이 지원 크기(16MB)를 넘었습니다.".into());
+        }
         let data: Value = serde_json::from_slice(&bytes).map_err(text)?;
         let Value::Object(data) = data else {
             return Err(format!("'{}' object has no attribute 'get'", type_name(&data)));

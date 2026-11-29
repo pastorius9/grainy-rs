@@ -119,24 +119,47 @@ impl ProfileGainTableMap {
     #[inline]
     fn sample_n(&self, r: usize, c: usize, n_pos: f32) -> f32 {
         let nv = self.map_points_n as usize;
-        let base = (r * self.map_points_h as usize + c) * nv;
-        if nv == 1 {
-            return self.table[base];
+        if nv == 0 {
+            return 1.0;
         }
-        let clamped = n_pos.clamp(0.0, (nv - 1) as f32);
+        let Some(base) = r.checked_mul(self.map_points_h as usize).and_then(|v| v.checked_add(c)).and_then(|v| v.checked_mul(nv)) else {
+            return 1.0;
+        };
+        if nv == 1 {
+            return self.table.get(base).copied().filter(|v| v.is_finite()).unwrap_or(1.0);
+        }
+        let clamped = if n_pos.is_nan() { 0.0 } else { n_pos.clamp(0.0, (nv - 1) as f32) };
         let i0 = (clamped.floor() as usize).min(nv - 1);
         let i1 = (i0 + 1).min(nv - 1);
         let frac = clamped - i0 as f32;
-        self.table[base + i0] * (1.0 - frac) + self.table[base + i1] * frac
+        let g0 = self.table.get(base + i0).copied().filter(|v| v.is_finite()).unwrap_or(1.0);
+        let g1 = self.table.get(base + i1).copied().filter(|v| v.is_finite()).unwrap_or(1.0);
+        g0 * (1.0 - frac) + g1 * frac
     }
 
     /// Evaluates the gain at normalized image coordinates `(v_norm, h_norm)` in `[0, 1]` and linear RGB.
     #[inline]
     pub fn gain_at(&self, v_norm: f64, h_norm: f64, rgb: [f32; 3]) -> f32 {
+        if self.map_points_v == 0
+            || self.map_points_h == 0
+            || self.map_points_n == 0
+            || !self.map_spacing_v.is_finite()
+            || self.map_spacing_v <= 0.0
+            || !self.map_spacing_h.is_finite()
+            || self.map_spacing_h <= 0.0
+            || !self.map_origin_v.is_finite()
+            || !self.map_origin_h.is_finite()
+            || !v_norm.is_finite()
+            || !h_norm.is_finite()
+        {
+            return 1.0;
+        }
         let max_v = (self.map_points_v - 1) as f64;
         let max_h = (self.map_points_h - 1) as f64;
-        let vf = ((v_norm - self.map_origin_v) / self.map_spacing_v).clamp(0.0, max_v);
-        let hf = ((h_norm - self.map_origin_h) / self.map_spacing_h).clamp(0.0, max_h);
+        let raw_vf = (v_norm - self.map_origin_v) / self.map_spacing_v;
+        let raw_hf = (h_norm - self.map_origin_h) / self.map_spacing_h;
+        let vf = if raw_vf.is_nan() { 0.0 } else { raw_vf.clamp(0.0, max_v) };
+        let hf = if raw_hf.is_nan() { 0.0 } else { raw_hf.clamp(0.0, max_h) };
         let r0 = (vf.floor() as usize).min(self.map_points_v as usize - 1);
         let r1 = (r0 + 1).min(self.map_points_v as usize - 1);
         let c0 = (hf.floor() as usize).min(self.map_points_h as usize - 1);
@@ -150,7 +173,8 @@ impl ProfileGainTableMap {
         let lo = r.min(g).min(b);
         let hi = r.max(g).max(b);
         let w = self.map_input_weights;
-        let weight = (w[0] * r + w[1] * g + w[2] * b + w[3] * lo + w[4] * hi).clamp(0.0, 1.0);
+        let raw_weight = w[0] * r + w[1] * g + w[2] * b + w[3] * lo + w[4] * hi;
+        let weight = if raw_weight.is_nan() { 0.0 } else { raw_weight.clamp(0.0, 1.0) };
         let n_pos = weight * (self.map_points_n.saturating_sub(1)) as f32;
 
         let g00 = self.sample_n(r0, c0, n_pos);
@@ -159,7 +183,8 @@ impl ProfileGainTableMap {
         let g11 = self.sample_n(r1, c1, n_pos);
         let top = g00 * (1.0 - fc) + g01 * fc;
         let bot = g10 * (1.0 - fc) + g11 * fc;
-        top * (1.0 - fr) + bot * fr
+        let gain = top * (1.0 - fr) + bot * fr;
+        if gain.is_finite() { gain } else { 1.0 }
     }
 
     /// Applies the spatially-varying linear gain table map in-place across an H×W×3 linear image.

@@ -502,7 +502,7 @@ impl Catalog {
                 return Err(invalid("catalogue busy during restore"));
             }
         }
-        drop(candidate);
+        candidate.close().map_err(|(_, e)| e)?;
         let migrated = Self::new(stage.path())?;
         // A restored catalog can come from another folder. Its publication receipts
         // cannot attest to ownership of files in this destination.
@@ -517,6 +517,8 @@ impl Catalog {
                 return Err(invalid("catalogue busy during restore"));
             }
         }
+        target.close().map_err(|(_, e)| e)?;
+        migrated.close()?;
 
         Ok(())
     }

@@ -238,6 +238,9 @@ impl RawFile {
             }
         }
         let _guard = ImageGuard(image);
+        if h == 0 || w == 0 || !matches!(c, 1 | 3) {
+            return Err(invalid("LibRaw returned empty or unsupported channel image"));
+        }
         let len = (h as usize)
             .checked_mul(w as usize)
             .and_then(|n| n.checked_mul(c as usize))

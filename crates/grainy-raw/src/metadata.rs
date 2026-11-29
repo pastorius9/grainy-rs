@@ -13,21 +13,26 @@ fn accept(result: std::result::Result<exif::Exif, exif::Error>) -> Option<exif::
     result.or_else(|e| e.distill_partial_result(|_| {})).ok()
 }
 fn ascii(v: &ExifValue) -> String {
+    const MAX_ASCII_BYTES: usize = 4096;
+    const MAX_ARRAY_ITEMS: usize = 64;
     if let ExifValue::Ascii(a) = v {
-        return a.first().map(|a| String::from_utf8_lossy(a).into_owned()).unwrap_or_default();
+        return a
+            .first()
+            .map(|a| String::from_utf8_lossy(&a[..a.len().min(MAX_ASCII_BYTES)]).into_owned())
+            .unwrap_or_default();
     }
     let values: Vec<String> = match v {
-        ExifValue::Rational(v) => v.iter().map(|v| rational(i64::from(v.num), i64::from(v.denom))).collect(),
-        ExifValue::SRational(v) => v.iter().map(|v| rational(i64::from(v.num), i64::from(v.denom))).collect(),
-        ExifValue::Byte(v) => v.iter().map(ToString::to_string).collect(),
-        ExifValue::Short(v) => v.iter().map(ToString::to_string).collect(),
-        ExifValue::Long(v) => v.iter().map(ToString::to_string).collect(),
-        ExifValue::SByte(v) => v.iter().map(ToString::to_string).collect(),
-        ExifValue::SShort(v) => v.iter().map(ToString::to_string).collect(),
-        ExifValue::SLong(v) => v.iter().map(ToString::to_string).collect(),
-        ExifValue::Float(v) => v.iter().map(ToString::to_string).collect(),
-        ExifValue::Double(v) => v.iter().map(ToString::to_string).collect(),
-        ExifValue::Undefined(v, _) => v.iter().map(ToString::to_string).collect(),
+        ExifValue::Rational(v) => v.iter().take(MAX_ARRAY_ITEMS).map(|v| rational(i64::from(v.num), i64::from(v.denom))).collect(),
+        ExifValue::SRational(v) => v.iter().take(MAX_ARRAY_ITEMS).map(|v| rational(i64::from(v.num), i64::from(v.denom))).collect(),
+        ExifValue::Byte(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
+        ExifValue::Short(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
+        ExifValue::Long(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
+        ExifValue::SByte(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
+        ExifValue::SShort(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
+        ExifValue::SLong(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
+        ExifValue::Float(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
+        ExifValue::Double(v) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
+        ExifValue::Undefined(v, _) => v.iter().take(MAX_ARRAY_ITEMS).map(ToString::to_string).collect(),
         _ => Vec::new(),
     };
     if values.len() == 1 {

@@ -6,7 +6,7 @@ use crate::{pathx, Error, Result};
 use grainy_catalog::folders::Platform;
 use grainy_catalog::Catalog;
 use serde_json::{json, Map, Value};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
@@ -117,22 +117,40 @@ pub fn copy_original(record: &Value, destination: &Path) -> Result<(Value, Value
     let sidecar = pathx::with_suffix(platform, &destination_text, ".xmp");
     let mut created: Vec<String> = Vec::new();
     let outcome = (|| -> Result<()> {
+        let original =
+            record.get("path").and_then(Value::as_str).ok_or_else(|| Error::Type("KeyError: 'path'".into()))?;
+        if pathx::same(platform, &pathx::resolve(platform, original), &pathx::resolve(platform, &destination_text)) {
+            return Err(Error::value("원본과 같은 위치로 내보낼 수 없습니다."));
+        }
         let temporary = tempfile::Builder::new().prefix("grainy-export-").tempdir()?;
         let settings = temporary.path().join("settings.xmp");
         write_sidecar(record, &settings)?;
-        let original =
-            record.get("path").and_then(Value::as_str).ok_or_else(|| Error::Type("KeyError: 'path'".into()))?;
         for (source, target) in
             [(original.to_owned(), destination_text.clone()), (pathx::text(&settings), sidecar.clone())]
         {
-            let mut incoming = File::open(&source).map_err(|e| Error::os(&e, Path::new(&source), true))?;
-            let mut outgoing = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
-                .map_err(|e| Error::os(&e, Path::new(&target), true))?;
+            let target_path = Path::new(&target);
+            if fs::symlink_metadata(target_path).is_ok() {
+                return Err(Error::os(
+                    &io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"),
+                    target_path,
+                    true,
+                ));
+            }
+            let source_path = Path::new(&source);
+            let mut incoming = File::open(source_path).map_err(|e| Error::os(&e, source_path, true))?;
+            if !incoming.metadata().map_err(|e| Error::os(&e, source_path, true))?.is_file() {
+                return Err(Error::os(
+                    &io::Error::new(io::ErrorKind::InvalidInput, "source is not a regular file"),
+                    source_path,
+                    true,
+                ));
+            }
+            let parent_dir = target_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let mut staged = tempfile::NamedTempFile::new_in(parent_dir).map_err(|e| Error::os(&e, target_path, true))?;
+            io::copy(&mut incoming, staged.as_file_mut()).map_err(|e| Error::os(&e, target_path, true))?;
+            staged.as_file().sync_all().map_err(|e| Error::os(&e, target_path, true))?;
+            staged.persist_noclobber(target_path).map_err(|e| Error::os(&e.error, target_path, true))?;
             created.push(target.clone());
-            io::copy(&mut incoming, &mut outgoing).map_err(|e| Error::os(&e, Path::new(&target), true))?;
         }
         Ok(())
     })();
@@ -162,22 +180,22 @@ pub fn export_concurrency(records: &[Value], cpus: usize, memory: Option<u64>) -
     if records.len() < 2 || cpus < 8 {
         return Ok(1);
     }
-    let mut pixels: i64 = 0;
+    let mut pixels: u64 = 0;
     for r in records {
         let info = r.get("info").ok_or_else(|| Error::Type("KeyError: 'info'".into()))?;
-        let side = |key: &str| -> Result<i64> {
+        let side = |key: &str| -> Result<u64> {
             match info.get(key) {
-                Some(v) if grainy_core::settings::truthy(v) => pyformat::py_int(v),
+                Some(v) if grainy_core::settings::truthy(v) => Ok(pyformat::py_int(v)?.max(0) as u64),
                 _ => Ok(0),
             }
         };
-        pixels = pixels.max(side("width")? * side("height")?);
+        pixels = pixels.max(side("width")?.saturating_mul(side("height")?));
     }
     if pixels == 0 {
         pixels = 24_000_000;
     }
     let budget = memory.filter(|m| *m > 0).unwrap_or(8 * 1024 * 1024 * 1024) / 4;
-    let per_photo = (pixels as u64) * 3 * 4 * 8;
+    let per_photo = pixels.saturating_mul(3 * 4 * 8);
     let limit = (budget / per_photo.max(1)) as usize;
     Ok(1.max(4.min(cpus / 6).min(limit)))
 }
@@ -195,23 +213,23 @@ pub fn rs_export_concurrency(records: &[Value], cpus: usize, memory: Option<u64>
     if records.len() < 2 || cpus < 4 {
         return Ok(1);
     }
-    let mut pixels: i64 = 0;
+    let mut pixels: u64 = 0;
     for r in records {
         let info = r.get("info").ok_or_else(|| Error::Type("KeyError: 'info'".into()))?;
-        let side = |key: &str| -> Result<i64> {
+        let side = |key: &str| -> Result<u64> {
             match info.get(key) {
-                Some(v) if grainy_core::settings::truthy(v) => pyformat::py_int(v),
+                Some(v) if grainy_core::settings::truthy(v) => Ok(pyformat::py_int(v)?.max(0) as u64),
                 _ => Ok(0),
             }
         };
-        pixels = pixels.max(side("width")? * side("height")?);
+        pixels = pixels.max(side("width")?.saturating_mul(side("height")?));
     }
     if pixels == 0 {
         pixels = 24_000_000;
     }
     let budget = memory.filter(|m| *m > 0).unwrap_or(8 * 1024 * 1024 * 1024) / 3;
     // Per-photo working set in Rust (source + developed float32 + encoder buffers ~ 4× RGB f32).
-    let per_photo = (pixels as u64) * 3 * 4 * 4;
+    let per_photo = pixels.saturating_mul(3 * 4 * 4);
     let ram_limit = (budget / per_photo.max(1)) as usize;
     let cpu_limit = (cpus / 2).clamp(2, 8);
     Ok(1.max(cpu_limit.min(ram_limit).min(records.len())))

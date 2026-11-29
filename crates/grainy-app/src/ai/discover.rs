@@ -332,7 +332,14 @@ fn find_codex_posix(sys: &dyn System) -> Option<String> {
                 }
             }
         }
-        let script = std::fs::read(&real).map(|b| b.starts_with(b"#!")).unwrap_or(false);
+        let script = std::fs::File::open(&real)
+            .and_then(|mut f| {
+                use std::io::Read;
+                let mut magic = [0u8; 2];
+                let n = f.read(&mut magic)?;
+                Ok(n == 2 && magic == *b"#!")
+            })
+            .unwrap_or(false);
         if usable(&real) && !script {
             return Some(real.to_string_lossy().into_owned());
         }

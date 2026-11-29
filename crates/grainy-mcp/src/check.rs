@@ -1,6 +1,7 @@
 //! The argument checker: a validator for the JSON-Schema subset the tools use, with the oracle's exact texts.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use serde_json::{Number, Value};
 
@@ -99,7 +100,8 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
                 let close = chars[i..].iter().position(|&c| c == '}').map_or(chars.len(), |p| i + p);
                 let count: String = chars[i + 1..close.min(chars.len())].iter().collect();
                 if let Ok(n) = count.parse::<usize>() {
-                    (min, max) = (n, n);
+                    let capped = n.min(4096);
+                    (min, max) = (capped, capped);
                 }
                 i = close + 1;
             }
@@ -108,14 +110,20 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
         atoms.push((atom, min, max));
     }
     let text: Vec<char> = value.chars().collect();
+    const MAX_STEPS: usize = 100_000;
 
-    // Backtracking matcher from position `at` over atoms[index..].
-    fn run(atoms: &[(Atom, usize, usize)], index: usize, text: &[char], at: usize) -> bool {
+    // Backtracking matcher from position `at` over atoms[index..], bounded against ReDoS.
+    fn run(atoms: &[(Atom, usize, usize)], index: usize, text: &[char], at: usize, steps: &mut usize) -> bool {
+        if *steps >= MAX_STEPS {
+            return false;
+        }
+        *steps += 1;
         let Some((atom, min, max)) = atoms.get(index) else { return true };
         match atom {
-            Atom::Start => at == 0 && run(atoms, index + 1, text, at),
+            Atom::Start => at == 0 && run(atoms, index + 1, text, at, steps),
             Atom::End => {
-                (at == text.len() || (at + 1 == text.len() && text[at] == '\n')) && run(atoms, index + 1, text, at)
+                (at == text.len() || (at + 1 == text.len() && text[at] == '\n'))
+                    && run(atoms, index + 1, text, at, steps)
             }
             Atom::Set(ranges) => {
                 let hit = |c: char| ranges.iter().any(|&(lo, hi)| lo <= c && c <= hi);
@@ -124,7 +132,10 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
                     count += 1;
                 }
                 loop {
-                    if count >= *min && run(atoms, index + 1, text, at + count) {
+                    if *steps >= MAX_STEPS {
+                        return false;
+                    }
+                    if count >= *min && run(atoms, index + 1, text, at + count, steps) {
                         return true;
                     }
                     if count == 0 || count <= *min {
@@ -135,7 +146,16 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
             }
         }
     }
-    (0..=text.len()).any(|start| run(&atoms, 0, &text, start))
+    let mut steps = 0usize;
+    for start in 0..=text.len() {
+        if steps >= MAX_STEPS {
+            return false;
+        }
+        if run(&atoms, 0, &text, start, &mut steps) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Port of `mcp_tools.check`: validates `value` against the schema subset these tools use; the error names the
@@ -197,13 +217,12 @@ pub fn check(schema: &Value, value: &Value, path: &str) -> Result<(), ServiceErr
             }
         }
         if schema.get("uniqueItems").is_some_and(truthy) {
-            let mut seen: Vec<(&'static str, String)> = Vec::new();
+            let mut seen: HashSet<(&'static str, String)> = HashSet::with_capacity(items.len());
             for item in items {
                 let key = (type_name(item), py_repr(item));
-                if seen.contains(&key) {
+                if !seen.insert(key) {
                     return fail(format!("{path} must not repeat items"));
                 }
-                seen.push(key);
             }
         }
         if let Some(item_schema @ Value::Object(_)) = schema.get("items") {

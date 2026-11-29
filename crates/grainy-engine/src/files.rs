@@ -426,7 +426,12 @@ fn load_raw(
     let (full_width, full_height) = if (flip & 4) != 0 { (height, width) } else { (width, height) };
     let photo = if grainy_raw::rawcolor::enabled(settings) && num_colors == 3 && is_rgb_sensor {
         let mut dictionary = Value::Object(std::mem::take(&mut metadata));
-        let source = grainy_raw::rawcolor::decode(&mut raw, &mut dictionary, max_size.map(|v| v as u32), Some(path))
+        let source = grainy_raw::rawcolor::decode(
+            &mut raw,
+            &mut dictionary,
+            max_size.map(|v| u32::try_from(v).unwrap_or(u32::MAX)),
+            Some(path),
+        )
             .map_err(|e| raw_error(path, e));
         if let Value::Object(map) = dictionary {
             metadata = map;
@@ -442,10 +447,13 @@ fn load_raw(
         };
         let decoded = raw.postprocess(mode, half).map_err(|e| raw_error(path, e))?;
         let timing = grainy_core::timing::Span::new("load.normalize16");
-        let mut rgb = if decoded.dim().2 == 1 {
+        let (dh, dw, dc) = decoded.dim();
+        if dh == 0 || dw == 0 || !matches!(dc, 1 | 3) {
+            return Err(Error::Raw(format!("RAW decoder returned unsupported shape {dh}x{dw}x{dc}")));
+        }
+        let mut rgb = if dc == 1 {
             // 1-channel monochrome sensor RAW (e.g. Leica M Monochrom / Pentax Monochrome):
             // replicate neutral luminance cleanly into 3-channel linear RGB.
-            let (dh, dw, _) = decoded.dim();
             grainy_core::Image::from_shape_fn((dh, dw, 3), |(y, x, _)| decoded[[y, x, 0]] as f32 / 65535.)
         } else {
             decoded.mapv(|v| v as f32 / 65535.)

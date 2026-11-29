@@ -281,8 +281,43 @@ pub fn rename_mapping(paths: &[String], template: &str) -> Result<Vec<(String, S
                 let text = e.to_string();
                 text.strip_prefix("KeyError: ").map_or(text.clone(), str::to_owned)
             })?;
+        let formatted_trim = formatted.trim();
+        let bad_stem = formatted_trim.is_empty() || formatted == "." || formatted == "..";
         let name = formatted + &suffix;
-        if pathx::name(p, &name) != name || name.chars().any(|c| "<>:\"/\\|?*".contains(c)) {
+        let reserved = matches!(
+            name.split('.').next().unwrap_or(&name).to_ascii_uppercase().as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if bad_stem
+            || name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.ends_with([' ', '.'])
+            || reserved
+            || pathx::name(p, &name) != name
+            || name.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control())
+        {
             return Err("파일 이름에 경로나 특수문자를 넣을 수 없습니다.".into());
         }
         mapping.push((source.clone(), pathx::with_name(p, source, &name)));

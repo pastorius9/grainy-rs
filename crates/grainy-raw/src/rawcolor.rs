@@ -363,9 +363,15 @@ fn negative(a: Image, s: &Settings) -> Result<Image> {
         return Err(invalid("invalid negative range/density"));
     }
     let span: [f32; 3] = std::array::from_fn(|i| (base[i] / peak[i].max(1e-5).min(base[i] * 0.9)).ln());
+    if span.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        return Err(invalid("invalid negative film span"));
+    }
     let scale = span.map(|v| (range * std::f64::consts::LN_2) as f32 / v);
     let offset = ((density - range) * std::f64::consts::LN_2) as f32;
     let ceiling = (density * std::f64::consts::LN_2) as f32;
+    if scale.iter().any(|v| !v.is_finite()) || !offset.is_finite() || !ceiling.is_finite() {
+        return Err(invalid("non-finite negative film parameters"));
+    }
     Ok(math::map(&a, |p| {
         std::array::from_fn(|i| ((base[i].ln() - p[i].max(1e-5).ln()) * scale[i] + offset).min(ceiling).exp())
     }))

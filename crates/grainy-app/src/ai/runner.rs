@@ -237,13 +237,44 @@ fn run(
             }
         })
     };
+    const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_EVENTS: usize = 50_000;
     let mut parser = EventParser::new();
+    let mut total_bytes = 0usize;
+    let mut total_events = 0usize;
     if let Some(mut stdout) = process.stdout() {
         loop {
+            if total_bytes >= MAX_STDOUT_BYTES || total_events >= MAX_EVENTS {
+                parser.failed = true;
+                stop();
+                break;
+            }
             let mut line = Vec::new();
-            match (&mut stdout).take(4 * 1024 * 1024).read_until(b'\n', &mut line) {
+            match (&mut stdout).take((MAX_LINE_BYTES + 1) as u64).read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
-                Ok(_) => {}
+                Ok(n) => total_bytes = total_bytes.saturating_add(n),
+            }
+            if line.len() > MAX_LINE_BYTES {
+                // Drain the rest of the oversized line up to newline or byte budget so we never
+                // misparse a mid-line suffix as a separate JSON event.
+                if !line.ends_with(b"\n") {
+                    while total_bytes < MAX_STDOUT_BYTES {
+                        let avail = match stdout.fill_buf() {
+                            Ok([]) | Err(_) => break,
+                            Ok(buf) => buf,
+                        };
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            stdout.consume(pos + 1);
+                            total_bytes = total_bytes.saturating_add(pos + 1);
+                            break;
+                        }
+                        let len = avail.len();
+                        stdout.consume(len);
+                        total_bytes = total_bytes.saturating_add(len);
+                    }
+                }
+                continue;
             }
             let decoded =
                 std::str::from_utf8(&line).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
@@ -269,15 +300,21 @@ fn run(
                     if event.kind == "auth_error" {
                         auth_failed.store(true, Ordering::SeqCst);
                     }
+                    stop();
                     // A single fixed failure is told after the program ends.
                     continue;
+                }
+                total_events = total_events.saturating_add(1);
+                if total_events > MAX_EVENTS {
+                    parser.failed = true;
+                    stop();
+                    break;
                 }
                 emit(Event::new(&event.kind, redact(&event.text, &secrets), event.count));
             }
         }
     }
     let code = process.wait().unwrap_or(-1);
-    stop(); // a bridge or launcher that outlived its parent
     if let Some(reader) = reader {
         let until = std::time::Instant::now() + Duration::from_secs(2);
         while !reader.is_finished() && std::time::Instant::now() < until {

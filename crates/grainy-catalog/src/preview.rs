@@ -84,6 +84,22 @@ pub fn inspect(directory: impl AsRef<Path>, id: i64) -> Result<Inspection> {
     let current = snapshot(&directory, id, false)?;
     inspect_snapshot(directory, id, current)
 }
+fn read_bounded(path: &Path, limit: usize, too_large: &str) -> Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let mut data = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > limit {
+        return Err(invalid(too_large));
+    }
+    Ok(data)
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
 /// Port of `preview_store.inspect` with an already captured snapshot for worker/test isolation.
 pub fn inspect_snapshot(directory: impl AsRef<Path>, id: i64, current: Option<Value>) -> Result<Inspection> {
     let Some(current) = current else {
@@ -97,16 +113,11 @@ pub fn inspect_snapshot(directory: impl AsRef<Path>, id: i64, current: Option<Va
     let mut valid = false;
     let mut color_space = "sRGB".to_owned();
     let attempt = (|| -> Result<()> {
-        if fs::metadata(&jpeg)?.len() > 4 * 1024 * 1024 {
-            return Err(invalid("thumbnail too large"));
-        }
-        let payload = fs::read(&jpeg)?;
+        let payload = read_bounded(&jpeg, 4 * 1024 * 1024, "thumbnail too large")?;
         check_jpeg(&payload)?;
         image = Some(payload.clone());
-        if fs::metadata(&stamp)?.len() > 8192 {
-            return Err(invalid("thumbnail stamp too large"));
-        }
-        let meta: Value = serde_json::from_slice(&fs::read(&stamp)?)?;
+        let stamp_bytes = read_bounded(&stamp, 8192, "thumbnail stamp too large")?;
+        let meta: Value = serde_json::from_slice(&stamp_bytes)?;
         object(&meta)?;
         let stored_space = meta.get("color_space");
         color_space = stored_space.and_then(Value::as_str).unwrap_or("sRGB").into();
@@ -214,8 +225,8 @@ pub fn publish(
     let temp = jpeg.with_file_name(format!("{id}.jpg.{unique}.tmp"));
     let temp_meta = meta.with_file_name(format!("{id}.json.{unique}.tmp"));
     let work = (|| -> Result<bool> {
-        fs::write(&temp, jpeg_payload)?;
-        fs::write(&temp_meta, json::dumps(&stamp, true, false, false))?;
+        write_synced(&temp, jpeg_payload)?;
+        write_synced(&temp_meta, json::dumps(&stamp, true, false, false).as_bytes())?;
         let db = crate::query::open_connection(&directory.join("catalog.sqlite"))?;
         db.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<bool> {
@@ -312,7 +323,7 @@ fn read_npy(data: &[u8]) -> Result<(String, Vec<usize>, &[u8])> {
         return Err(invalid("invalid NPY header"));
     }
     let version = *data.get(6).ok_or_else(|| invalid("truncated NPY"))?;
-    let (start, len) = match version {
+    let (start, len): (usize, usize) = match version {
         1 => {
             let bytes = data.get(8..10).ok_or_else(|| invalid("truncated NPY"))?;
             (10, u16::from_le_bytes([bytes[0], bytes[1]]) as usize)
@@ -323,7 +334,7 @@ fn read_npy(data: &[u8]) -> Result<(String, Vec<usize>, &[u8])> {
         }
         _ => return Err(invalid("unsupported NPY version")),
     };
-    let end = start + len;
+    let end = start.checked_add(len).ok_or_else(|| invalid("NPY header length overflow"))?;
     let header = std::str::from_utf8(data.get(start..end).ok_or_else(|| invalid("truncated NPY header"))?)
         .map_err(|_| invalid("invalid NPY text"))?;
     if !header.contains("'fortran_order': False") {
@@ -352,7 +363,7 @@ fn read_npy(data: &[u8]) -> Result<(String, Vec<usize>, &[u8])> {
 }
 fn pixels(data: &[u8]) -> Result<Pixels> {
     let (dtype, shape, bytes) = read_npy(data)?;
-    if shape.len() != 3 || shape[2] != 3 {
+    if shape.len() != 3 || shape[0] == 0 || shape[1] == 0 || shape[2] != 3 {
         return Err(invalid("offline pixels must be HxWx3"));
     }
     let half = match dtype.as_str() {
@@ -366,11 +377,14 @@ fn pixels(data: &[u8]) -> Result<Pixels> {
     if count.checked_mul(size) != Some(bytes.len()) {
         return Err(invalid("pixel length mismatch"));
     }
-    let values = if half {
+    let values: Vec<f32> = if half {
         bytes.as_chunks::<2>().0.iter().map(|b| half::f16::from_bits(u16::from_le_bytes(*b)).to_f32()).collect()
     } else {
         bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
     };
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(invalid("offline pixels contain non-finite values"));
+    }
     Ok(Pixels { shape: [shape[0], shape[1], shape[2]], values, half })
 }
 fn npy(dtype: &str, shape: &[usize], bytes: &[u8]) -> Vec<u8> {
@@ -404,19 +418,24 @@ fn encode_pixels(p: &Pixels) -> Result<Vec<u8>> {
 }
 /// Port of `preview_store.load_offline` packet reading, before camera-source/color conversion.
 pub fn read_offline(path: impl AsRef<Path>) -> Result<OfflinePacket> {
+    const MAX_PIXEL_BYTES: usize = 256 * 1024 * 1024;
+    const MAX_INFO_BYTES: usize = 16 * 1024 * 1024;
     let file = fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| invalid(e.to_string()))?;
-    let mut get = |name: &str| -> Result<Vec<u8>> {
-        let mut f = zip.by_name(name).map_err(|e| invalid(e.to_string()))?;
-        if f.size() > 256 * 1024 * 1024 {
+    let mut get = |name: &str, limit: usize| -> Result<Vec<u8>> {
+        let f = zip.by_name(name).map_err(|e| invalid(e.to_string()))?;
+        if f.size() > limit as u64 {
             return Err(invalid("offline array too large"));
         }
         let mut data = Vec::new();
-        f.read_to_end(&mut data)?;
+        f.take(limit as u64 + 1).read_to_end(&mut data)?;
+        if data.len() > limit {
+            return Err(invalid("offline array too large"));
+        }
         Ok(data)
     };
-    let p = pixels(&get("pixels.npy")?)?;
-    let data = get("info.npy")?;
+    let p = pixels(&get("pixels.npy", MAX_PIXEL_BYTES)?)?;
+    let data = get("info.npy", MAX_INFO_BYTES)?;
     let (dtype, shape, bytes) = read_npy(&data)?;
     if !shape.is_empty() {
         return Err(invalid("offline info must be a scalar"));
@@ -442,12 +461,15 @@ pub fn read_offline(path: impl AsRef<Path>) -> Result<OfflinePacket> {
     };
     let info = serde_json::from_str(&text)?;
     let legacy_pixels = match zip.by_name("legacy_pixels.npy") {
-        Ok(mut file) => {
-            if file.size() > 256 * 1024 * 1024 {
+        Ok(file) => {
+            if file.size() > MAX_PIXEL_BYTES as u64 {
                 return Err(invalid("offline array too large"));
             }
             let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
+            file.take(MAX_PIXEL_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > MAX_PIXEL_BYTES {
+                return Err(invalid("offline array too large"));
+            }
             Some(pixels(&bytes)?)
         }
         Err(zip::result::ZipError::FileNotFound) => None,

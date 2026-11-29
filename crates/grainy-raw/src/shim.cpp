@@ -50,6 +50,7 @@ void* gr_open(const void* path, GrainyMeta* meta, int* error) {
     GrainyRaw* raw=nullptr;
     try {
         raw=new GrainyRaw;
+        raw->imgdata.rawparams.max_raw_memory_mb=1024;
 #ifdef _WIN32
         *error=raw->open_file(static_cast<const wchar_t*>(path));
 #else
@@ -71,6 +72,7 @@ void* gr_extract_thumb(
     GrainyRaw* raw = nullptr;
     try {
         raw = new GrainyRaw;
+        raw->imgdata.rawparams.max_raw_memory_mb = 256;
 #ifdef _WIN32
         *error = raw->open_file(static_cast<const wchar_t*>(path));
 #else
@@ -80,6 +82,12 @@ void* gr_extract_thumb(
         if (*error) { delete raw; return nullptr; }
         auto image = raw->dcraw_make_mem_thumb(error);
         if (!image) { delete raw; return nullptr; }
+        if (image->data_size == 0 || image->data_size > 64U * 1024U * 1024U) {
+            LibRaw::dcraw_clear_mem(image);
+            delete raw;
+            *error = LIBRAW_UNSUFFICIENT_MEMORY;
+            return nullptr;
+        }
         *flip = raw->imgdata.sizes.flip;
         unsigned rw = raw->imgdata.sizes.width ? raw->imgdata.sizes.width : raw->imgdata.sizes.iwidth;
         unsigned rh = raw->imgdata.sizes.height ? raw->imgdata.sizes.height : raw->imgdata.sizes.iheight;
@@ -114,7 +122,13 @@ void* gr_process(void* handle,int mode,int half,const unsigned short** pixels,un
         p.exp_correc=-1;p.exp_shift=1;p.exp_preser=0;p.gamm[0]=1;p.gamm[1]=1;p.aber[0]=1;p.aber[2]=1;
         *error=raw->dcraw_process();if(*error)return nullptr;
         auto image=raw->dcraw_make_mem_image(error);if(!image)return nullptr;
-        if(image->type!=LIBRAW_IMAGE_BITMAP||image->bits!=16){LibRaw::dcraw_clear_mem(image);*error=LIBRAW_UNSPECIFIED_ERROR;return nullptr;}
+        if(image->type!=LIBRAW_IMAGE_BITMAP||image->bits!=16||image->width==0||image->height==0||(image->colors!=1&&image->colors!=3)){LibRaw::dcraw_clear_mem(image);*error=LIBRAW_UNSPECIFIED_ERROR;return nullptr;}
+        const size_t pixels_count = static_cast<size_t>(image->height) * static_cast<size_t>(image->width);
+        const size_t expected_bytes = pixels_count * static_cast<size_t>(image->colors) * sizeof(unsigned short);
+        if(pixels_count / static_cast<size_t>(image->height) != static_cast<size_t>(image->width) ||
+           expected_bytes != static_cast<size_t>(image->data_size)) {
+            LibRaw::dcraw_clear_mem(image);*error=LIBRAW_UNSPECIFIED_ERROR;return nullptr;
+        }
         *h=image->height;*w=image->width;*channels=image->colors;
         *pixels=reinterpret_cast<const unsigned short*>(image->data);return image;
     } catch(const std::bad_alloc&){*error=LIBRAW_UNSUFFICIENT_MEMORY;return nullptr;}
