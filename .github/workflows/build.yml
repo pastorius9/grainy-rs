@@ -35,6 +35,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      signed: ${{ steps.verify-signatures.outputs.verified }}
     timeout-minutes: 240
     env:
       # The runner has no graphics card and its WARP software adapter loses the device in the GPU tests
@@ -79,7 +80,7 @@ jobs:
             is_release=1
           fi
 
-          if [ -z "$ORG_ID" ] && [ -z "$API_TOKEN" ]; then
+          if [ -z "$ORG_ID$API_TOKEN$PROJECT_SLUG$POLICY_SLUG$ARTIFACT_CONFIG_SLUG" ]; then
             if [ -n "$DISPATCH_POLICY" ]; then
               echo "::error::SignPath signing was requested, but vars.SIGNPATH_ORGANIZATION_ID and secrets.SIGNPATH_API_TOKEN are not configured."
               exit 1
@@ -184,6 +185,7 @@ jobs:
             version: ${{ toJSON(steps.version.outputs.version) }}
 
       - name: Verify signatures and package the signed Windows release
+        id: verify-signatures
         if: vars.SIGNPATH_ORGANIZATION_ID != '' && steps.signpath.outputs.enabled == 'true'
         shell: pwsh
         env:
@@ -197,7 +199,7 @@ jobs:
             }
             $sig = Get-AuthenticodeSignature -FilePath $path
             Write-Host "$name -> Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject)"
-            if ($null -eq $sig.SignerCertificate -or $sig.Status -eq 'NotSigned') {
+            if ($null -eq $sig.SignerCertificate -or $sig.Status -notin @('Valid', 'NotTrusted')) {
               throw "Executable is not signed: $path (Status=$($sig.Status))"
             }
             if ($env:REQUIRE_TRUSTED_CERT -eq 'true') {
@@ -216,6 +218,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
           }
+          "verified=true" >> $env:GITHUB_OUTPUT
 
       - name: Import check (no Visual C++ runtime except vcomp140.dll)
         run: python tools/release/check_imports.py dist/GrainyRS-${{ steps.version.outputs.version }}-windows-x64.zip
@@ -349,4 +352,5 @@ jobs:
       - name: Verify both packages and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
         run: python3 tools/release/publish_release.py dist

@@ -84,20 +84,18 @@ def publish(folder):
 
     if not release:
         note_file = Path(__file__).resolve().parents[2] / 'docs' / 'releases' / f'{version}.md'
-        if note_file.is_file():
-            body = append_signing_policy(note_file.read_text(encoding='utf-8'), repo)
-            with tempfile.NamedTemporaryFile('w', encoding='utf-8', newline='\n', suffix='.md', delete=False) as tmp:
-                tmp.write(body)
-                tmp_path = Path(tmp.name)
-            try:
-                gh('release', 'create', tag, '--repo', repo, '--draft', '--verify-tag',
-                   '--title', f'Grainy RS {version}', '--notes-file', str(tmp_path))
-            finally:
-                tmp_path.unlink(missing_ok=True)
-        else:
+        notes = ['--notes-file', str(note_file)] if note_file.is_file() else ['--generate-notes']
+        with tempfile.TemporaryDirectory() as tmp:
+            if os.environ.get('WINDOWS_SIGNED') == 'true':
+                if note_file.is_file():
+                    body = Path(tmp) / 'notes.md'
+                    body.write_text(append_signing_policy(note_file.read_text(encoding='utf-8'), repo),
+                                    encoding='utf-8', newline='\n')
+                    notes = ['--notes-file', str(body)]
+                else:
+                    notes += ['--notes', SIGNING_POLICY_FOOTER.format(repo=repo)]
             gh('release', 'create', tag, '--repo', repo, '--draft', '--verify-tag',
-               '--title', f'Grainy RS {version}', '--generate-notes',
-               '--notes', SIGNING_POLICY_FOOTER.format(repo=repo))
+               '--title', f'Grainy RS {version}', *notes)
         release_id = gh('release', 'view', tag, '--repo', repo, '--json', 'databaseId',
                         '--jq', '.databaseId').strip()
         release = json.loads(gh('api', f'{api}/releases/{release_id}'))

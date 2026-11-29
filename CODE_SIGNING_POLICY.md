@@ -1,6 +1,6 @@
 # Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+Windows signing is awaiting activation. Once enabled, [SignPath.io](https://about.signpath.io) will provide code signing with a certificate from the [SignPath Foundation](https://signpath.org).
 
 ## Team roles
 
@@ -15,7 +15,7 @@ Grainy RS is maintained publicly at <https://github.com/pastorius9/grainy-rs> un
 
 Release builds are compiled automatically from this repository's source code on GitHub-hosted runners (`.github/workflows/build.yml` and `tools/release/make_release.py`).
 
-The SignPath Foundation certificate signs only the Windows 64-bit executables built from Grainy RS source code and packaged inside `GrainyRS-<version>-windows-x64.zip`:
+Once activated, the SignPath Foundation certificate will sign only the Windows 64-bit executables built from Grainy RS source code and packaged inside `GrainyRS-<version>-windows-x64.zip`:
 
 - `GrainyRS/GrainyRS.exe` — the desktop application (compiled from `crates/grainy-app`)
 - `GrainyRS/grainy-cli.exe` — the command-line renderer and merge tool (compiled from `crates/grainy-cli`)

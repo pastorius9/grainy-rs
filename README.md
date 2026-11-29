@@ -102,7 +102,7 @@ The same processing is available as `grainy-cli merge hdr dark.dng light.dng -o 
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+Windows signing is awaiting activation. Once enabled, [SignPath.io](https://about.signpath.io) will provide code signing with a certificate from the [SignPath Foundation](https://signpath.org).
 
 See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for team roles, signed binaries and privacy details.
 
