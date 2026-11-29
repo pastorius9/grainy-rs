@@ -29,6 +29,8 @@ pub static EXTRA: &[Shortcut] = &[
     extra_row("화면 보기", &["N"], "선택 사진 모아보기", "view.survey", "", false),
     extra_row("화면 보기", &["Y"], "보정 전·후 나란히 보기", "view.before_after", "", false),
     extra_row("화면 보기", &["S"], "소프트 프루핑 켜기·끄기", "view.soft_proof", "", false),
+    extra_row("화면 보기", &["Ctrl+L"], "필터 바 켜기·끄기", "view.filter_bar", "", false),
+    extra_row("화면 보기", &["Ctrl+F"], "검색창으로 이동", "view.focus_search", "", false),
     extra_row("현상", &["V"], "흑백 · 컬러 전환", "develop.toggle_monochrome", "", false),
     extra_row("현상", &["Ctrl+Shift+R"], "보정 초기화", "develop.reset", "", false),
     extra_row("현상", &["Ctrl+Shift+S"], "현재 보정 → 선택 사진 동기화", "sync.selected", "", false),

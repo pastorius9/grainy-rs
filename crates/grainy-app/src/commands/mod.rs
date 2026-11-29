@@ -138,6 +138,7 @@ pub const REGISTRY: &[&[Command]] = &[
     lightroom::COMMANDS,
     feedback::COMMANDS,
     crate::hdr::COMMANDS,
+    crate::filter_bar::COMMANDS,
 ];
 
 /// All commands.

@@ -16,6 +16,7 @@ pub mod dialogs;
 pub mod display;
 pub mod document;
 pub mod export;
+pub mod filter_bar;
 pub mod folder_watch;
 pub mod folders;
 pub mod fonts;

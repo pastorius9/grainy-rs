@@ -46,6 +46,7 @@ impl AppContext {
                 .show_separator_line(false)
                 .resizable(false)
                 .show(ui, |ui| self.library_toolbar(ui));
+            crate::filter_bar::show(ui, self);
         }
         egui::CentralPanel::no_frame().show(ui, |ui| match self.mode {
             Mode::Develop => crate::views::compare::photo_area(self, ui, tools),
