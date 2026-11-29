@@ -5,6 +5,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use grainy_core::{Image, Plane};
 use grainy_imgproc::{
@@ -19,6 +21,7 @@ use crate::cv::{self, Mat};
 use crate::np;
 
 const CHUNK_PX: usize = 65536;
+const STREAM_CHUNK_ROWS: usize = 16;
 
 #[derive(Default)]
 struct FullChromaScratch {
@@ -33,17 +36,17 @@ struct FullChromaScratch {
 
 #[derive(Default)]
 struct StreamingChromaScratch {
-    median_scratch: Median5RowScratch,
-    ma_row: Vec<f32>,
-    mb_row: Vec<f32>,
     guide_ring: Vec<f32>,
-    means_row: Vec<f32>,
-    cov4_row: Vec<f32>,
-    cov2_row: Vec<f32>,
-    gp4_a_row: Vec<f32>,
-    gp4_b_row: Vec<f32>,
-    kb4_a_row: Vec<f32>,
-    kb4_b_row: Vec<f32>,
+    guide_chunk: Vec<f32>,
+    means_out: Vec<f32>,
+    cov4_in: Vec<f32>,
+    cov4_out: Vec<f32>,
+    cov2_in: Vec<f32>,
+    cov2_out: Vec<f32>,
+    gp4_a_in: Vec<f32>,
+    gp4_a_out: Vec<f32>,
+    gp4_b_in: Vec<f32>,
+    gp4_b_out: Vec<f32>,
     box_means: StreamingBoxFilter,
     box_cov4: StreamingBoxFilter,
     box_cov2: StreamingBoxFilter,
@@ -55,19 +58,44 @@ struct StreamingChromaScratch {
 
 thread_local! {
     static BATCH_DEPTH: Cell<usize> = const { Cell::new(0) };
-    static BATCH_SCRATCH: RefCell<Option<StreamingChromaScratch>> = const { RefCell::new(None) };
+    static MEDIAN5_TLS: RefCell<(Median5RowScratch, Vec<f32>, Vec<f32>)> =
+        RefCell::new((Median5RowScratch::default(), Vec::new(), Vec::new()));
 }
 
-/// RAII guard that enables thread-local scratch buffer reuse inside [`chroma_guided`] across
-/// consecutive photos on a batch export worker thread, and releases all cached buffers when dropped.
+static BATCH_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct ChromaSlot {
+    pool: rayon::ThreadPool,
+    scratch: Option<StreamingChromaScratch>,
+}
+
+fn chroma_gate() -> &'static Mutex<ChromaSlot> {
+    static GATE: OnceLock<Mutex<ChromaSlot>> = OnceLock::new();
+    GATE.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let threads = cpus.clamp(1, 8);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("chroma rayon pool");
+        Mutex::new(ChromaSlot { pool, scratch: None })
+    })
+}
+
+/// RAII guard that enables L3-resident pipelined `chroma_guided` execution and shared scratch
+/// buffer reuse across batch export workers, releasing all cached buffers when the last worker exits.
 pub struct BatchScratchGuard {
     _not_send: PhantomData<*mut ()>,
 }
 
 impl BatchScratchGuard {
-    /// Enable per-thread `chroma_guided` scratch reuse on the current thread until the guard drops.
+    /// Enter batch export scratch mode on the current worker thread until the guard drops.
     pub fn enter() -> Self {
-        BATCH_DEPTH.with(|d| d.set(d.get() + 1));
+        let prev = BATCH_DEPTH.with(|d| {
+            let v = d.get();
+            d.set(v + 1);
+            v
+        });
+        if prev == 0 {
+            BATCH_WORKERS.fetch_add(1, Ordering::AcqRel);
+        }
         Self { _not_send: PhantomData }
     }
 }
@@ -79,10 +107,10 @@ impl Drop for BatchScratchGuard {
             d.set(v);
             v
         });
-        if next == 0 {
-            BATCH_SCRATCH.with(|s| {
-                s.borrow_mut().take();
-            });
+        if next == 0 && BATCH_WORKERS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Ok(mut guard) = chroma_gate().lock() {
+                guard.scratch.take();
+            }
         }
     }
 }
@@ -179,14 +207,16 @@ fn chroma_guided_contiguous(lab: &mut Image, amount: f64, pixel_scale: f64) {
     let k = 2 * r + 1;
     let (h, w, _) = lab.dim();
     let in_batch = BATCH_DEPTH.with(|d| d.get() > 0);
-    // Use the 27 MB L3-resident streaming path in batch workers and small pools (eliminating
-    // ~17 GB of DRAM traffic and multi-worker cache thrashing); single-photo runs on wide global
-    // pools use the parallel full-frame AVX2 path for lowest single-image latency.
-    if r >= 2 && h > 2 * k + 4 && w >= 4 && (in_batch || rayon::current_num_threads() <= 4) {
+    if r >= 2 && h > 2 * k + 4 && w >= 4 {
         if in_batch {
-            BATCH_SCRATCH.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                let scratch = slot.get_or_insert_with(StreamingChromaScratch::default);
+            // Pipeline chroma_guided one frame at a time on a single ~38 MB L3-resident scratch
+            // set while sibling batch workers run RAW decode, tone, Lab conversion, sharpen, and
+            // JPEG encode in parallel. Keeping only one streaming frame in L3 avoids multi-worker
+            // cache eviction (measured 13.3s at 1 slot vs 16.2s at 2 slots vs 18.2s at 8 slots).
+            let mut slot = chroma_gate().lock().unwrap_or_else(|e| e.into_inner());
+            let ChromaSlot { pool, scratch } = &mut *slot;
+            let scratch = scratch.get_or_insert_with(StreamingChromaScratch::default);
+            pool.install(|| {
                 chroma_guided_streaming(lab, amount, pixel_scale, scratch);
             });
         } else {
@@ -199,9 +229,199 @@ fn chroma_guided_contiguous(lab: &mut Image, amount: f64, pixel_scale: f64) {
     }
 }
 
-/// Row-streaming color-guided chroma denoiser: keeps all 7 box filters and guide/covariance state
-/// in ~27 MB of L3-resident ring buffers (vs. ~1.94 GB full-frame intermediates), executing the
-/// exact same float32/float64 operations in the exact same row order as [`chroma_guided_full`].
+/// 8-pixel SoA inner loop so LLVM emits 8-wide AVX2 `vdivps` for the 6 covariance divisions
+/// per pixel with zero FMA contraction (bit-exact IEEE-754 float32).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn solve_guided_row_inner(
+    kba_row: &mut [f32],
+    kbb_row: &mut [f32],
+    m_row: &[f32],
+    p_row: &[f32],
+    q_row: &[f32],
+    da_row: &[f32],
+    db_row: &[f32],
+    eps: f32,
+    chroma_eps: f32,
+) {
+    let w = m_row.len() / 3;
+    let body = w / 8 * 8;
+    let mut x = 0usize;
+    while x < body {
+        let (mut m0, mut m1, mut m2) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+        let (mut p0, mut p1, mut p2, mut p3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+        let (mut q0, mut q1) = ([0.0f32; 8], [0.0f32; 8]);
+        let (mut da0, mut da1, mut da2, mut da3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+        let (mut db0, mut db1, mut db2, mut db3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+        for i in 0..8 {
+            let xi = x + i;
+            let o3 = xi * 3;
+            let o4 = xi * 4;
+            let o2 = xi * 2;
+            m0[i] = m_row[o3];
+            m1[i] = m_row[o3 + 1];
+            m2[i] = m_row[o3 + 2];
+            p0[i] = p_row[o4];
+            p1[i] = p_row[o4 + 1];
+            p2[i] = p_row[o4 + 2];
+            p3[i] = p_row[o4 + 3];
+            q0[i] = q_row[o2];
+            q1[i] = q_row[o2 + 1];
+            da0[i] = da_row[o4];
+            da1[i] = da_row[o4 + 1];
+            da2[i] = da_row[o4 + 2];
+            da3[i] = da_row[o4 + 3];
+            db0[i] = db_row[o4];
+            db1[i] = db_row[o4 + 1];
+            db2[i] = db_row[o4 + 2];
+            db3[i] = db_row[o4 + 3];
+        }
+        let (mut ka0, mut ka1, mut ka2, mut ka3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+        let (mut kb0, mut kb1, mut kb2, mut kb3) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [0.0f32; 8]);
+        for i in 0..8 {
+            let a11 = p0[i] - m0[i] * m0[i] + eps;
+            let a12 = p1[i] - m0[i] * m1[i];
+            let a13 = p2[i] - m0[i] * m2[i];
+            let a22 = p3[i] - m1[i] * m1[i] + chroma_eps;
+            let a23 = q0[i] - m1[i] * m2[i];
+            let a33 = q1[i] - m2[i] * m2[i] + chroma_eps;
+            let i11 = a22 * a33 - a23 * a23;
+            let i12 = a13 * a23 - a12 * a33;
+            let i13 = a12 * a23 - a13 * a22;
+            let i22 = a11 * a33 - a13 * a13;
+            let i23 = a13 * a12 - a11 * a23;
+            let i33 = a11 * a22 - a12 * a12;
+            let det = a11 * i11 + a12 * i12 + a13 * i13;
+            let l0 = i11 / det;
+            let l1 = i12 / det;
+            let l2 = i13 / det;
+            let h0 = i22 / det;
+            let h1 = i23 / det;
+            let h2 = i33 / det;
+
+            let ca0 = da1[i] - m0[i] * da0[i];
+            let ca1 = da2[i] - m1[i] * da0[i];
+            let ca2 = da3[i] - m2[i] * da0[i];
+            let x0 = l0 * ca0 + l1 * ca1 + l2 * ca2;
+            let x1 = l1 * ca0 + h0 * ca1 + h1 * ca2;
+            let x2 = l2 * ca0 + h1 * ca1 + h2 * ca2;
+            ka0[i] = x0;
+            ka1[i] = x1;
+            ka2[i] = x2;
+            ka3[i] = da0[i] - (x0 * m0[i] + x1 * m1[i] + x2 * m2[i]);
+
+            let cb0 = db1[i] - m0[i] * db0[i];
+            let cb1 = db2[i] - m1[i] * db0[i];
+            let cb2 = db3[i] - m2[i] * db0[i];
+            let y0 = l0 * cb0 + l1 * cb1 + l2 * cb2;
+            let y1 = l1 * cb0 + h0 * cb1 + h1 * cb2;
+            let y2 = l2 * cb0 + h1 * cb1 + h2 * cb2;
+            kb0[i] = y0;
+            kb1[i] = y1;
+            kb2[i] = y2;
+            kb3[i] = db0[i] - (y0 * m0[i] + y1 * m1[i] + y2 * m2[i]);
+        }
+        for i in 0..8 {
+            let o4 = (x + i) * 4;
+            kba_row[o4] = ka0[i];
+            kba_row[o4 + 1] = ka1[i];
+            kba_row[o4 + 2] = ka2[i];
+            kba_row[o4 + 3] = ka3[i];
+            kbb_row[o4] = kb0[i];
+            kbb_row[o4 + 1] = kb1[i];
+            kbb_row[o4 + 2] = kb2[i];
+            kbb_row[o4 + 3] = kb3[i];
+        }
+        x += 8;
+    }
+    for xi in body..w {
+        let (o3, o4, o2) = (xi * 3, xi * 4, xi * 2);
+        let (m0, m1, m2) = (m_row[o3], m_row[o3 + 1], m_row[o3 + 2]);
+        let a11 = p_row[o4] - m0 * m0 + eps;
+        let a12 = p_row[o4 + 1] - m0 * m1;
+        let a13 = p_row[o4 + 2] - m0 * m2;
+        let a22 = p_row[o4 + 3] - m1 * m1 + chroma_eps;
+        let a23 = q_row[o2] - m1 * m2;
+        let a33 = q_row[o2 + 1] - m2 * m2 + chroma_eps;
+        let i11 = a22 * a33 - a23 * a23;
+        let i12 = a13 * a23 - a12 * a33;
+        let i13 = a12 * a23 - a13 * a22;
+        let i22 = a11 * a33 - a13 * a13;
+        let i23 = a13 * a12 - a11 * a23;
+        let i33 = a11 * a22 - a12 * a12;
+        let det = a11 * i11 + a12 * i12 + a13 * i13;
+        let (l0, l1, l2) = (i11 / det, i12 / det, i13 / det);
+        let (h0, h1, h2) = (i22 / det, i23 / det, i33 / det);
+
+        let da0 = da_row[o4];
+        let ca0 = da_row[o4 + 1] - m0 * da0;
+        let ca1 = da_row[o4 + 2] - m1 * da0;
+        let ca2 = da_row[o4 + 3] - m2 * da0;
+        let ka0 = l0 * ca0 + l1 * ca1 + l2 * ca2;
+        let ka1 = l1 * ca0 + h0 * ca1 + h1 * ca2;
+        let ka2 = l2 * ca0 + h1 * ca1 + h2 * ca2;
+        kba_row[o4] = ka0;
+        kba_row[o4 + 1] = ka1;
+        kba_row[o4 + 2] = ka2;
+        kba_row[o4 + 3] = da0 - (ka0 * m0 + ka1 * m1 + ka2 * m2);
+
+        let db0 = db_row[o4];
+        let cb0 = db_row[o4 + 1] - m0 * db0;
+        let cb1 = db_row[o4 + 2] - m1 * db0;
+        let cb2 = db_row[o4 + 3] - m2 * db0;
+        let kb0 = l0 * cb0 + l1 * cb1 + l2 * cb2;
+        let kb1 = l1 * cb0 + h0 * cb1 + h1 * cb2;
+        let kb2 = l2 * cb0 + h1 * cb1 + h2 * cb2;
+        kbb_row[o4] = kb0;
+        kbb_row[o4 + 1] = kb1;
+        kbb_row[o4 + 2] = kb2;
+        kbb_row[o4 + 3] = db0 - (kb0 * m0 + kb1 * m1 + kb2 * m2);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn solve_guided_row_avx2(
+    kba_row: &mut [f32],
+    kbb_row: &mut [f32],
+    m_row: &[f32],
+    p_row: &[f32],
+    q_row: &[f32],
+    da_row: &[f32],
+    db_row: &[f32],
+    eps: f32,
+    chroma_eps: f32,
+) {
+    solve_guided_row_inner(kba_row, kbb_row, m_row, p_row, q_row, da_row, db_row, eps, chroma_eps);
+}
+
+#[allow(unsafe_code, clippy::too_many_arguments)]
+fn solve_guided_row(
+    kba_row: &mut [f32],
+    kbb_row: &mut [f32],
+    m_row: &[f32],
+    p_row: &[f32],
+    q_row: &[f32],
+    da_row: &[f32],
+    db_row: &[f32],
+    eps: f32,
+    chroma_eps: f32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        unsafe {
+            solve_guided_row_avx2(kba_row, kbb_row, m_row, p_row, q_row, da_row, db_row, eps, chroma_eps);
+        }
+        return;
+    }
+    solve_guided_row_inner(kba_row, kbb_row, m_row, p_row, q_row, da_row, db_row, eps, chroma_eps);
+}
+
+/// Chunked parallel row-streaming color-guided chroma denoiser: processes `STREAM_CHUNK_ROWS`
+/// rows per wave across all 7 independent `StreamingBoxFilter`s and row stages in parallel,
+/// keeping ~35 MB of L3-resident state (vs ~1.94 GB full-frame) with bit-exact arithmetic.
 fn chroma_guided_streaming(lab: &mut Image, amount: f64, pixel_scale: f64, s: &mut StreamingChromaScratch) {
     let (r, eps, chroma_eps, blend) = chroma_guided_params(amount, pixel_scale);
     let k = 2 * r + 1;
@@ -210,18 +430,20 @@ fn chroma_guided_streaming(lab: &mut Image, amount: f64, pixel_scale: f64, s: &m
     let w3 = w * 3;
     let w4 = w * 4;
     let hundred = 100f32;
-    let guide_ring_rows = 2 * r + 2;
+    let b = STREAM_CHUNK_ROWS;
+    let guide_ring_rows = 2 * r + b + 2;
 
-    ensure_len(&mut s.ma_row, w);
-    ensure_len(&mut s.mb_row, w);
     ensure_len(&mut s.guide_ring, guide_ring_rows * w3);
-    ensure_len(&mut s.means_row, w3);
-    ensure_len(&mut s.cov4_row, w4);
-    ensure_len(&mut s.cov2_row, w2);
-    ensure_len(&mut s.gp4_a_row, w4);
-    ensure_len(&mut s.gp4_b_row, w4);
-    ensure_len(&mut s.kb4_a_row, w4);
-    ensure_len(&mut s.kb4_b_row, w4);
+    ensure_len(&mut s.guide_chunk, b * w3);
+    ensure_len(&mut s.means_out, b * w3);
+    ensure_len(&mut s.cov4_in, b * w4);
+    ensure_len(&mut s.cov4_out, b * w4);
+    ensure_len(&mut s.cov2_in, b * w2);
+    ensure_len(&mut s.cov2_out, b * w2);
+    ensure_len(&mut s.gp4_a_in, b * w4);
+    ensure_len(&mut s.gp4_a_out, b * w4);
+    ensure_len(&mut s.gp4_b_in, b * w4);
+    ensure_len(&mut s.gp4_b_out, b * w4);
 
     s.box_means.reset(h, w, 3, k).expect("streaming box_means");
     s.box_cov4.reset(h, w, 4, k).expect("streaming box_cov4");
@@ -231,151 +453,265 @@ fn chroma_guided_streaming(lab: &mut Image, amount: f64, pixel_scale: f64, s: &m
     s.box_kb4_a.reset(h, w, 4, k).expect("streaming box_kb4_a");
     s.box_kb4_b.reset(h, w, 4, k).expect("streaming box_kb4_b");
 
-    let ma_row = &mut s.ma_row[..w];
-    let mb_row = &mut s.mb_row[..w];
     let guide_ring = &mut s.guide_ring[..guide_ring_rows * w3];
-    let means_row = &mut s.means_row[..w3];
-    let cov4_row = &mut s.cov4_row[..w4];
-    let cov2_row = &mut s.cov2_row[..w2];
-    let gp4_a_row = &mut s.gp4_a_row[..w4];
-    let gp4_b_row = &mut s.gp4_b_row[..w4];
-    let kb4_a_row = &mut s.kb4_a_row[..w4];
-    let kb4_b_row = &mut s.kb4_b_row[..w4];
+    let guide_chunk = &mut s.guide_chunk[..b * w3];
+    let means_out = &mut s.means_out[..b * w3];
+    let cov4_in = &mut s.cov4_in[..b * w4];
+    let cov4_out = &mut s.cov4_out[..b * w4];
+    let cov2_in = &mut s.cov2_in[..b * w2];
+    let cov2_out = &mut s.cov2_out[..b * w2];
+    let gp4_a_in = &mut s.gp4_a_in[..b * w4];
+    let gp4_a_out = &mut s.gp4_a_out[..b * w4];
+    let gp4_b_in = &mut s.gp4_b_in[..b * w4];
+    let gp4_b_out = &mut s.gp4_b_out[..b * w4];
+
+    let box_means = &mut s.box_means;
+    let box_cov4 = &mut s.box_cov4;
+    let box_cov2 = &mut s.box_cov2;
+    let box_gp4_a = &mut s.box_gp4_a;
+    let box_gp4_b = &mut s.box_gp4_b;
+    let box_kb4_a = &mut s.box_kb4_a;
+    let box_kb4_b = &mut s.box_kb4_b;
 
     let lab_s = lab.as_slice_mut().expect("contiguous Lab image");
+    let total_steps = h + 2 * r;
+    let parallel = rayon::current_num_threads() > 1;
 
-    for y in 0..h + 2 * r {
-        if y < h {
-            median5_row_channel(lab_s, ma_row, y, h, w, 3, 1, &mut s.median_scratch);
-            median5_row_channel(lab_s, mb_row, y, h, w, 3, 2, &mut s.median_scratch);
-            let lab_row = &lab_s[y * w3..(y + 1) * w3];
-            let g_slot = (y % guide_ring_rows) * w3;
-            let guide_row = &mut guide_ring[g_slot..g_slot + w3];
-            for ((((((g, c4), c2), gpa), gpb), l), (&av, &bv)) in guide_row
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(cov4_row.as_chunks_mut::<4>().0.iter_mut())
-                .zip(cov2_row.as_chunks_mut::<2>().0.iter_mut())
-                .zip(gp4_a_row.as_chunks_mut::<4>().0.iter_mut())
-                .zip(gp4_b_row.as_chunks_mut::<4>().0.iter_mut())
-                .zip(lab_row.as_chunks::<3>().0)
-                .zip(ma_row.iter().zip(mb_row.iter()))
-            {
-                let g0 = l[0] / hundred;
-                let g1 = av / hundred;
-                let g2 = bv / hundred;
-                g[0] = g0;
-                g[1] = g1;
-                g[2] = g2;
-                c4[0] = g0 * g0;
-                c4[1] = g1 * g0;
-                c4[2] = g2 * g0;
-                c4[3] = g1 * g1;
-                c2[0] = g1 * g2;
-                c2[1] = g2 * g2;
-                let pa = l[1];
-                gpa[0] = pa;
-                gpa[1] = g0 * pa;
-                gpa[2] = g1 * pa;
-                gpa[3] = g2 * pa;
-                let pb = l[2];
-                gpb[0] = pb;
-                gpb[1] = g0 * pb;
-                gpb[2] = g1 * pb;
-                gpb[3] = g2 * pb;
+    let mut y_start = 0usize;
+    while y_start < total_steps {
+        let y_end = (y_start + b).min(total_steps);
+        let n0 = y_end.min(h).saturating_sub(y_start);
+
+        if n0 > 0 {
+            let lab_ro: &[f32] = &*lab_s;
+            let fill_row =
+                |dy: usize,
+                 g_row: &mut [f32],
+                 c4_row: &mut [f32],
+                 c2_row: &mut [f32],
+                 gpa_row: &mut [f32],
+                 gpb_row: &mut [f32],
+                 ms: &mut Median5RowScratch,
+                 ma_row: &mut Vec<f32>,
+                 mb_row: &mut Vec<f32>| {
+                    let y = y_start + dy;
+                    if ma_row.len() < w {
+                        ma_row.resize(w, 0.0);
+                        mb_row.resize(w, 0.0);
+                    }
+                    let ma = &mut ma_row[..w];
+                    let mb = &mut mb_row[..w];
+                    median5_row_channel(lab_ro, ma, y, h, w, 3, 1, ms);
+                    median5_row_channel(lab_ro, mb, y, h, w, 3, 2, ms);
+                    let lab_row = &lab_ro[y * w3..(y + 1) * w3];
+                    for ((((((g, c4), c2), gpa), gpb), l), (&av, &bv)) in g_row
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(c4_row.as_chunks_mut::<4>().0.iter_mut())
+                        .zip(c2_row.as_chunks_mut::<2>().0.iter_mut())
+                        .zip(gpa_row.as_chunks_mut::<4>().0.iter_mut())
+                        .zip(gpb_row.as_chunks_mut::<4>().0.iter_mut())
+                        .zip(lab_row.as_chunks::<3>().0)
+                        .zip(ma.iter().zip(mb.iter()))
+                    {
+                        let g0 = l[0] / hundred;
+                        let g1 = av / hundred;
+                        let g2 = bv / hundred;
+                        g[0] = g0;
+                        g[1] = g1;
+                        g[2] = g2;
+                        c4[0] = g0 * g0;
+                        c4[1] = g1 * g0;
+                        c4[2] = g2 * g0;
+                        c4[3] = g1 * g1;
+                        c2[0] = g1 * g2;
+                        c2[1] = g2 * g2;
+                        let pa = l[1];
+                        gpa[0] = pa;
+                        gpa[1] = g0 * pa;
+                        gpa[2] = g1 * pa;
+                        gpa[3] = g2 * pa;
+                        let pb = l[2];
+                        gpb[0] = pb;
+                        gpb[1] = g0 * pb;
+                        gpb[2] = g1 * pb;
+                        gpb[3] = g2 * pb;
+                    }
+                };
+
+            if parallel && n0 > 1 {
+                guide_chunk[..n0 * w3]
+                    .par_chunks_mut(w3)
+                    .zip(cov4_in[..n0 * w4].par_chunks_mut(w4))
+                    .zip(cov2_in[..n0 * w2].par_chunks_mut(w2))
+                    .zip(gp4_a_in[..n0 * w4].par_chunks_mut(w4))
+                    .zip(gp4_b_in[..n0 * w4].par_chunks_mut(w4))
+                    .enumerate()
+                    .for_each(|(dy, ((((g, c4), c2), gpa), gpb))| {
+                        MEDIAN5_TLS.with(|cell| {
+                            let (ms, ma_row, mb_row) = &mut *cell.borrow_mut();
+                            fill_row(dy, g, c4, c2, gpa, gpb, ms, ma_row, mb_row);
+                        });
+                    });
+            } else {
+                MEDIAN5_TLS.with(|cell| {
+                    let (ms, ma_row, mb_row) = &mut *cell.borrow_mut();
+                    for (dy, ((((g, c4), c2), gpa), gpb)) in guide_chunk[..n0 * w3]
+                        .chunks_exact_mut(w3)
+                        .zip(cov4_in[..n0 * w4].chunks_exact_mut(w4))
+                        .zip(cov2_in[..n0 * w2].chunks_exact_mut(w2))
+                        .zip(gp4_a_in[..n0 * w4].chunks_exact_mut(w4))
+                        .zip(gp4_b_in[..n0 * w4].chunks_exact_mut(w4))
+                        .enumerate()
+                    {
+                        fill_row(dy, g, c4, c2, gpa, gpb, ms, ma_row, mb_row);
+                    }
+                });
             }
-            s.box_means.push_row(guide_row);
-            s.box_cov4.push_row(cov4_row);
-            s.box_cov2.push_row(cov2_row);
-            s.box_gp4_a.push_row(gp4_a_row);
-            s.box_gp4_b.push_row(gp4_b_row);
-        }
 
-        if y >= r && y - r < h {
-            s.box_means.pop_row(means_row);
-            s.box_cov4.pop_row(cov4_row);
-            s.box_cov2.pop_row(cov2_row);
-            s.box_gp4_a.pop_row(gp4_a_row);
-            s.box_gp4_b.pop_row(gp4_b_row);
-            for ((((((kba, kbb), m), p), q), da), db) in kb4_a_row
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(kb4_b_row.as_chunks_mut::<4>().0.iter_mut())
-                .zip(means_row.as_chunks::<3>().0)
-                .zip(cov4_row.as_chunks::<4>().0)
-                .zip(cov2_row.as_chunks::<2>().0)
-                .zip(gp4_a_row.as_chunks::<4>().0)
-                .zip(gp4_b_row.as_chunks::<4>().0)
-            {
-                let (m0, m1, m2) = (m[0], m[1], m[2]);
-                let a11 = p[0] - m0 * m0 + eps;
-                let a12 = p[1] - m0 * m1;
-                let a13 = p[2] - m0 * m2;
-                let a22 = p[3] - m1 * m1 + chroma_eps;
-                let a23 = q[0] - m1 * m2;
-                let a33 = q[1] - m2 * m2 + chroma_eps;
-                let i11 = a22 * a33 - a23 * a23;
-                let i12 = a13 * a23 - a12 * a33;
-                let i13 = a12 * a23 - a13 * a22;
-                let i22 = a11 * a33 - a13 * a13;
-                let i23 = a13 * a12 - a11 * a23;
-                let i33 = a11 * a22 - a12 * a12;
-                let det = a11 * i11 + a12 * i12 + a13 * i13;
-                let (l0, l1, l2) = (i11 / det, i12 / det, i13 / det);
-                let (h0, h1, h2) = (i22 / det, i23 / det, i33 / det);
-
-                let ca0 = da[1] - m0 * da[0];
-                let ca1 = da[2] - m1 * da[0];
-                let ca2 = da[3] - m2 * da[0];
-                let ka0 = l0 * ca0 + l1 * ca1 + l2 * ca2;
-                let ka1 = l1 * ca0 + h0 * ca1 + h1 * ca2;
-                let ka2 = l2 * ca0 + h1 * ca1 + h2 * ca2;
-                kba[0] = ka0;
-                kba[1] = ka1;
-                kba[2] = ka2;
-                kba[3] = da[0] - (ka0 * m0 + ka1 * m1 + ka2 * m2);
-
-                let cb0 = db[1] - m0 * db[0];
-                let cb1 = db[2] - m1 * db[0];
-                let cb2 = db[3] - m2 * db[0];
-                let kb0 = l0 * cb0 + l1 * cb1 + l2 * cb2;
-                let kb1 = l1 * cb0 + h0 * cb1 + h1 * cb2;
-                let kb2 = l2 * cb0 + h1 * cb1 + h2 * cb2;
-                kbb[0] = kb0;
-                kbb[1] = kb1;
-                kbb[2] = kb2;
-                kbb[3] = db[0] - (kb0 * m0 + kb1 * m1 + kb2 * m2);
-            }
-            s.box_kb4_a.push_row(kb4_a_row);
-            s.box_kb4_b.push_row(kb4_b_row);
-        }
-
-        if y >= 2 * r {
-            let y2 = y - 2 * r;
-            s.box_kb4_a.pop_row(kb4_a_row);
-            s.box_kb4_b.pop_row(kb4_b_row);
-            let g_slot = (y2 % guide_ring_rows) * w3;
-            let guide_row = &guide_ring[g_slot..g_slot + w3];
-            let lab_row = &mut lab_s[y2 * w3..(y2 + 1) * w3];
-            for (((l, kba), kbb), g) in lab_row
-                .as_chunks_mut::<3>()
-                .0
-                .iter_mut()
-                .zip(kb4_a_row.as_chunks::<4>().0)
-                .zip(kb4_b_row.as_chunks::<4>().0)
-                .zip(guide_row.as_chunks::<3>().0)
-            {
-                let (g0, g1, g2) = (g[0], g[1], g[2]);
-                let p1 = l[1];
-                let q1 = kba[0] * g0 + kba[1] * g1 + kba[2] * g2 + kba[3];
-                l[1] = p1 + (q1 - p1) * blend;
-                let p2 = l[2];
-                let q2 = kbb[0] * g0 + kbb[1] * g1 + kbb[2] * g2 + kbb[3];
-                l[2] = p2 + (q2 - p2) * blend;
+            let slot0 = y_start % guide_ring_rows;
+            let first_n = n0.min(guide_ring_rows - slot0);
+            guide_ring[slot0 * w3..(slot0 + first_n) * w3].copy_from_slice(&guide_chunk[..first_n * w3]);
+            if first_n < n0 {
+                let rem = n0 - first_n;
+                guide_ring[..rem * w3].copy_from_slice(&guide_chunk[first_n * w3..n0 * w3]);
             }
         }
+
+        let y_end_l1 = y_end.min(h + r);
+        let n1 = if y_start < y_end_l1 {
+            let g_in = &guide_chunk[..n0 * w3];
+            let c4_in = &cov4_in[..n0 * w4];
+            let c2_in = &cov2_in[..n0 * w2];
+            let gpa_in = &gp4_a_in[..n0 * w4];
+            let gpb_in = &gp4_b_in[..n0 * w4];
+            if parallel {
+                let ((n_c4, _), (_, _)) = rayon::join(
+                    || {
+                        rayon::join(
+                            || box_cov4.step_chunk(c4_in, cov4_out, y_start, y_end_l1),
+                            || box_gp4_a.step_chunk(gpa_in, gp4_a_out, y_start, y_end_l1),
+                        )
+                    },
+                    || {
+                        rayon::join(
+                            || box_gp4_b.step_chunk(gpb_in, gp4_b_out, y_start, y_end_l1),
+                            || {
+                                rayon::join(
+                                    || box_means.step_chunk(g_in, means_out, y_start, y_end_l1),
+                                    || box_cov2.step_chunk(c2_in, cov2_out, y_start, y_end_l1),
+                                )
+                            },
+                        )
+                    },
+                );
+                n_c4
+            } else {
+                let n = box_means.step_chunk(g_in, means_out, y_start, y_end_l1);
+                box_cov4.step_chunk(c4_in, cov4_out, y_start, y_end_l1);
+                box_cov2.step_chunk(c2_in, cov2_out, y_start, y_end_l1);
+                box_gp4_a.step_chunk(gpa_in, gp4_a_out, y_start, y_end_l1);
+                box_gp4_b.step_chunk(gpb_in, gp4_b_out, y_start, y_end_l1);
+                n
+            }
+        } else {
+            0
+        };
+
+        if n1 > 0 {
+            // Reuse gp4_a_in / gp4_b_in to store kb4_a / kb4_b inputs for Level-2 box filters.
+            if parallel && n1 > 1 {
+                gp4_a_in[..n1 * w4]
+                    .par_chunks_mut(w4)
+                    .zip(gp4_b_in[..n1 * w4].par_chunks_mut(w4))
+                    .zip(means_out[..n1 * w3].par_chunks(w3))
+                    .zip(cov4_out[..n1 * w4].par_chunks(w4))
+                    .zip(cov2_out[..n1 * w2].par_chunks(w2))
+                    .zip(gp4_a_out[..n1 * w4].par_chunks(w4))
+                    .zip(gp4_b_out[..n1 * w4].par_chunks(w4))
+                    .for_each(|((((((kba, kbb), m), p), q), da), db)| {
+                        solve_guided_row(kba, kbb, m, p, q, da, db, eps, chroma_eps);
+                    });
+            } else {
+                for ((((((kba, kbb), m), p), q), da), db) in gp4_a_in[..n1 * w4]
+                    .chunks_exact_mut(w4)
+                    .zip(gp4_b_in[..n1 * w4].chunks_exact_mut(w4))
+                    .zip(means_out[..n1 * w3].chunks_exact(w3))
+                    .zip(cov4_out[..n1 * w4].chunks_exact(w4))
+                    .zip(cov2_out[..n1 * w2].chunks_exact(w2))
+                    .zip(gp4_a_out[..n1 * w4].chunks_exact(w4))
+                    .zip(gp4_b_out[..n1 * w4].chunks_exact(w4))
+                {
+                    solve_guided_row(kba, kbb, m, p, q, da, db, eps, chroma_eps);
+                }
+            }
+        }
+
+        let y1_start = y_start.max(r) - r;
+        let y1_end = y_end.max(r) - r;
+        let n2 = if y1_start < y1_end {
+            let kba_in = &gp4_a_in[..n1 * w4];
+            let kbb_in = &gp4_b_in[..n1 * w4];
+            if parallel {
+                let (na, _) = rayon::join(
+                    || box_kb4_a.step_chunk(kba_in, gp4_a_out, y1_start, y1_end),
+                    || box_kb4_b.step_chunk(kbb_in, gp4_b_out, y1_start, y1_end),
+                );
+                na
+            } else {
+                let na = box_kb4_a.step_chunk(kba_in, gp4_a_out, y1_start, y1_end);
+                box_kb4_b.step_chunk(kbb_in, gp4_b_out, y1_start, y1_end);
+                na
+            }
+        } else {
+            0
+        };
+
+        if n2 > 0 {
+            let y2_first = y_start.max(2 * r) - 2 * r;
+            let guide_ro: &[f32] = &*guide_ring;
+            let blend_row = |dy: usize, lab_row: &mut [f32], kba_row: &[f32], kbb_row: &[f32]| {
+                let g_slot = ((y2_first + dy) % guide_ring_rows) * w3;
+                let guide_row = &guide_ro[g_slot..g_slot + w3];
+                for (((l, kba), kbb), g) in lab_row
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(kba_row.as_chunks::<4>().0)
+                    .zip(kbb_row.as_chunks::<4>().0)
+                    .zip(guide_row.as_chunks::<3>().0)
+                {
+                    let (g0, g1, g2) = (g[0], g[1], g[2]);
+                    let p1 = l[1];
+                    let q1 = kba[0] * g0 + kba[1] * g1 + kba[2] * g2 + kba[3];
+                    l[1] = p1 + (q1 - p1) * blend;
+                    let p2 = l[2];
+                    let q2 = kbb[0] * g0 + kbb[1] * g1 + kbb[2] * g2 + kbb[3];
+                    l[2] = p2 + (q2 - p2) * blend;
+                }
+            };
+            let lab_dst = &mut lab_s[y2_first * w3..(y2_first + n2) * w3];
+            if parallel && n2 > 1 {
+                lab_dst
+                    .par_chunks_mut(w3)
+                    .zip(gp4_a_out[..n2 * w4].par_chunks(w4))
+                    .zip(gp4_b_out[..n2 * w4].par_chunks(w4))
+                    .enumerate()
+                    .for_each(|(dy, ((lab_row, kba), kbb))| blend_row(dy, lab_row, kba, kbb));
+            } else {
+                for (dy, ((lab_row, kba), kbb)) in lab_dst
+                    .chunks_exact_mut(w3)
+                    .zip(gp4_a_out[..n2 * w4].chunks_exact(w4))
+                    .zip(gp4_b_out[..n2 * w4].chunks_exact(w4))
+                    .enumerate()
+                {
+                    blend_row(dy, lab_row, kba, kbb);
+                }
+            }
+        }
+
+        y_start = y_end;
     }
 }
 
@@ -768,7 +1104,7 @@ mod streaming_tests {
                 assert_eq!(
                     a.to_bits(),
                     b.to_bits(),
-                    "streaming vs full mismatch at elem {idx} for {h}x{w} amount={amount} scale={scale}: {a} vs {b}"
+                    "parallel streaming vs full mismatch at elem {idx} for {h}x{w} amount={amount} scale={scale}: {a} vs {b}"
                 );
             }
         }

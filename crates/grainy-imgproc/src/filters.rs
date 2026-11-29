@@ -1248,6 +1248,25 @@ impl StreamingBoxFilter {
         dispatch_box_vert_step(self.use_avx2, out_row, &mut self.sums[..self.row_len], add_row, rem_row, self.scale);
         self.emitted += 1;
     }
+
+    /// Advance this filter through pipeline steps `y_start..y_end` (`0 <= y_start <= y_end <= h + r`),
+    /// pushing `src_chunk` rows for `y < h` and emitting filtered rows into `dst_chunk` for
+    /// `y >= r && y - r < h`. Returns the number of output rows written.
+    pub fn step_chunk(&mut self, src_chunk: &[f32], dst_chunk: &mut [f32], y_start: usize, y_end: usize) -> usize {
+        let row_len = self.row_len;
+        let mut dst_i = 0usize;
+        for y in y_start..y_end {
+            if y < self.h {
+                let src_i = y - y_start;
+                self.push_row(&src_chunk[src_i * row_len..(src_i + 1) * row_len]);
+            }
+            if y >= self.r && y - self.r < self.h {
+                self.pop_row(&mut dst_chunk[dst_i * row_len..(dst_i + 1) * row_len]);
+                dst_i += 1;
+            }
+        }
+        dst_i
+    }
 }
 
 /// Port of cv2.blur: normalized CV_32F box filtering.
@@ -1595,6 +1614,81 @@ fn median5_row_channel_inner(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn sort2_v(
+    a: std::arch::x86_64::__m256i,
+    b: std::arch::x86_64::__m256i,
+) -> (std::arch::x86_64::__m256i, std::arch::x86_64::__m256i) {
+    use std::arch::x86_64::*;
+    (_mm256_min_epi32(a, b), _mm256_max_epi32(a, b))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn sort4_v(
+    mut a: std::arch::x86_64::__m256i,
+    mut b: std::arch::x86_64::__m256i,
+    mut c: std::arch::x86_64::__m256i,
+    mut d: std::arch::x86_64::__m256i,
+) -> [std::arch::x86_64::__m256i; 4] {
+    (a, b) = sort2_v(a, b);
+    (c, d) = sort2_v(c, d);
+    (a, c) = sort2_v(a, c);
+    (b, d) = sort2_v(b, d);
+    (b, c) = sort2_v(b, c);
+    [a, b, c, d]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn sort5_v(
+    mut a: std::arch::x86_64::__m256i,
+    mut b: std::arch::x86_64::__m256i,
+    mut c: std::arch::x86_64::__m256i,
+    mut d: std::arch::x86_64::__m256i,
+    mut e: std::arch::x86_64::__m256i,
+) -> [std::arch::x86_64::__m256i; 5] {
+    (a, b) = sort2_v(a, b);
+    (d, e) = sort2_v(d, e);
+    (c, e) = sort2_v(c, e);
+    (c, d) = sort2_v(c, d);
+    (a, d) = sort2_v(a, d);
+    (a, c) = sort2_v(a, c);
+    (b, e) = sort2_v(b, e);
+    (b, d) = sort2_v(b, d);
+    (b, c) = sort2_v(b, c);
+    [a, b, c, d, e]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn f32_to_sortable_v(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let b = _mm256_castps_si256(v);
+    let mask = _mm256_srli_epi32(_mm256_srai_epi32(b, 31), 1);
+    _mm256_xor_si256(b, mask)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn sortable_to_f32_v(s: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let mask = _mm256_srli_epi32(_mm256_srai_epi32(s, 31), 1);
+    _mm256_castsi256_ps(_mm256_xor_si256(s, mask))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 fn median5_row_channel_avx2(
@@ -1607,7 +1701,126 @@ fn median5_row_channel_avx2(
     ch: usize,
     scratch: &mut Median5RowScratch,
 ) {
-    median5_row_channel_inner(src, dst_row, y, h, w, c, ch, scratch);
+    use std::arch::x86_64::*;
+    let row_len = w * c;
+    let pad_w = w + 4;
+    if scratch.k0.len() < pad_w {
+        scratch.k0.resize(pad_w, 0);
+        scratch.k1.resize(pad_w, 0);
+        scratch.k2.resize(pad_w, 0);
+        scratch.k3.resize(pad_w, 0);
+        scratch.k4.resize(pad_w, 0);
+    }
+    let k0 = &mut scratch.k0[..pad_w];
+    let k1 = &mut scratch.k1[..pad_w];
+    let k2 = &mut scratch.k2[..pad_w];
+    let k3 = &mut scratch.k3[..pad_w];
+    let k4 = &mut scratch.k4[..pad_w];
+
+    let y0 = y.saturating_sub(2);
+    let y1 = y.saturating_sub(1);
+    let y2 = y;
+    let y3 = (y + 1).min(h - 1);
+    let y4 = (y + 2).min(h - 1);
+    let s0 = &src[y0 * row_len..(y0 + 1) * row_len];
+    let s1 = &src[y1 * row_len..(y1 + 1) * row_len];
+    let s2 = &src[y2 * row_len..(y2 + 1) * row_len];
+    let s3 = &src[y3 * row_len..(y3 + 1) * row_len];
+    let s4 = &src[y4 * row_len..(y4 + 1) * row_len];
+
+    let body = w / 8 * 8;
+    let mut x = 0usize;
+    unsafe {
+        while x < body {
+            let mut v0 = [0.0f32; 8];
+            let mut v1 = [0.0f32; 8];
+            let mut v2 = [0.0f32; 8];
+            let mut v3 = [0.0f32; 8];
+            let mut v4 = [0.0f32; 8];
+            for lane in 0..8 {
+                let idx = (x + lane) * c + ch;
+                v0[lane] = s0[idx];
+                v1[lane] = s1[idx];
+                v2[lane] = s2[idx];
+                v3[lane] = s3[idx];
+                v4[lane] = s4[idx];
+            }
+            let s = sort5_v(
+                f32_to_sortable_v(_mm256_loadu_ps(v0.as_ptr())),
+                f32_to_sortable_v(_mm256_loadu_ps(v1.as_ptr())),
+                f32_to_sortable_v(_mm256_loadu_ps(v2.as_ptr())),
+                f32_to_sortable_v(_mm256_loadu_ps(v3.as_ptr())),
+                f32_to_sortable_v(_mm256_loadu_ps(v4.as_ptr())),
+            );
+            _mm256_storeu_si256(k0.as_mut_ptr().add(x + 2).cast::<__m256i>(), s[0]);
+            _mm256_storeu_si256(k1.as_mut_ptr().add(x + 2).cast::<__m256i>(), s[1]);
+            _mm256_storeu_si256(k2.as_mut_ptr().add(x + 2).cast::<__m256i>(), s[2]);
+            _mm256_storeu_si256(k3.as_mut_ptr().add(x + 2).cast::<__m256i>(), s[3]);
+            _mm256_storeu_si256(k4.as_mut_ptr().add(x + 2).cast::<__m256i>(), s[4]);
+            x += 8;
+        }
+    }
+    for x in body..w {
+        let idx = x * c + ch;
+        let s = sort5_i32(
+            f32_to_sortable(s0[idx]),
+            f32_to_sortable(s1[idx]),
+            f32_to_sortable(s2[idx]),
+            f32_to_sortable(s3[idx]),
+            f32_to_sortable(s4[idx]),
+        );
+        k0[x + 2] = s[0];
+        k1[x + 2] = s[1];
+        k2[x + 2] = s[2];
+        k3[x + 2] = s[3];
+        k4[x + 2] = s[4];
+    }
+    for arr in [&mut *k0, &mut *k1, &mut *k2, &mut *k3, &mut *k4] {
+        let left = arr[2];
+        let right = arr[w + 1];
+        arr[0] = left;
+        arr[1] = left;
+        arr[w + 2] = right;
+        arr[w + 3] = right;
+    }
+
+    let mut x = 0usize;
+    unsafe {
+        let load = |arr: &[i32], off: usize| _mm256_loadu_si256(arr.as_ptr().add(off).cast::<__m256i>());
+        while x < body {
+            let r0 = sort5_v(load(k0, x), load(k0, x + 1), load(k0, x + 2), load(k0, x + 3), load(k0, x + 4));
+            let r1 = sort5_v(load(k1, x), load(k1, x + 1), load(k1, x + 2), load(k1, x + 3), load(k1, x + 4));
+            let r2 = sort5_v(load(k2, x), load(k2, x + 1), load(k2, x + 2), load(k2, x + 3), load(k2, x + 4));
+            let r3 = sort5_v(load(k3, x), load(k3, x + 1), load(k3, x + 2), load(k3, x + 3), load(k3, x + 4));
+            let r4 = sort5_v(load(k4, x), load(k4, x + 1), load(k4, x + 2), load(k4, x + 3), load(k4, x + 4));
+            let m = sort5_v(r4[0], r3[1], r2[2], r1[3], r0[4]);
+            let u = sort4_v(r3[0], r2[1], r1[2], r0[3]);
+            let l = sort4_v(r4[1], r3[2], r2[3], r1[4]);
+            let (a0, b0) = sort2_v(u[0], l[3]);
+            let (a1, b1) = sort2_v(u[1], l[2]);
+            let (a2, b2) = sort2_v(u[2], l[1]);
+            let (a3, b3) = sort2_v(u[3], l[0]);
+            let a = sort4_v(a0, a1, a2, a3);
+            let b = sort4_v(b0, b1, b2, b3);
+            let med = _mm256_max_epi32(
+                _mm256_max_epi32(
+                    _mm256_max_epi32(a[1], _mm256_min_epi32(a[2], m[4])),
+                    _mm256_max_epi32(_mm256_min_epi32(a[3], m[3]), _mm256_min_epi32(b[0], m[2])),
+                ),
+                _mm256_max_epi32(_mm256_min_epi32(b[1], m[1]), _mm256_min_epi32(b[2], m[0])),
+            );
+            _mm256_storeu_ps(dst_row.as_mut_ptr().add(x), sortable_to_f32_v(med));
+            x += 8;
+        }
+    }
+    for x in body..w {
+        let col0 = [k0[x], k1[x], k2[x], k3[x], k4[x]];
+        let col1 = [k0[x + 1], k1[x + 1], k2[x + 1], k3[x + 1], k4[x + 1]];
+        let col2 = [k0[x + 2], k1[x + 2], k2[x + 2], k3[x + 2], k4[x + 2]];
+        let col3 = [k0[x + 3], k1[x + 3], k2[x + 3], k3[x + 3], k4[x + 3]];
+        let col4 = [k0[x + 4], k1[x + 4], k2[x + 4], k3[x + 4], k4[x + 4]];
+        dst_row[x] = sortable_to_f32(median5_from_sorted_cols(col0, col1, col2, col3, col4));
+    }
 }
 
 /// Compute one row `y` of a 5×5 `BORDER_REPLICATE` float32 median blur on channel `ch` of a
