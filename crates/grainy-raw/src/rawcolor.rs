@@ -83,6 +83,9 @@ pub struct CameraInfo {
     /// Apple ProRAW / DNG 1.6 `ProfileGainTableMap` (tag 52525) spatially-varying gain map.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gain_table_map: Option<crate::proraw::ProfileGainTableMap>,
+    /// Sensor-to-display transform used by spatial profiles. The photo already stores its EXIF orientation.
+    #[serde(skip)]
+    pub sensor_flip: i32,
     /// rawcolor.decode camera metadata (make, camera, format, unique_camera).
     #[serde(flatten)]
     pub metadata: serde_json::Map<String, Value>,
@@ -98,8 +101,18 @@ impl Default for CameraInfo {
             calibration_signature: None,
             base_profile: None,
             gain_table_map: None,
+            sensor_flip: 0,
             metadata: Default::default(),
         }
+    }
+}
+impl CameraInfo {
+    /// Restore the runtime sensor transform from an offline preview's existing photo metadata.
+    pub fn from_offline(raw_info: Value, orientation: Option<u64>) -> serde_json::Result<Self> {
+        let mut info: Self = serde_json::from_value(raw_info)?;
+        info.sensor_flip =
+            (0..8).find(|&flip| Some(u64::from(crate::exif_orientation(flip))) == orientation).unwrap_or(0);
+        Ok(info)
     }
 }
 /// Port of rawcolor.CameraSource, keeping owned sensor pixels and calibration together.
@@ -303,8 +316,8 @@ pub fn develop_camera(source: &CameraSource, s: &Settings) -> Result<Image> {
     }
     let profile_gain = (has_record || s.bool("embedded_gain_map")).then_some(p.gain_map.as_ref()).flatten();
     if let Some(map) = profile_gain.or(info.gain_table_map.as_ref()) {
-        let flip = info.metadata.get("gain_map_flip").and_then(Value::as_i64).unwrap_or(0);
-        map.apply_oriented(&mut a, flip as i32);
+        let flip = info.metadata.get("gain_map_flip").and_then(Value::as_i64).map_or(info.sensor_flip, |v| v as i32);
+        map.apply_oriented(&mut a, flip);
     }
     if has_record {
         let hs = dcp::interpolate_table(&p, dcp::weight(&p, t, Some(white))?)?;
@@ -404,6 +417,8 @@ pub fn retarget(s: &Settings, metadata: &Value) -> Result<Settings> {
         result.set("raw_mode", "legacy");
         result.set("raw_neutral", Value::Null);
         result.set("dcp_profile", Value::Null);
+        result.0.remove("embedded_gain_map");
+        result.0.remove("dcp_amount");
     } else if s.bool("dcp_profile") && !dcp::camera_matches(&dcp::compiled(s.value("dcp_profile"))?, metadata) {
         result.set("dcp_profile", Value::Null);
     }
@@ -597,6 +612,7 @@ pub fn decode(
         xyz_to_camera: std::array::from_fn(|i| m.rgb_xyz_matrix[i].map(f64::from)),
         neutral: gains.map(|v| gains[1] / v),
         daylight_neutral: daylight.map(|v| daylight[1] / v),
+        sensor_flip: m.flip,
         ..Default::default()
     };
     for key in ["make", "camera", "format"] {
@@ -606,10 +622,7 @@ pub fn decode(
     }
     if let Some(path) = path {
         read_dng_calibration(path, &mut info)?;
-        if m.flip != 0
-            || info.gain_table_map.is_some()
-            || info.base_profile.as_ref().is_some_and(|p| p.gain_map.is_some())
-        {
+        if info.gain_table_map.is_some() {
             info.metadata.insert("gain_map_flip".into(), m.flip.into());
         }
     }
@@ -631,6 +644,17 @@ pub fn decode(
 #[cfg(test)]
 mod performance_tests {
     use super::*;
+
+    #[test]
+    fn offline_sensor_orientation_round_trips_without_changing_raw_metadata() {
+        let original = serde_json::to_value(CameraInfo::default()).unwrap();
+        for flip in 0..8 {
+            let orientation = u64::from(crate::exif_orientation(flip));
+            let info = CameraInfo::from_offline(original.clone(), Some(orientation)).unwrap();
+            assert_eq!(info.sensor_flip, flip);
+            assert_eq!(serde_json::to_value(info).unwrap(), original);
+        }
+    }
 
     #[test]
     fn median_network_covers_every_ordering() {

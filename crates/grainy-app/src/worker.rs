@@ -1364,8 +1364,11 @@ pub fn offline_photo(directory: &Path, id: i64, settings: &Settings) -> Result<g
     }
     let pixels = image(pixels)?;
     let photo = if grainy_core::settings::truthy(&info["raw_native"]) {
-        let raw: grainy_raw::rawcolor::CameraInfo =
-            serde_json::from_value(info["raw_info"].clone()).map_err(|e| e.to_string())?;
+        let raw = grainy_raw::rawcolor::CameraInfo::from_offline(
+            info["raw_info"].clone(),
+            info["source_orientation"].as_u64(),
+        )
+        .map_err(|e| e.to_string())?;
         Photo::Camera(Box::new(grainy_engine::CameraSource::new(pixels, raw).map_err(|e| e.to_string())?))
     } else {
         Photo::Linear(pixels)

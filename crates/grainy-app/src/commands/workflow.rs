@@ -280,9 +280,11 @@ fn offline(directory: &Path, ident: i64, settings: &Settings) -> Result<Photo, F
     let image = Array3::from_shape_vec(pixels.shape, pixels.values).map_err(|e| failure("ValueError", e))?;
     let info = info.as_object().cloned().unwrap_or_default();
     if info.get("raw_native").is_some_and(grainy_core::settings::truthy) {
-        let raw: grainy_raw::rawcolor::CameraInfo =
-            serde_json::from_value(info.get("raw_info").cloned().unwrap_or_default())
-                .map_err(|e| failure("ValueError", e))?;
+        let raw = grainy_raw::rawcolor::CameraInfo::from_offline(
+            info.get("raw_info").cloned().unwrap_or_default(),
+            info.get("source_orientation").and_then(Value::as_u64),
+        )
+        .map_err(|e| failure("ValueError", e))?;
         return Ok(Photo::Camera(Box::new(CameraSource::new(image, raw).map_err(|e| failure("ValueError", e))?)));
     }
     Ok(Photo::Linear(image))

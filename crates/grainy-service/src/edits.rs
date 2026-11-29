@@ -347,6 +347,8 @@ pub fn raw_retarget(settings: &Value, info: &Value, fitting: &dyn Fitting) -> Re
         result.insert("raw_mode".into(), "legacy".into());
         result.insert("raw_neutral".into(), Value::Null);
         result.insert("dcp_profile".into(), Value::Null);
+        result.remove("embedded_gain_map");
+        result.remove("dcp_amount");
     } else if let Some(profile) = result.get("dcp_profile").filter(|v| truthy(v)) {
         if !fitting.camera_matches(profile, info) {
             result.insert("dcp_profile".into(), Value::Null);

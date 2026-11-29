@@ -515,7 +515,10 @@ pub fn load_offline(
             return Err(invalid("offline preview belongs to a different source"));
         }
     }
-    let enabled = settings.str("raw_mode") != "legacy" || settings.bool("dcp_profile") || settings.bool("negative");
+    let enabled = settings.str("raw_mode") != "legacy"
+        || settings.bool("dcp_profile")
+        || settings.bool("embedded_gain_map")
+        || settings.bool("negative");
     if !enabled {
         if let Some(legacy) = packet.legacy_pixels {
             source = legacy;
