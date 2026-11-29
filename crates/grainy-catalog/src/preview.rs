@@ -32,6 +32,10 @@ pub fn snapshot(directory: impl AsRef<Path>, id: i64, full: bool) -> Result<Opti
 /// Read catalogue rows from a private database snapshot and preview signatures from the original library.
 pub fn snapshot_from(database_folder: &Path, directory: &Path, id: i64, full: bool) -> Result<Option<Value>> {
     let c = Catalog::open_reader(database_folder)?;
+    snapshot_on(&c, directory, id, full)
+}
+
+fn snapshot_on(c: &Catalog, directory: &Path, id: i64, full: bool) -> Result<Option<Value>> {
     let columns = if full { "p.path,s.token,p.edits,p.metadata" } else { "p.path,s.token" };
     let Some(mut value) = c
         .rows(&format!("SELECT {columns} FROM photos p JOIN preview_state s ON s.photo_id=p.id WHERE p.id=?"), [id])?
@@ -66,7 +70,7 @@ pub struct Inspection {
     /// JSON fields `rebuild`, `status`, `snapshot`, `color_space` from `preview_store.inspect`.
     pub state: Value,
 }
-fn check_jpeg(payload: &[u8]) -> Result<()> {
+fn decode_jpeg(payload: &[u8]) -> Result<image::DynamicImage> {
     if payload.len() > 4 * 1024 * 1024 {
         return Err(invalid("thumbnail too large"));
     }
@@ -76,8 +80,7 @@ fn check_jpeg(payload: &[u8]) -> Result<()> {
     limits.max_image_height = Some(2048);
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
-    reader.decode().map_err(|e| invalid(format!("invalid thumbnail: {e}")))?;
-    Ok(())
+    reader.decode().map_err(|e| invalid(format!("invalid thumbnail: {e}")))
 }
 /// Port of `preview_store.inspect`, including useful stale/offline renders and stamp limits.
 pub fn inspect(directory: impl AsRef<Path>, id: i64) -> Result<Inspection> {
@@ -102,6 +105,16 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Port of `preview_store.inspect` with an already captured snapshot for worker/test isolation.
 pub fn inspect_snapshot(directory: impl AsRef<Path>, id: i64, current: Option<Value>) -> Result<Inspection> {
+    inspect_snapshot_with_image(directory, id, current, drop)
+}
+
+/// Inspect the packet and hand its validated pixels to the screen renderer without decoding twice.
+pub fn inspect_snapshot_with_image(
+    directory: impl AsRef<Path>,
+    id: i64,
+    current: Option<Value>,
+    decoded: impl FnOnce(image::DynamicImage),
+) -> Result<Inspection> {
     let Some(current) = current else {
         return Ok(Inspection {
             image: None,
@@ -114,8 +127,8 @@ pub fn inspect_snapshot(directory: impl AsRef<Path>, id: i64, current: Option<Va
     let mut color_space = "sRGB".to_owned();
     let attempt = (|| -> Result<()> {
         let payload = read_bounded(&jpeg, 4 * 1024 * 1024, "thumbnail too large")?;
-        check_jpeg(&payload)?;
-        image = Some(payload.clone());
+        decoded(decode_jpeg(&payload)?);
+        let payload = image.insert(payload);
         let stamp_bytes = read_bounded(&stamp, 8192, "thumbnail stamp too large")?;
         let meta: Value = serde_json::from_slice(&stamp_bytes)?;
         object(&meta)?;
@@ -130,7 +143,7 @@ pub fn inspect_snapshot(directory: impl AsRef<Path>, id: i64, current: Option<Va
         valid = json::equivalent(&meta["version"], &json!(VERSION))
             && meta["token"] == current["token"]
             && meta["path"] == current["path"]
-            && meta["sha256"] == profiles::hash(&payload);
+            && meta["sha256"] == profiles::hash(payload);
         if !current["source"].is_null() {
             valid = valid && json::equivalent(&meta["source"], &current["source"]);
         } else if !current["offline"].is_null() && meta["source"].is_null() {
@@ -201,14 +214,24 @@ pub fn publish(
     cancel: Option<&AtomicBool>,
     color_space: &str,
 ) -> Result<bool> {
+    publish_with(directory.as_ref(), state, jpeg_payload, cancel, color_space, None)
+}
+
+fn publish_with(
+    directory: &Path,
+    state: &Value,
+    jpeg_payload: &[u8],
+    cancel: Option<&AtomicBool>,
+    color_space: &str,
+    connection: Option<&rusqlite::Connection>,
+) -> Result<bool> {
     if cancelled(cancel) {
         return Ok(false);
     }
     if !["sRGB", "ProPhoto RGB"].contains(&color_space) {
         return Err(invalid("unsupported thumbnail color space"));
     }
-    check_jpeg(jpeg_payload)?;
-    let directory = directory.as_ref();
+    decode_jpeg(jpeg_payload)?;
     let id = integer(&state["id"])?;
     let path = string(&state["path"])?;
     string(&state["token"])?;
@@ -227,9 +250,15 @@ pub fn publish(
     let work = (|| -> Result<bool> {
         write_synced(&temp, jpeg_payload)?;
         write_synced(&temp_meta, json::dumps(&stamp, true, false, false).as_bytes())?;
-        let db = crate::query::open_connection(&directory.join("catalog.sqlite"))?;
-        db.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<bool> {
+        let owned;
+        let db = match connection {
+            Some(db) => db,
+            None => {
+                owned = crate::query::open_connection(&directory.join("catalog.sqlite"))?;
+                &owned
+            }
+        };
+        crate::transaction::run(db, true, || -> Result<bool> {
             let row = db
                 .prepare("SELECT p.path,s.token FROM photos p JOIN preview_state s ON p.id=s.photo_id WHERE p.id=?")?
                 .query_map([id], crate::row_value)?
@@ -266,13 +295,7 @@ pub fn publish(
                 ],
             )?;
             Ok(true)
-        })();
-        if matches!(result, Ok(true)) {
-            db.execute_batch("COMMIT")?;
-        } else {
-            db.execute_batch("ROLLBACK")?;
-        }
-        result
+        })
     })();
     let _ = fs::remove_file(temp);
     let _ = fs::remove_file(temp_meta);
@@ -288,14 +311,38 @@ pub fn store_render(
     offline: &Value,
     color_space: &str,
 ) -> Result<bool> {
-    let Some(state) = snapshot(&directory, id, true)? else { return Ok(false) };
-    if !json::equivalent(&state["settings"], &Value::Object(settings_value.0.clone()))
-        || state["source"] != *source
-        || state["offline"] != *offline
-    {
-        return Ok(false);
-    }
+    let directory = directory.as_ref();
+    let state = snapshot(directory, id, true)?;
+    let Some(state) = matching_render(state, settings_value, source, offline) else { return Ok(false) };
     publish(directory, &state, jpeg, None, color_space)
+}
+
+/// Validate and publish an import thumbnail on the importing catalogue connection. An outer
+/// IMMEDIATE transaction can durably commit several packet registrations together.
+pub fn store_render_on(
+    catalog: &Catalog,
+    id: i64,
+    settings: &Settings,
+    jpeg: &[u8],
+    source: &Value,
+    offline: &Value,
+    color_space: &str,
+) -> Result<bool> {
+    if catalog.is_reader() {
+        return Err(invalid("catalog is read-only"));
+    }
+    let directory = catalog.directory();
+    let state = snapshot_on(catalog, directory, id, true)?;
+    let Some(state) = matching_render(state, settings, source, offline) else { return Ok(false) };
+    publish_with(directory, &state, jpeg, None, color_space, Some(catalog.connection()))
+}
+
+fn matching_render(state: Option<Value>, settings: &Settings, source: &Value, offline: &Value) -> Option<Value> {
+    state.filter(|state| {
+        json::equivalent(&state["settings"], &Value::Object(settings.0.clone()))
+            && state["source"] == *source
+            && state["offline"] == *offline
+    })
 }
 
 /// Stored array in `preview_store.load_offline` NPZ packets (C-order H×W×3).

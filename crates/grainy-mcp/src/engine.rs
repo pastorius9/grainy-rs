@@ -9,7 +9,7 @@ use std::path::Path;
 use grainy_core::{Image, Settings};
 use grainy_engine::files::{load_photo, Photo};
 use grainy_engine::{CameraSource, Externals, Options, Output};
-use grainy_service::auto::{auto_values, AutoKind, AutoSource};
+use grainy_service::auto::{batch_auto_values, AutoKind, AutoSource};
 use grainy_service::targets::{access, Access};
 use grainy_service::{Error, Failure};
 use ndarray::{Array2, Array3};
@@ -135,8 +135,7 @@ pub fn render_preview(record: &Value, longest: usize, directory: &Path) -> Resul
     if longest == 0 {
         return Err(Error::Failed(failed("ValueError", "longest must be positive")));
     }
-    let map = settings_of(record);
-    let settings = Settings(map.clone());
+    let settings = Settings(settings_of(record));
     let size = 4096.min(1024.max(longest.saturating_mul(2)));
     let (photo, info) = source(record, &settings, size, directory).map_err(Error::Failed)?;
     let saved = get(record, "info");
@@ -152,11 +151,17 @@ pub fn render_preview(record: &Value, longest: usize, directory: &Path) -> Resul
         externals: Externals::default(),
         ..Options::default()
     };
-    let working =
-        grainy_engine::develop(photo.source(), &map, &options).map_err(|e| Error::Failed(develop_failure(&e)))?;
-    let space = settings.str("working_space").to_owned();
-    let mut rgb = grainy_cms::output_rgb(&working, &space, grainy_cms::Destination::Named("sRGB"))
-        .map_err(|e| Error::Failed(failed("ValueError", e)))?;
+    let working = grainy_engine::develop(photo.source(), &settings.0, &options)
+        .map_err(|e| Error::Failed(develop_failure(&e)))?;
+    let space = settings.str("working_space");
+    // An SDR working result is already clipped. For sRGB this is the complete output_rgb
+    // conversion; HDR keeps its working-output clipping and ProPhoto keeps its ICC transform.
+    let mut rgb = if space != "ProPhoto" && !grainy_engine::working_settings(&settings.0).bool("hdr") {
+        working
+    } else {
+        grainy_cms::output_rgb(&working, space, grainy_cms::Destination::Named("sRGB"))
+            .map_err(|e| Error::Failed(failed("ValueError", e)))?
+    };
     let (h, w, _) = rgb.dim();
     if h.max(w) > longest {
         rgb = grainy_codecs::resize_float(&rgb, longest).map_err(|e| Error::Failed(failed("ValueError", e)))?;
@@ -183,15 +188,11 @@ pub fn cached_thumbnail(directory: &Path, ident: i64) -> Result<Option<Array3<u8
     if h == 0 || w == 0 || channels == 0 || decoded.pixels.len() < expected {
         return Ok(None);
     }
-    let mut pixels = Array3::<u8>::zeros((h, w, 3));
-    for y in 0..h {
-        for x in 0..w {
-            let at = (y * w + x) * channels;
-            for c in 0..3 {
-                pixels[[y, x, c]] = decoded.pixels[at + if channels == 1 { 0 } else { c.min(channels - 1) }];
-            }
-        }
-    }
+    let mut pixels = if channels == 3 {
+        Array3::from_shape_vec((h, w, 3), decoded.pixels).map_err(|e| Error::Failed(failed("OSError", e)))?
+    } else {
+        Array3::from_shape_fn((h, w, 3), |(y, x, c)| decoded.pixels[(y * w + x) * channels + c.min(channels - 1)])
+    };
     if get(state, "color_space").as_str() == Some("ProPhoto RGB") {
         let image = pixels.mapv(|v| f32::from(v) / 255.0);
         let source = grainy_cms::profile("ProPhoto RGB").map_err(|e| Error::Failed(failed("ValueError", e)))?;
@@ -228,6 +229,7 @@ pub(crate) enum AutoValue {
     Sample(Array2<f32>),
 }
 
+#[derive(Clone)]
 struct AutoEngine<'a> {
     kind: AutoKind,
     amount: f64,
@@ -240,6 +242,9 @@ impl AutoSource for AutoEngine<'_> {
 
     fn load(&mut self, record: &Value, path: &Path) -> Result<Photo, Failure> {
         let settings = Settings(settings_of(record));
+        if matches!(self.kind, AutoKind::Tone | AutoKind::Color) {
+            return grainy_engine::files::library::auto_source(path, &settings).map_err(|e| files_failure(&e));
+        }
         let loaded = load_photo(path, Some(720), &settings).map_err(|e| files_failure(&e))?;
         Ok(loaded.photo)
     }
@@ -309,12 +314,13 @@ pub(crate) fn auto_outcome(
 ) -> AutoOutcome {
     let mut engine = AutoEngine { kind, amount, directory };
     let mut progress = |n: usize| job.set_done(n as i64);
-    let (values, errors) = match auto_values(load, &mut engine, Some(&job.cancel), Some(&mut progress), false) {
-        Err(error) => {
-            return AutoOutcome::Failed(format!("could not read or compute: {}", crate::util::english(&error)))
-        }
-        Ok(pair) => pair,
-    };
+    let (values, errors) =
+        match batch_auto_values(kind, load, &mut engine, Some(&job.cancel), Some(&mut progress), false) {
+            Err(error) => {
+                return AutoOutcome::Failed(format!("could not read or compute: {}", crate::util::english(&error)))
+            }
+            Ok(pair) => pair,
+        };
     let Some(values) = values else { return AutoOutcome::Cancelled };
     let normal = |value: Value| grainy_service::normalized(&value).unwrap_or(value);
     if kind == AutoKind::Roll {

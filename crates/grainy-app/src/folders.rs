@@ -98,26 +98,29 @@ fn note_offline(cx: &mut AppContext) {
         return;
     }
     cx.state::<FolderPanel>().offline_listing = Some(key);
-    let photos: Vec<_> = cx.doc.photos().iter().map(|photo| (photo.id, photo.path.clone())).collect();
+    // Read the packet ids first. Most libraries have no offline packets, so walking
+    // and copying every listed path on the frame that receives a query is wasted work.
     cx.spawn_document_job(
         "offline-index",
         "",
         move |_| {
             let entries = match std::fs::read_dir(folder.join("previews")) {
                 Ok(entries) => entries,
-                Err(_) => return Ok((folder, Vec::new())),
+                Err(_) => return Ok((folder, HashSet::new())),
             };
             let packets: HashSet<u64> = entries
                 .filter_map(|e| e.ok())
                 .filter_map(|e| e.file_name().to_str()?.strip_suffix(".npz")?.parse().ok())
                 .collect();
-            Ok((folder, photos.into_iter().filter(|(id, _)| packets.contains(id)).collect()))
+            Ok((folder, packets))
         },
         move |cx, result| {
             if cx.state::<FolderPanel>().offline_listing == Some(key) {
-                if let Ok((folder, photos)) = result {
-                    for (id, path) in photos {
-                        crate::worker::register_offline(&path, &folder, id as i64);
+                if let Ok((folder, packets)) = result {
+                    if !packets.is_empty() {
+                        for photo in cx.doc.photos().iter().filter(|p| packets.contains(&p.id)) {
+                            crate::worker::register_offline(&photo.path, &folder, photo.id as i64);
+                        }
                     }
                 }
             }

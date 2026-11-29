@@ -29,7 +29,14 @@ pub fn encode(image: &Rgb, quality: u32) -> Result<Vec<u8>, String> {
     }
     let width = u32::try_from(w).map_err(|_| "image width out of range".to_owned())?;
     let height = u32::try_from(h).map_err(|_| "image height out of range".to_owned())?;
-    let pixels: Vec<u8> = image.iter().copied().collect();
+    let packed;
+    let pixels = match image.as_slice() {
+        Some(slice) => slice,
+        None => {
+            packed = image.iter().copied().collect::<Vec<_>>();
+            &packed
+        }
+    };
     let options = grainy_jpeg_sys::EncodeOptions {
         width,
         height,
@@ -38,7 +45,7 @@ pub fn encode(image: &Rgb, quality: u32) -> Result<Vec<u8>, String> {
         icc: &[],
         exif: &[],
     };
-    grainy_jpeg_sys::encode(&pixels, &options).map_err(|e| e.to_string())
+    grainy_jpeg_sys::encode(pixels, &options).map_err(|e| e.to_string())
 }
 
 /// Port of `photo_images.jpeg`: JPEG bytes without an ICC profile, smaller until under `max_bytes`: quality down by
@@ -54,7 +61,7 @@ pub fn jpeg_with(
     max_bytes: Option<usize>,
     seen: &mut dyn FnMut(&Rgb),
 ) -> Result<(Vec<u8>, usize, usize), String> {
-    let mut image = image.clone();
+    let mut image = std::borrow::Cow::Borrowed(image);
     seen(&image);
     loop {
         let data = encode(&image, quality)?;
@@ -66,7 +73,7 @@ pub fn jpeg_with(
             quality = 40.max(quality - 10);
         } else {
             let (nw, nh) = (py_round(w as f64 * 0.85).max(1), py_round(h as f64 * 0.85).max(1));
-            image = pillow::resize(&image, nw, nh, None);
+            image = std::borrow::Cow::Owned(pillow::resize(&image, nw, nh, None));
         }
     }
 }

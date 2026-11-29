@@ -679,8 +679,31 @@ impl GrainyTools {
         } else {
             alternatives.iter().map(|v| (page[0], Some(v))).collect()
         };
-        for (ident, variant) in items {
+        let mut cached = std::collections::VecDeque::new();
+        for (index, &(ident, variant)) in items.iter().enumerate() {
             check_deadline(deadline)?;
+            // A sheet normally reads independent, validated 240px packets. Limit the number of
+            // concurrent decoders; misses still develop in page order under the render permit.
+            if !saving && alternatives.is_empty() && cached.is_empty() {
+                let batch = &page[index..(index + 4).min(page.len())];
+                cached = std::thread::scope(|scope| {
+                    let pending: Vec<_> = batch
+                        .iter()
+                        .map(|id| {
+                            records.get(id).filter(|r| !is_video(get(r, "path").as_str().unwrap_or(""))).map(|_| {
+                                let dir = &directory;
+                                let id = *id;
+                                scope.spawn(move || crate::engine::cached_thumbnail(dir, id))
+                            })
+                        })
+                        .collect();
+                    pending
+                        .into_iter()
+                        .map(|p| p.map(|h| h.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))))
+                        .collect()
+                });
+            }
+            let thumbnail = cached.pop_front().flatten();
             let mut record = records.get(&ident).cloned();
             let mut pixels = None;
             let mut look = String::new();
@@ -715,10 +738,7 @@ impl GrainyTools {
                     };
                 }
                 let attempt = (|| -> Result<Option<ndarray::Array3<u8>>, grainy_service::Error> {
-                    let mut found = None;
-                    if variant.is_none() && !saving {
-                        found = crate::engine::cached_thumbnail(&directory, ident)?;
-                    }
+                    let mut found = thumbnail.transpose()?.flatten();
                     if found.is_none() && left(deadline) >= RENDER_MARGIN {
                         found = Some(crate::engine::render_preview(row, requested, &directory)?);
                     }
@@ -739,9 +759,11 @@ impl GrainyTools {
             };
             let mark = images::mark(ident, rating, flag);
             let label = variant.map_or(mark.clone(), |v| v.label.clone());
-            let name = record.as_ref().map_or(ident.to_string(), |r| py_str(get(r, "name")));
-            let caption = if variant.is_some() && label != look { format!("{label} · {look}") } else { look.clone() };
-            full.push(Cell { id: ident, pixels: pixels.clone(), label: format!("{mark}\n{name}\n{caption}") });
+            if saving {
+                let name = record.as_ref().map_or(ident.to_string(), |r| py_str(get(r, "name")));
+                let caption = if variant.is_some() && label != look { format!("{label} · {look}") } else { look };
+                full.push(Cell { id: ident, pixels: pixels.clone(), label: format!("{mark}\n{name}\n{caption}") });
+            }
             cells.push(Cell { id: ident, pixels, label });
         }
         check_deadline(deadline)?;
