@@ -22,7 +22,7 @@ fn look(data: &[u8]) -> Result<(Table, i32), String> {
     }
     let end = 20 + h * s * v * 12;
     let encoding = u32_at(data, end)? as i32;
-    let values = data[20..end].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64).collect();
+    let values = data[20..end].as_chunks::<4>().0.iter().map(|&bytes| f32::from_le_bytes(bytes) as f64).collect();
     Ok((Table { dims: [v, h, s], data: values, double: false }, encoding))
 }
 
@@ -62,8 +62,26 @@ fn table_profile(primaries: u32, gamma: u32) -> Result<Profile, String> {
     rgb_profile(Some(white), Some(prim), transfer).map_err(|e| e.to_string())
 }
 
+enum RgbSamples {
+    Channels(Vec<[f32; 3]>),
+    Cube(Lut),
+}
+
+impl RgbSamples {
+    fn sample(&self, input: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Cube(lut) => lut.sample(input),
+            Self::Channels(rows) => std::array::from_fn(|c| {
+                let x = input[c].clamp(0., 1.) * (rows.len() - 1) as f32;
+                let i = (x as usize).min(rows.len() - 2);
+                rows[i][c] + (rows[i + 1][c] - rows[i][c]) * (x - i as f32)
+            }),
+        }
+    }
+}
+
 struct Rgb {
-    table: Lut,
+    table: RgbSamples,
     profile: Profile,
 }
 
@@ -73,7 +91,7 @@ fn rgb(data: &[u8]) -> Result<Rgb, String> {
     }
     let dims = u32_at(data, 8)?;
     let n = u32_at(data, 12)? as usize;
-    if !matches!(dims, 1 | 3) || !(2..=128).contains(&n) {
+    if !matches!((dims, n), (1, 2..=65536) | (3, 2..=128)) {
         return Err("Invalid RGB table dimensions".into());
     }
     let rows = n.pow(dims);
@@ -89,19 +107,20 @@ fn rgb(data: &[u8]) -> Result<Rgb, String> {
         let pos = 16 + i * 6 + c * 2;
         u16::from_le_bytes([data[pos], data[pos + 1]]).wrapping_add(grid(axis)) as f32 / 65535.
     };
-    let mut samples = Vec::with_capacity(n * n * n);
-    for b in 0..n {
-        for g in 0..n {
-            for r in 0..n {
+    let table = if dims == 1 {
+        RgbSamples::Channels((0..n).map(|i| std::array::from_fn(|c| sample(i, c, i))).collect())
+    } else {
+        let samples = (0..rows)
+            .map(|i| {
+                let axes = [i % n, (i / n) % n, i / (n * n)];
+                let [r, g, b] = axes;
                 let index = (r * n + g) * n + b;
-                samples.push(std::array::from_fn(|c| {
-                    let axis = [r, g, b][c];
-                    sample(if dims == 1 { axis } else { index }, c, axis)
-                }));
-            }
-        }
-    }
-    Ok(Rgb { table: Lut { size: n, min: [0.; 3], max: [1.; 3], samples }, profile: table_profile(primaries, gamma)? })
+                std::array::from_fn(|c| sample(index, c, axes[c]))
+            })
+            .collect();
+        RgbSamples::Cube(Lut { size: n, min: [0.; 3], max: [1.; 3], samples })
+    };
+    Ok(Rgb { table, profile: table_profile(primaries, gamma)? })
 }
 
 pub(super) fn cubes(xml: &str) -> Result<(String, String), String> {
@@ -152,5 +171,24 @@ fn embedded_look_and_rgb_payloads_swap_red_and_blue() {
     let mapped = Lut::parse(&cube).unwrap().sample([0.8, 0.4, 0.2]);
     for (actual, expected) in mapped.into_iter().zip([0.2, 0.4, 0.8]) {
         assert!((actual - expected).abs() < 0.001, "{mapped:?}");
+    }
+}
+
+#[test]
+fn large_one_dimensional_rgb_table_preserves_independent_channels() {
+    let mut data = Vec::new();
+    let n = 4096u32;
+    for word in [1, 1, 1, n] {
+        data.extend(word.to_le_bytes());
+    }
+    // Zero deltas recover the identity ramps.
+    data.resize(16 + 6 * n as usize, 0);
+    for word in [1u32, 1, 0] {
+        data.extend(word.to_le_bytes());
+    }
+    let rgb = rgb(&data).unwrap();
+    let input = [0.193, 0.752, 0.438];
+    for (v, w) in rgb.table.sample(input).into_iter().zip(input) {
+        assert!((v - w).abs() < 1. / 65535.);
     }
 }
