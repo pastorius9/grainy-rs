@@ -33,7 +33,8 @@ change it.
    file it uses (`vcomp140.dll`) is in the folder. Keep the files of the folder together.
 
 `grainy-cli.exe` in the same folder renders a photo from the command line with the same pixels as an export
-(`grainy-cli.exe --help`). Windows 10 or 11, 64-bit.
+(`grainy-cli.exe --help`). Windows 10 or 11, 64-bit. To uninstall, delete the unzipped `GrainyRS` folder (delete
+`%LOCALAPPDATA%\GrainyRS` as well to remove the library and settings).
 
 ### macOS
 
@@ -76,8 +77,10 @@ The same processing is available as `grainy-cli merge hdr dark.dng light.dng -o 
   Grainy's library is read from a snapshot copy, nothing in it is changed, and edits made there stay in that
   window.
 - The network is used only to send feedback and to check for updates (from this repository's releases; an
-  update is installed only after its size and SHA-256 match). `GrainyRS.exe --offline` or `GRAINY_OFFLINE=1`
-  switches the network off completely.
+  update is installed only after its size and SHA-256 match); optional external AI CLIs invoked through Ask AI
+  connect to their own providers under your account, and the built-in MCP server listens on `127.0.0.1` only.
+  `GrainyRS.exe --offline` or `GRAINY_OFFLINE=1` switches all network use off completely. Full details:
+  [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md#privacy-policy).
 
 ## What is not done yet
 
@@ -96,6 +99,12 @@ The same processing is available as `grainy-cli merge hdr dark.dng light.dng -o 
   automatic monitor profile (ColorSync) and the self-update from the disk image have not yet been tried on a
   real Mac.
 - Linux is not packaged or tested.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for team roles, signed binaries and privacy details.
 
 ## Licence
 
@@ -143,5 +152,7 @@ Grainy RS는 사진 편집기 [Grainy](https://github.com/pastorius9/grainy)를 
   보안에서 "그래도 열기"를 누르세요. 데이터는 `~/Library/Application Support/GrainyRS`에 저장됩니다.
 - 데이터: 원본 사진은 절대 수정·이동·삭제하지 않습니다. 라이브러리와 설정은 `%LOCALAPPDATA%\GrainyRS`(Windows) 또는
   `~/Library/Application Support/GrainyRS`(macOS)에 따로 저장됩니다. 기존 Grainy 라이브러리는 읽기 전용으로 열 수 있습니다(파일 메뉴).
-- 네트워크는 피드백 보내기와 업데이트 확인에만 쓰며, `--offline`으로 완전히 끌 수 있습니다.
+- 네트워크는 피드백 보내기와 업데이트 확인에만 쓰며(AI에게 시키기를 쓸 때는 사용자가 선택한 외부 AI 프로그램이 각 서비스에
+  연결되며, 내장 MCP 서버는 `127.0.0.1` 로컬 전용입니다), `--offline`으로 완전히 끌 수 있습니다.
+- 코드 서명 정책: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) (Windows 릴리스 서명은 SignPath.io 및 SignPath Foundation의 무료 오픈소스 코드 서명 프로그램을 따릅니다).
 - 라이선스: MIT. 함께 들어 있는 외부 라이브러리와 데이터의 라이선스는 `THIRD_PARTY_NOTICES.md`를 보세요.

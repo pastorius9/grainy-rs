@@ -1,6 +1,6 @@
 """Build the Windows release zip of Grainy RS.
 
-    python tools/release/make_release.py [--skip-build] [--target-dir FOLDER] [--vcomp PATH] [--dist FOLDER]
+    python tools/release/make_release.py [--build-only | --skip-build] [--target-dir FOLDER] [--vcomp PATH] [--dist FOLDER]
 
 1. `cargo build --release -p grainy-app -p grainy-cli` (unless --skip-build) into `<target-dir>` (default
    `target` in the repository).
@@ -119,11 +119,15 @@ def find_vcomp(explicit):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('--skip-build', action='store_true', help='use the existing release executables')
+    parser.add_argument('--build-only', action='store_true',
+                        help='build and check the release executables without packaging the zip')
     parser.add_argument('--dist', default=str(layout.dist_folder()))
     parser.add_argument('--target-dir', default=str(REPO / 'target'),
                         help='the cargo target folder (default: target in the repository)')
     parser.add_argument('--vcomp', help='the vcomp140.dll to ship (default: newest Visual Studio redistributable)')
     args = parser.parse_args(argv)
+    if args.skip_build and args.build_only:
+        raise SystemExit('--skip-build and --build-only cannot be used together')
     os.environ['PATH'] = cargo_env()['PATH']  # notices.py runs cargo too
 
     version = layout.version()
@@ -132,7 +136,7 @@ def main(argv=None) -> int:
     if not set(known[:5]) <= set(items) or not set(items) <= set(known):
         raise SystemExit(f'updater::RS_ITEMS is {items}; this script makes {known} (vcomp140.dll optional): '
                          'update the script')
-    vcomp = find_vcomp(args.vcomp) if 'vcomp140.dll' in items else None
+    vcomp = find_vcomp(args.vcomp) if ('vcomp140.dll' in items and not args.build_only) else None
     if vcomp:
         print(f'vcomp140.dll: {vcomp[0]}\n  Visual Studio redistributable version {vcomp[1]}', flush=True)
 
@@ -147,6 +151,10 @@ def main(argv=None) -> int:
 
     for exe in ('grainy-app.exe', 'grainy-cli.exe'):
         layout.check_binary_paths(release / exe, [REPO, Path.home()])
+
+    if args.build_only:
+        print(f'built {release / "grainy-app.exe"} and {release / "grainy-cli.exe"}')
+        return 0
 
     with tempfile.TemporaryDirectory(prefix='grainy-release-') as tmp:
         stage = Path(tmp)
