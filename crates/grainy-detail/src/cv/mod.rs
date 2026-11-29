@@ -5,9 +5,13 @@ mod sep;
 use cv::Border;
 use grainy_core::{Image, Plane};
 use grainy_imgproc as cv;
-use ndarray::{Array2, Array3};
+#[cfg(test)]
+use ndarray::Array2;
+use ndarray::Array3;
 
-pub(crate) use sep::{gaussian_blur, sep_filter};
+#[cfg(test)]
+pub(crate) use sep::sep_filter;
+pub(crate) use sep::gaussian_blur;
 
 /// A contiguous float32 image of `cn` interleaved channels (a numpy array's memory layout).
 #[derive(Clone, Debug)]
@@ -24,6 +28,7 @@ impl Mat {
         Self { h, w, cn, data: a.iter().copied().collect() }
     }
 
+    #[cfg(test)]
     pub fn from_plane(a: &Plane) -> Self {
         let (h, w) = a.dim();
         Self { h, w, cn: 1, data: a.iter().copied().collect() }
@@ -33,6 +38,7 @@ impl Mat {
         Array3::from_shape_vec((self.h, self.w, self.cn), self.data).unwrap_or_else(|_| Array3::zeros((0, 0, 0)))
     }
 
+    #[cfg(test)]
     pub fn into_plane(self) -> Plane {
         Array2::from_shape_vec((self.h, self.w * self.cn), self.data).unwrap_or_else(|_| Array2::zeros((0, 0)))
     }
@@ -41,6 +47,7 @@ impl Mat {
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 pub(crate) fn box_filter(src: &Mat, k: usize) -> Mat {
     let a = src.clone().into_image();
     Mat::from_image(&cv::box_filter(&a, (k, k), None, true, Border::Reflect101).unwrap_or(a))

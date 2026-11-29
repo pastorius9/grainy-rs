@@ -4,11 +4,15 @@
 //! filters ported in `crate::cv`.
 
 use grainy_core::{Image, Plane};
+use grainy_imgproc::{box_filter_into, Border, BoxFilterScratch};
 use grainy_tone::interp::interp;
-use ndarray::{Array2, Axis, Zip};
+use ndarray::Zip;
+use rayon::prelude::*;
 
 use crate::cv::{self, Mat};
 use crate::np;
+
+const CHUNK_PX: usize = 65536;
 
 /// Levels of the à trous wavelet (`WAVELET_LEVELS`).
 pub const WAVELET_LEVELS: usize = 5;
@@ -33,7 +37,8 @@ pub fn wavelet_kernel(level: u32) -> Vec<f32> {
 /// Port of luma/processing.py `_atrous_smooth`: `cv2.sepFilter2D` of the plane with the level's kernel on both
 /// axes (reflect-101).
 pub fn atrous_smooth(x: &Plane, level: u32) -> Plane {
-    cv::sep_filter(&Mat::from_plane(x), &wavelet_kernel(level)).into_plane()
+    let k = wavelet_kernel(level);
+    grainy_imgproc::sep_filter_2d(x, &k, &k, None, 0.0, Border::Reflect101).unwrap_or_else(|_| x.clone())
 }
 
 /// Port of luma/processing.py `_box`: `cv2.boxFilter` of size `2r+1` (normalized, reflect-101) on every channel.
@@ -52,108 +57,263 @@ pub fn chroma_guided_params(amount: f64, pixel_scale: f64) -> (usize, f32, f32, 
     (r, eps, 8.0 * eps, 1f64.min(2.0 * s) as f32)
 }
 
+fn extract_channel(lab_s: &[f32], ch: usize, dst: &mut [f32]) {
+    dst.par_chunks_mut(CHUNK_PX).zip(lab_s.par_chunks(CHUNK_PX * 3)).for_each(|(d, l)| {
+        for (slot, px) in d.iter_mut().zip(l.as_chunks::<3>().0) {
+            *slot = px[ch];
+        }
+    });
+}
+
+fn box_into_3(src: &Image, dst: &mut Image, k: usize, scratch: &mut BoxFilterScratch) {
+    if let Some(slice) = dst.as_slice_mut() {
+        if box_filter_into(src, slice, (k, k), None, true, Border::Reflect101, scratch).is_ok() {
+            return;
+        }
+    }
+    *dst = box_filter(src, (k - 1) / 2);
+}
+
+fn box_into_1(src: &Plane, dst: &mut Plane, k: usize, scratch: &mut BoxFilterScratch) {
+    if let Some(slice) = dst.as_slice_mut() {
+        if box_filter_into(src, slice, (k, k), None, true, Border::Reflect101, scratch).is_ok() {
+            return;
+        }
+    }
+    *dst = grainy_imgproc::box_filter(src, (k, k), None, true, Border::Reflect101).unwrap_or_else(|_| src.clone());
+}
+
 /// Port of luma/processing.py `chroma_guided`: colour noise reduction of a Lab image in place, a colour-guided
 /// filter (He et al.) of a* and b* whose guide is L* and a 5×5 median of a* and b* (all divided by 100).
 pub fn chroma_guided(lab: &mut Image, amount: f64, pixel_scale: f64) {
     let _timing = grainy_core::timing::Span::new("detail.chroma_guided");
+    let (h, w, _) = lab.dim();
+    if h == 0 || w == 0 {
+        return;
+    }
+    if lab.as_slice_mut().is_none() {
+        let mut owned = lab.as_standard_layout().into_owned();
+        chroma_guided_contiguous(&mut owned, amount, pixel_scale);
+        lab.assign(&owned);
+        return;
+    }
+    chroma_guided_contiguous(lab, amount, pixel_scale);
+}
+
+fn chroma_guided_contiguous(lab: &mut Image, amount: f64, pixel_scale: f64) {
     let (r, eps, chroma_eps, blend) = chroma_guided_params(amount, pixel_scale);
+    let k = 2 * r + 1;
     let (h, w, _) = lab.dim();
     let hundred = 100f32;
-    let ma = cv::median_blur5(&lab.index_axis(Axis(2), 1).to_owned());
-    let mb = cv::median_blur5(&lab.index_axis(Axis(2), 2).to_owned());
+    let lab_s = lab.as_slice().expect("contiguous Lab image");
+
+    let mut p1_a = Plane::zeros((h, w));
+    extract_channel(lab_s, 1, p1_a.as_slice_mut().expect("contiguous plane"));
+    let ma = cv::median_blur5(&p1_a);
+    extract_channel(lab_s, 2, p1_a.as_slice_mut().expect("contiguous plane"));
+    let mb = cv::median_blur5(&p1_a);
+
     let mut guide = Image::zeros((h, w, 3));
-    Zip::from(guide.rows_mut()).and(lab.rows()).and(&ma).and(&mb).par_for_each(|mut g, l, &a, &b| {
-        g[0] = l[0] / hundred;
-        g[1] = a / hundred;
-        g[2] = b / hundred;
-    });
-    let gi = guide.index_axis(Axis(2), 0);
-    let ga = guide.index_axis(Axis(2), 1);
-    let gb = guide.index_axis(Axis(2), 2);
-    let means = box_filter(&guide, r);
-    let mut weighted = Image::zeros((h, w, 3));
-    Zip::from(weighted.rows_mut()).and(guide.rows()).par_for_each(|mut o, g| {
-        o[0] = g[0] * g[0];
-        o[1] = g[1] * g[0];
-        o[2] = g[2] * g[0];
-    });
-    let products = box_filter(&weighted, r);
-    Zip::from(weighted.rows_mut()).and(guide.rows()).par_for_each(|mut o, g| {
-        o[0] = g[1] * g[1];
-        o[1] = g[1] * g[2];
-        o[2] = g[2] * g[2];
-    });
-    let squares = box_filter(&weighted, r);
-    drop(weighted);
-    // The inverse of the guide's 3×3 covariance (+ eps), per pixel: i11 i12 i13 i22 i23 i33.
-    let mut inverse = Array2::<f32>::zeros((h * w, 6));
-    let mean_rows = means.view().into_shape_with_order((h * w, 3)).ok();
-    let product_rows = products.view().into_shape_with_order((h * w, 3)).ok();
-    let square_rows = squares.view().into_shape_with_order((h * w, 3)).ok();
-    if let (Some(m), Some(p), Some(q)) = (mean_rows, product_rows, square_rows) {
-        Zip::from(inverse.rows_mut()).and(m.rows()).and(p.rows()).and(q.rows()).par_for_each(|mut o, m, p, q| {
-            let (m0, m1, m2) = (m[0], m[1], m[2]);
-            let a11 = p[0] - m0 * m0 + eps;
-            let a12 = p[1] - m0 * m1;
-            let a13 = p[2] - m0 * m2;
-            let a22 = q[0] - m1 * m1 + chroma_eps;
-            let a23 = q[1] - m1 * m2;
-            let a33 = q[2] - m2 * m2 + chroma_eps;
-            let i11 = a22 * a33 - a23 * a23;
-            let i12 = a13 * a23 - a12 * a33;
-            let i13 = a12 * a23 - a13 * a22;
-            let i22 = a11 * a33 - a13 * a13;
-            let i23 = a13 * a12 - a11 * a23;
-            let i33 = a11 * a22 - a12 * a12;
-            let det = a11 * i11 + a12 * i12 + a13 * i13;
-            o[0] = i11 / det;
-            o[1] = i12 / det;
-            o[2] = i13 / det;
-            o[3] = i22 / det;
-            o[4] = i23 / det;
-            o[5] = i33 / det;
-        });
+    {
+        let guide_s = guide.as_slice_mut().expect("contiguous guide");
+        let ma_s = ma.as_slice().expect("contiguous ma");
+        let mb_s = mb.as_slice().expect("contiguous mb");
+        guide_s
+            .par_chunks_mut(CHUNK_PX * 3)
+            .zip(lab_s.par_chunks(CHUNK_PX * 3))
+            .zip(ma_s.par_chunks(CHUNK_PX))
+            .zip(mb_s.par_chunks(CHUNK_PX))
+            .for_each(|(((gd, lb), a), b)| {
+                for (((g, l), &av), &bv) in
+                    gd.as_chunks_mut::<3>().0.iter_mut().zip(lb.as_chunks::<3>().0).zip(a).zip(b)
+                {
+                    g[0] = l[0] / hundred;
+                    g[1] = av / hundred;
+                    g[2] = bv / hundred;
+                }
+            });
     }
-    for c in 1..3 {
-        let p = lab.index_axis(Axis(2), c).to_owned();
-        let mut stack = Image::zeros((h, w, 3));
-        let mut gbp = Plane::zeros((h, w));
-        Zip::from(stack.rows_mut()).and(&mut gbp).and(&p).and(&gi).and(&ga).and(&gb).par_for_each(
-            |mut o, e, &p, &i, &ga, &gb| {
-                o[0] = p;
-                o[1] = i * p;
-                o[2] = ga * p;
-                *e = gb * p;
-            },
-        );
-        let d = box_filter(&stack, r);
-        let e = cv::box_filter(&Mat::from_plane(&gbp), 2 * r + 1).into_plane();
-        // k (3 channels) and b of the guided filter, then their box means.
-        let mut kb = Image::zeros((h, w, 3));
-        let mut b = Plane::zeros((h, w));
-        let inv = inverse.view().into_shape_with_order((h, w, 6)).ok();
-        if let Some(inv) = inv {
-            Zip::from(kb.rows_mut()).and(&mut b).and(d.rows()).and(&e).and(means.rows()).and(inv.rows()).par_for_each(
-                |mut k, b, d, &e, m, v| {
+    let mut p1_b = ma;
+    drop(mb);
+
+    let mut scratch = BoxFilterScratch::default();
+    let mut means = Image::zeros((h, w, 3));
+    box_into_3(&guide, &mut means, k, &mut scratch);
+
+    let mut buf3_a = Image::zeros((h, w, 3));
+    let mut buf3_b = Image::zeros((h, w, 3));
+    let mut buf3_c = Image::zeros((h, w, 3));
+    let guide_s = guide.as_slice().expect("contiguous guide");
+
+    buf3_a.as_slice_mut().expect("contiguous buf3_a").par_chunks_mut(CHUNK_PX * 3).zip(guide_s.par_chunks(CHUNK_PX * 3)).for_each(
+        |(out, gd)| {
+            for (o, g) in out.as_chunks_mut::<3>().0.iter_mut().zip(gd.as_chunks::<3>().0) {
+                o[0] = g[0] * g[0];
+                o[1] = g[1] * g[0];
+                o[2] = g[2] * g[0];
+            }
+        },
+    );
+    box_into_3(&buf3_a, &mut buf3_b, k, &mut scratch);
+
+    buf3_a.as_slice_mut().expect("contiguous buf3_a").par_chunks_mut(CHUNK_PX * 3).zip(guide_s.par_chunks(CHUNK_PX * 3)).for_each(
+        |(out, gd)| {
+            for (o, g) in out.as_chunks_mut::<3>().0.iter_mut().zip(gd.as_chunks::<3>().0) {
+                o[0] = g[1] * g[1];
+                o[1] = g[1] * g[2];
+                o[2] = g[2] * g[2];
+            }
+        },
+    );
+    box_into_3(&buf3_a, &mut buf3_c, k, &mut scratch);
+
+    // The inverse of the guide's 3×3 covariance (+ eps), split into inv_lo (buf3_a: i11, i12, i13)
+    // and inv_hi (i22, i23, i33) to reuse buf3_a without allocating a 6-channel frame.
+    let mut inv_hi = Image::zeros((h, w, 3));
+    {
+        let lo_s = buf3_a.as_slice_mut().expect("contiguous inv_lo");
+        let hi_s = inv_hi.as_slice_mut().expect("contiguous inv_hi");
+        let m_s = means.as_slice().expect("contiguous means");
+        let p_s = buf3_b.as_slice().expect("contiguous products");
+        let q_s = buf3_c.as_slice().expect("contiguous squares");
+        lo_s.par_chunks_mut(CHUNK_PX * 3)
+            .zip(hi_s.par_chunks_mut(CHUNK_PX * 3))
+            .zip(m_s.par_chunks(CHUNK_PX * 3))
+            .zip(p_s.par_chunks(CHUNK_PX * 3))
+            .zip(q_s.par_chunks(CHUNK_PX * 3))
+            .for_each(|((((lo_c, hi_c), m_c), p_c), q_c)| {
+                for ((((lo, hi), m), p), q) in lo_c
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .zip(hi_c.as_chunks_mut::<3>().0.iter_mut())
+                    .zip(m_c.as_chunks::<3>().0)
+                    .zip(p_c.as_chunks::<3>().0)
+                    .zip(q_c.as_chunks::<3>().0)
+                {
                     let (m0, m1, m2) = (m[0], m[1], m[2]);
-                    let c0 = d[1] - m0 * d[0];
-                    let c1 = d[2] - m1 * d[0];
-                    let c2 = e - m2 * d[0];
-                    let (i11, i12, i13, i22, i23, i33) = (v[0], v[1], v[2], v[3], v[4], v[5]);
-                    k[0] = i11 * c0 + i12 * c1 + i13 * c2;
-                    k[1] = i12 * c0 + i22 * c1 + i23 * c2;
-                    k[2] = i13 * c0 + i23 * c1 + i33 * c2;
-                    *b = d[0] - (k[0] * m0 + k[1] * m1 + k[2] * m2);
-                },
-            );
+                    let a11 = p[0] - m0 * m0 + eps;
+                    let a12 = p[1] - m0 * m1;
+                    let a13 = p[2] - m0 * m2;
+                    let a22 = q[0] - m1 * m1 + chroma_eps;
+                    let a23 = q[1] - m1 * m2;
+                    let a33 = q[2] - m2 * m2 + chroma_eps;
+                    let i11 = a22 * a33 - a23 * a23;
+                    let i12 = a13 * a23 - a12 * a33;
+                    let i13 = a12 * a23 - a13 * a22;
+                    let i22 = a11 * a33 - a13 * a13;
+                    let i23 = a13 * a12 - a11 * a23;
+                    let i33 = a11 * a22 - a12 * a12;
+                    let det = a11 * i11 + a12 * i12 + a13 * i13;
+                    lo[0] = i11 / det;
+                    lo[1] = i12 / det;
+                    lo[2] = i13 / det;
+                    hi[0] = i22 / det;
+                    hi[1] = i23 / det;
+                    hi[2] = i33 / det;
+                }
+            });
+    }
+
+    let inv_lo_s = buf3_a.as_slice().expect("contiguous inv_lo");
+    let inv_hi_s = inv_hi.as_slice().expect("contiguous inv_hi");
+    let means_s = means.as_slice().expect("contiguous means");
+
+    for c in 1..3 {
+        {
+            let lab_s = lab.as_slice().expect("contiguous Lab");
+            let stack_s = buf3_b.as_slice_mut().expect("contiguous stack");
+            let gbp_s = p1_a.as_slice_mut().expect("contiguous gbp");
+            stack_s
+                .par_chunks_mut(CHUNK_PX * 3)
+                .zip(gbp_s.par_chunks_mut(CHUNK_PX))
+                .zip(lab_s.par_chunks(CHUNK_PX * 3))
+                .zip(guide_s.par_chunks(CHUNK_PX * 3))
+                .for_each(|(((st, gb_c), lb), gd)| {
+                    for (((o, e), l), g) in st
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(gb_c.iter_mut())
+                        .zip(lb.as_chunks::<3>().0)
+                        .zip(gd.as_chunks::<3>().0)
+                    {
+                        let p = l[c];
+                        o[0] = p;
+                        o[1] = g[0] * p;
+                        o[2] = g[1] * p;
+                        *e = g[2] * p;
+                    }
+                });
         }
-        let k = box_filter(&kb, r);
-        let b = cv::box_filter(&Mat::from_plane(&b), 2 * r + 1).into_plane();
-        let mut channel = lab.index_axis_mut(Axis(2), c);
-        Zip::from(&mut channel).and(&p).and(k.rows()).and(&b).and(guide.rows()).par_for_each(|out, &p, k, &b, g| {
-            let q = k[0] * g[0] + k[1] * g[1] + k[2] * g[2] + b;
-            *out = p + (q - p) * blend;
-        });
+        box_into_3(&buf3_b, &mut buf3_c, k, &mut scratch);
+        box_into_1(&p1_a, &mut p1_b, k, &mut scratch);
+
+        // k (3 channels in buf3_b) and b (1 channel in p1_a) of the guided filter, then their box means.
+        {
+            let kb_s = buf3_b.as_slice_mut().expect("contiguous kb");
+            let b_s = p1_a.as_slice_mut().expect("contiguous b");
+            let d_s = buf3_c.as_slice().expect("contiguous d");
+            let e_s = p1_b.as_slice().expect("contiguous e");
+            kb_s.par_chunks_mut(CHUNK_PX * 3)
+                .zip(b_s.par_chunks_mut(CHUNK_PX))
+                .zip(d_s.par_chunks(CHUNK_PX * 3))
+                .zip(e_s.par_chunks(CHUNK_PX))
+                .zip(means_s.par_chunks(CHUNK_PX * 3))
+                .zip(inv_lo_s.par_chunks(CHUNK_PX * 3))
+                .zip(inv_hi_s.par_chunks(CHUNK_PX * 3))
+                .for_each(|((((((kb_c, b_c), d_c), e_c), m_c), lo_c), hi_c)| {
+                    for ((((((kv, bv), d), &ev), m), lo), hi) in kb_c
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(b_c.iter_mut())
+                        .zip(d_c.as_chunks::<3>().0)
+                        .zip(e_c)
+                        .zip(m_c.as_chunks::<3>().0)
+                        .zip(lo_c.as_chunks::<3>().0)
+                        .zip(hi_c.as_chunks::<3>().0)
+                    {
+                        let (m0, m1, m2) = (m[0], m[1], m[2]);
+                        let c0 = d[1] - m0 * d[0];
+                        let c1 = d[2] - m1 * d[0];
+                        let c2 = ev - m2 * d[0];
+                        let (i11, i12, i13) = (lo[0], lo[1], lo[2]);
+                        let (i22, i23, i33) = (hi[0], hi[1], hi[2]);
+                        kv[0] = i11 * c0 + i12 * c1 + i13 * c2;
+                        kv[1] = i12 * c0 + i22 * c1 + i23 * c2;
+                        kv[2] = i13 * c0 + i23 * c1 + i33 * c2;
+                        *bv = d[0] - (kv[0] * m0 + kv[1] * m1 + kv[2] * m2);
+                    }
+                });
+        }
+        box_into_3(&buf3_b, &mut buf3_c, k, &mut scratch);
+        box_into_1(&p1_a, &mut p1_b, k, &mut scratch);
+
+        {
+            let lab_s = lab.as_slice_mut().expect("contiguous Lab");
+            let k_s = buf3_c.as_slice().expect("contiguous k");
+            let b_s = p1_b.as_slice().expect("contiguous b_mean");
+            lab_s
+                .par_chunks_mut(CHUNK_PX * 3)
+                .zip(k_s.par_chunks(CHUNK_PX * 3))
+                .zip(b_s.par_chunks(CHUNK_PX))
+                .zip(guide_s.par_chunks(CHUNK_PX * 3))
+                .for_each(|(((lb, kc), bc), gd)| {
+                    for (((l, kv), &bv), g) in lb
+                        .as_chunks_mut::<3>()
+                        .0
+                        .iter_mut()
+                        .zip(kc.as_chunks::<3>().0)
+                        .zip(bc)
+                        .zip(gd.as_chunks::<3>().0)
+                    {
+                        let p = l[c];
+                        let q = kv[0] * g[0] + kv[1] * g[1] + kv[2] * g[2] + bv;
+                        l[c] = p + (q - p) * blend;
+                    }
+                });
+        }
     }
 }
 
@@ -217,6 +377,8 @@ pub fn luma_wavelet(
     let mut profile = [0f32; WAVELET_BINS];
     let centres: Vec<f64> =
         (0..WAVELET_BINS).map(|i| f64::from((i as f32 + 0.5) * (100.0 / WAVELET_BINS as f64) as f32)).collect();
+    let mut scratch = BoxFilterScratch::default();
+    let mut energy = Plane::zeros(x.raw_dim());
     for level in 0..WAVELET_LEVELS {
         let smooth = atrous_smooth(&x, level as u32);
         let d = &x - &smooth;
@@ -231,7 +393,7 @@ pub fn luma_wavelet(
         }
         let fp: Vec<f64> = profile.iter().map(|&v| f64::from(v)).collect();
         let squares = d.mapv(|v| v * v);
-        let energy = cv::box_filter(&Mat::from_plane(&squares), 5).into_plane();
+        box_into_1(&squares, &mut energy, 5, &mut scratch);
         Zip::from(&mut out).and(&d).and(&energy).and(&*g).par_for_each(|o, &d, &e, &g| {
             let sigma = interp(f64::from(g), &centres, &fp) as f32 * 1.25;
             *o += d * (e / (e + lam * sigma * sigma + 1e-12));
@@ -264,6 +426,8 @@ pub fn luma_wavelet_v4(
     let mut profile = [0f32; WAVELET_BINS];
     let centres: Vec<f64> =
         (0..WAVELET_BINS).map(|i| f64::from((i as f32 + 0.5) * (100.0 / WAVELET_BINS as f64) as f32)).collect();
+    let mut scratch = BoxFilterScratch::default();
+    let mut energy = Plane::zeros((h, w));
     for (level, &scale_w) in PV4_WAVELET_SCALE_WEIGHTS.iter().enumerate() {
         let smooth = atrous_smooth(&x, level as u32);
         let d = &x - &smooth;
@@ -278,7 +442,7 @@ pub fn luma_wavelet_v4(
         }
         let fp: Vec<f64> = profile.iter().map(|&v| f64::from(v)).collect();
         let squares = d.mapv(|v| v * v);
-        let energy = cv::box_filter(&Mat::from_plane(&squares), 5).into_plane();
+        box_into_1(&squares, &mut energy, 5, &mut scratch);
         let lam_l = lam * scale_w;
         Zip::indexed(&mut out).and(&d).and(&energy).and(&*g).par_for_each(|(y, xi), o, &dv, &e, &gv| {
             let xm = xi.saturating_sub(1);
