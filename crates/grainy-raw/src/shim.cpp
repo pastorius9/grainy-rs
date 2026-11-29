@@ -2,9 +2,35 @@
 // Parameter assignments port rawpy 0.27.1 Params and apply_params (MIT).
 #include "libraw/libraw.h"
 #include "lcms2.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <new>
+
+namespace {
+thread_local int gr_tls_max_threads = 0;
+} // namespace
+
+extern "C" void gr_set_max_threads(int n) {
+    gr_tls_max_threads = n;
+}
+
+extern "C" int gr_omp_threads() {
+#ifdef _OPENMP
+    int max_t = omp_get_max_threads();
+    if (max_t < 1) max_t = 1;
+    // Cap the default team size to 8 (matching xtrans_demosaic's max_tile_workers
+    // and typical AHD tile-row count) so scale_colors, AHD, and convert_to_rgb
+    // share one consistent OpenMP team without resizing or oversubscribing E-cores.
+    int cap = gr_tls_max_threads > 0 ? gr_tls_max_threads : 8;
+    return cap < max_t ? cap : max_t;
+#else
+    return 1;
+#endif
+}
 
 struct GrainyMeta {
     unsigned sizes[8]; // raw_h, raw_w, h, w, top, left, ih, iw
@@ -41,6 +67,97 @@ public:
         m->iso=imgdata.other.iso_speed; m->shutter=imgdata.other.shutter;
         m->aperture=imgdata.other.aperture; m->focal=imgdata.other.focal_len;
         m->timestamp=static_cast<long long>(imgdata.other.timestamp);
+    }
+
+    void configure_params(int mode, int half) {
+        auto& p = imgdata.params;
+        p.user_qual = -1;
+        p.half_size = half;
+        p.four_color_rgb = 0;
+        p.dcb_iterations = 0;
+        p.dcb_enhance_fl = 0;
+        p.fbdd_noiserd = 0;
+        p.threshold = 0;
+        p.med_passes = 0;
+        p.use_camera_wb = (mode != 0);
+        p.use_auto_wb = 0;
+        for (int i = 0; i < 4; i++) p.user_mul[i] = (mode == 0) ? 1.f : 0.f;
+        p.output_color = mode;
+        p.output_bps = 16;
+        p.user_flip = -1;
+        p.user_black = -1;
+        p.user_sat = -1;
+        p.no_auto_bright = 1;
+        p.no_auto_scale = 0;
+        p.auto_bright_thr = LIBRAW_DEFAULT_AUTO_BRIGHTNESS_THRESHOLD;
+        p.adjust_maximum_thr = (mode == 0) ? 0.f : .75f;
+        p.bright = 1;
+        p.highlight = 0;
+        p.exp_correc = -1;
+        p.exp_shift = 1;
+        p.exp_preser = 0;
+        p.gamm[0] = 1;
+        p.gamm[1] = 1;
+        p.aber[0] = 1;
+        p.aber[2] = 1;
+    }
+
+    bool prepare_raw_view(
+        const unsigned short** image_data, size_t* image_pixels,
+        const unsigned short** curve_ptr,
+        unsigned* out_h, unsigned* out_w, unsigned* out_colors,
+        long long* out_soff, long long* out_rstep, long long* out_cstep,
+        int* error)
+    {
+        int w = 0, h = 0, colors = 0, bps = 0;
+        get_mem_image_format(&w, &h, &colors, &bps);
+        if (bps != 16 || w <= 0 || h <= 0 || colors <= 0 || !imgdata.image) {
+            *error = LIBRAW_UNSPECIFIED_ERROR;
+            return false;
+        }
+        if ((imgdata.progress_flags & LIBRAW_PROGRESS_THUMB_MASK) < LIBRAW_PROGRESS_PRE_INTERPOLATE) {
+            *error = LIBRAW_OUT_OF_ORDER_CALL;
+            return false;
+        }
+        auto& S = imgdata.sizes;
+        auto& O = imgdata.params;
+        if (libraw_internal_data.output_data.histogram) {
+            const int t_white = 0x2000;
+            gamma_curve(O.gamm[0], O.gamm[1], 2, int((t_white << 3) / O.bright));
+        }
+        const unsigned s_iheight = S.iheight;
+        const unsigned s_iwidth = S.iwidth;
+        const unsigned s_width = S.width;
+        const unsigned s_height = S.height;
+        S.iheight = S.height;
+        S.iwidth = S.width;
+        if (S.flip & 4) {
+            std::swap(S.height, S.width);
+        }
+        const long long soff = flip_index(0, 0);
+        const long long cstep = static_cast<long long>(flip_index(0, 1)) - soff;
+        const long long rstep = static_cast<long long>(flip_index(1, 0)) - soff;
+        const unsigned final_h = S.height;
+        const unsigned final_w = S.width;
+        S.iheight = s_iheight;
+        S.iwidth = s_iwidth;
+        S.width = s_width;
+        S.height = s_height;
+
+        if (static_cast<int>(final_w) != w || static_cast<int>(final_h) != h) {
+            *error = LIBRAW_UNSPECIFIED_ERROR;
+            return false;
+        }
+        *image_data = &imgdata.image[0][0];
+        *image_pixels = static_cast<size_t>(s_height) * static_cast<size_t>(s_width);
+        *curve_ptr = imgdata.color.curve;
+        *out_h = final_h;
+        *out_w = final_w;
+        *out_colors = static_cast<unsigned>(colors);
+        *out_soff = soff;
+        *out_rstep = rstep;
+        *out_cstep = cstep;
+        return true;
     }
 };
 extern "C" {
@@ -104,14 +221,8 @@ void* gr_extract_thumb(
 }
 void* gr_process(void* handle,int mode,int half,const unsigned short** pixels,unsigned* h,unsigned* w,unsigned* channels,int* error) {
     try {
-        auto raw=static_cast<GrainyRaw*>(handle); auto& p=raw->imgdata.params;
-        p.user_qual=-1;p.half_size=half;p.four_color_rgb=0;p.dcb_iterations=0;p.dcb_enhance_fl=0;
-        p.fbdd_noiserd=0;p.threshold=0;p.med_passes=0;p.use_camera_wb=(mode!=0);p.use_auto_wb=0;
-        for(int i=0;i<4;i++)p.user_mul[i]=mode==0?1.f:0.f;
-        p.output_color=mode;p.output_bps=16;p.user_flip=-1;p.user_black=-1;p.user_sat=-1;
-        p.no_auto_bright=1;p.no_auto_scale=0;p.auto_bright_thr=LIBRAW_DEFAULT_AUTO_BRIGHTNESS_THRESHOLD;
-        p.adjust_maximum_thr=mode==0?0.f:.75f;p.bright=1;p.highlight=0;
-        p.exp_correc=-1;p.exp_shift=1;p.exp_preser=0;p.gamm[0]=1;p.gamm[1]=1;p.aber[0]=1;p.aber[2]=1;
+        auto raw=static_cast<GrainyRaw*>(handle);
+        raw->configure_params(mode, half);
         *error=raw->dcraw_process();if(*error)return nullptr;
         auto image=raw->dcraw_make_mem_image(error);if(!image)return nullptr;
         if(image->type!=LIBRAW_IMAGE_BITMAP||image->bits!=16){LibRaw::dcraw_clear_mem(image);*error=LIBRAW_UNSPECIFIED_ERROR;return nullptr;}
@@ -119,6 +230,24 @@ void* gr_process(void* handle,int mode,int half,const unsigned short** pixels,un
         *pixels=reinterpret_cast<const unsigned short*>(image->data);return image;
     } catch(const std::bad_alloc&){*error=LIBRAW_UNSUFFICIENT_MEMORY;return nullptr;}
       catch(...){*error=LIBRAW_UNSPECIFIED_ERROR;return nullptr;}
+}
+int gr_process_raw(
+    void* handle, int mode, int half,
+    const unsigned short** image_data, size_t* image_pixels,
+    const unsigned short** curve_ptr,
+    unsigned* h, unsigned* w, unsigned* channels,
+    long long* soff, long long* rstep, long long* cstep,
+    int* error)
+{
+    try {
+        auto raw = static_cast<GrainyRaw*>(handle);
+        raw->configure_params(mode, half);
+        *error = raw->dcraw_process();
+        if (*error) return 0;
+        return raw->prepare_raw_view(
+            image_data, image_pixels, curve_ptr, h, w, channels, soff, rstep, cstep, error) ? 1 : 0;
+    } catch (const std::bad_alloc&) { *error = LIBRAW_UNSUFFICIENT_MEMORY; return 0; }
+      catch (...) { *error = LIBRAW_UNSPECIFIED_ERROR; return 0; }
 }
 } // extern "C"
 

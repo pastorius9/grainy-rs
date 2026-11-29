@@ -27,6 +27,8 @@
 #include <windows.h>
 #include "internal/dcraw_defs.h"
 
+extern "C" int gr_omp_threads();
+
 namespace {
 // The upstream kernel reads the global image through offsets stored in
 // signed shorts. Verify both representations of each offset. This also
@@ -63,7 +65,7 @@ const int max_tile_workers = 8;
 
 int tile_workers(int active_tiles, size_t bytes_per_tile)
 {
-  const int limit = MIN(MIN(omp_get_max_threads(), active_tiles), max_tile_workers);
+  const int limit = MIN(MIN(gr_omp_threads(), active_tiles), max_tile_workers);
   if (limit <= 1)
     return 1;
   MEMORYSTATUSEX memory = {};

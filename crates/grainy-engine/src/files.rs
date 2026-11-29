@@ -440,20 +440,7 @@ fn load_raw(
         } else {
             grainy_raw::DecodeMode::Srgb
         };
-        let decoded = raw.postprocess(mode, half).map_err(|e| raw_error(path, e))?;
-        let timing = grainy_core::timing::Span::new("load.normalize16");
-        let mut rgb = if decoded.dim().2 == 1 {
-            // 1-channel monochrome sensor RAW (e.g. Leica M Monochrom / Pentax Monochrome):
-            // replicate neutral luminance cleanly into 3-channel linear RGB.
-            let (dh, dw, _) = decoded.dim();
-            grainy_core::Image::from_shape_fn((dh, dw, 3), |(y, x, _)| decoded[[y, x, 0]] as f32 / 65535.)
-        } else {
-            decoded.mapv(|v| v as f32 / 65535.)
-        };
-        drop(timing);
-        if !half && num_colors == 3 {
-            rgb = grainy_raw::rawcolor::reduce_false_color(&rgb).map_err(|e| raw_error(path, e))?;
-        }
+        let rgb = raw.postprocess_f32(mode, half, !half && num_colors == 3).map_err(|e| raw_error(path, e))?;
         metadata.insert("raw_native".into(), Value::Bool(false));
         Photo::Linear(rgb)
     };
@@ -622,6 +609,7 @@ where
         let options = Options { output: Output::Named(&request.color_space), ..Options::default() };
         (develop_sdr(photo.source(), &settings, &options)?, Cms::for_export_of_developed_pixels())
     };
+    drop(photo);
     let options = ExportOptions {
         format: request.format,
         quality: request.quality,

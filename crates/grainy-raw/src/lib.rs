@@ -46,7 +46,9 @@ fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
 }
 
-pub use sys::{extract_thumbnail, libraw_version, DecodeMode, EmbeddedThumb, RawFile, RawMetadata, RawThumbnail};
+pub use sys::{
+    extract_thumbnail, libraw_version, with_max_threads, DecodeMode, EmbeddedThumb, RawFile, RawMetadata, RawThumbnail,
+};
 
 /// EXIF orientation corresponding to the sensor-to-display transform in LibRaw.
 pub fn exif_orientation(flip: i32) -> u16 {
