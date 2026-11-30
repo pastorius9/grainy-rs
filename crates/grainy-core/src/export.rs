@@ -612,6 +612,15 @@ pub fn validate_naming_template(naming: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Existing directory names follow the legacy service rules; Windows also reserves superscript device digits.
+pub fn is_reserved_subfolder(name: &str) -> bool {
+    if cfg!(windows) {
+        is_windows_device_name(name)
+    } else {
+        ascii_device(&name.split('.').next().unwrap_or_default().trim().to_ascii_uppercase())
+    }
+}
+
 /// Validates an optional single-level export subfolder name (empty = none).
 pub fn validate_subfolder(subfolder: &str) -> Result<(), String> {
     if subfolder.is_empty() {
@@ -623,7 +632,7 @@ pub fn validate_subfolder(subfolder: &str) -> Result<(), String> {
         || subfolder == ".."
         || subfolder.chars().any(is_unsafe_filename_char)
         || subfolder.ends_with(['.', ' '])
-        || is_windows_device_name(subfolder)
+        || is_reserved_subfolder(subfolder)
     {
         return Err("subfolder must be one valid folder name without path separators".into());
     }

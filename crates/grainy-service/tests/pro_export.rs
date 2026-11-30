@@ -202,7 +202,7 @@ fn naming_tokens_and_subfolder_cannot_escape_export_folder() {
     }
 
     // Subfolder rejects traversal, separators, control chars, and superscript Windows devices.
-    for bad_sub in ["..", ".", "a/b", r"a\b", "C:", "CON", "COM¹", "LPT²", "sub\x1f", "trailing.", "trailing "] {
+    for bad_sub in ["..", ".", "a/b", r"a\b", "C:", "CON", "sub\x1f", "trailing.", "trailing "] {
         assert!(
             export_folder(dir.path(), Some(&json!(bad_sub)), &[], false).is_err(),
             "subfolder {bad_sub:?} must be rejected"
@@ -212,7 +212,11 @@ fn naming_tokens_and_subfolder_cannot_escape_export_folder() {
     // Core validators also reject traversal, reserved names, and control chars in custom_text and subfolder.
     for bad in ["..", ".", "CON", "COM¹", "a/b", r"a\b", "x\x1fy"] {
         assert!(grainy_core::export::validate_custom_text(bad).is_err(), "custom_text {bad:?} must be rejected");
-        assert!(grainy_core::export::validate_subfolder(bad).is_err(), "subfolder {bad:?} must be rejected");
+        assert_eq!(
+            grainy_core::export::validate_subfolder(bad).is_err(),
+            bad != "COM¹" || cfg!(windows),
+            "subfolder {bad:?} must be rejected"
+        );
     }
 }
 
@@ -284,6 +288,9 @@ fn legacy_device_templates_keep_their_portable_output_spelling() {
         check_export_naming(&json!(legacy)).unwrap();
         assert!(grainy_core::export::validate_subfolder(legacy).is_ok());
         assert!(export_folder(tempdir().unwrap().path(), Some(&json!(legacy)), &[], false).is_ok());
+    }
+    for name in ["COM¹", "LPT²"] {
+        assert_eq!(export_folder(tempdir().unwrap().path(), Some(&json!(name)), &[], false).is_err(), cfg!(windows));
     }
     assert!(grainy_core::export::validate_custom_text("x\x7fy").is_err());
     for name in ["COM¹", "LPt²", "COM³.copy"] {

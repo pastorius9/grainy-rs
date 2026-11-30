@@ -291,9 +291,9 @@ fn is_windows_reserved_device(name: &str) -> bool {
         .to_ascii_uppercase()
         .chars()
         .map(|c| match c {
-            '¹' => '1',
-            '²' => '2',
-            '³' => '3',
+            '¹' if cfg!(windows) => '1',
+            '²' if cfg!(windows) => '2',
+            '³' if cfg!(windows) => '3',
             other => other,
         })
         .collect();

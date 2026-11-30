@@ -394,7 +394,7 @@ pub fn export_folder(root: &Path, subfolder: Option<&Value>, own: &[PathBuf], cr
                 || s == ".."
                 || s.chars().any(unsafe_char)
                 || s.ends_with(['.', ' '])
-                || is_device(&device_part(s));
+                || grainy_core::export::is_reserved_subfolder(s);
             if bad {
                 return Err(service(message));
             }

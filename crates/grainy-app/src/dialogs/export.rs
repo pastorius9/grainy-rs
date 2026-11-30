@@ -97,7 +97,7 @@ impl SamplePhoto {
             &self.source_path,
         )
         .map_err(|_| tr("파일 이름 규칙을 확인해 주세요."))?;
-        let sub = options.subfolder.trim();
+        let sub = &options.subfolder;
         if sub.is_empty() {
             Ok(name)
         } else {
@@ -1329,6 +1329,8 @@ mod tests {
         std::fs::write(dir.path().join("same.jpg"), b"camera").unwrap();
         let sample = SamplePhoto::fallback();
         assert_eq!(sample.preview(&options).unwrap(), "same_2.jpg");
+        let leading = ExportOptions { subfolder: " prints".into(), ..options.clone() };
+        assert_eq!(sample.preview(&leading).unwrap(), " prints/same.jpg");
         let skip = ExportOptions { collision: CollisionPolicy::Skip, ..options };
         let example = sample.preview(&skip).unwrap();
         assert!(example.contains("same.jpg") && example != "same.jpg", "{example}");
