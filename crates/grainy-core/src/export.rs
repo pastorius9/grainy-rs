@@ -536,7 +536,11 @@ pub fn is_windows_device_name(name: &str) -> bool {
             other => other,
         })
         .collect();
-    matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+    ascii_device(&base)
+}
+
+fn ascii_device(base: &str) -> bool {
+    matches!(base, "CON" | "PRN" | "AUX" | "NUL")
         || (base.len() == 4
             && (base.starts_with("COM") || base.starts_with("LPT"))
             && base.as_bytes()[3].is_ascii_digit()
@@ -598,7 +602,11 @@ pub fn validate_naming_template(naming: &str) -> Result<(), String> {
         }
     }
     let trimmed = sample.trim();
-    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || is_windows_device_name(trimmed) {
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || ascii_device(&trimmed.split('.').next().unwrap_or_default().trim().to_ascii_uppercase())
+    {
         return Err("naming template produces an invalid filename".into());
     }
     Ok(())

@@ -277,3 +277,12 @@ fn linked_export_folders_keep_desktop_and_mcp_destination_rules() {
         assert!(export_folder(&link, None, &[], false).is_ok());
     }
 }
+
+#[test]
+fn legacy_device_templates_keep_their_portable_output_spelling() {
+    for name in ["COM¹", "LPt²", "COM³.copy"] {
+        check_export_naming(&json!(name)).unwrap();
+        assert_eq!(safe_filename(name, ".jpg", 1), format!("_{name}.jpg"));
+    }
+    assert!(check_export_naming(&json!("CON")).is_err());
+}

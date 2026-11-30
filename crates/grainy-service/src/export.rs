@@ -162,7 +162,10 @@ pub fn check_naming(naming: &Value) -> Result<()> {
         ("date", "2026-01-01".to_owned()),
     ];
     let name = format_naming(naming, "photo", 1, &values).map_err(|_| service(NAMING_MESSAGE))?;
-    if strip(&name).is_empty() || crate::pyutil::name(&name) != name || is_device(&device_part(&name)) {
+    if strip(&name).is_empty()
+        || crate::pyutil::name(&name) != name
+        || is_device(&strip(name.split('.').next().unwrap_or("")).to_uppercase())
+    {
         return Err(service(NAMING_MESSAGE));
     }
     Ok(())
@@ -193,7 +196,10 @@ pub fn check_export_naming(naming: &Value) -> Result<()> {
         ("export_preset", "Web".to_owned()),
     ];
     let name = format_naming(naming, "photo", 1, &values).map_err(|_| service(NAMING_MESSAGE))?;
-    if strip(&name).is_empty() || crate::pyutil::name(&name) != name || is_device(&device_part(&name)) {
+    if strip(&name).is_empty()
+        || crate::pyutil::name(&name) != name
+        || is_device(&strip(name.split('.').next().unwrap_or("")).to_uppercase())
+    {
         return Err(service(NAMING_MESSAGE));
     }
     Ok(())
