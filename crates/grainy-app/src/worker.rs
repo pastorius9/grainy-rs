@@ -792,7 +792,10 @@ impl PreviewState {
     }
 
     fn source(&mut self, job: &PreviewJob) -> Result<usize, String> {
-        let key = LoadSettings::new(&job.path, &job.settings);
+        let key = {
+            let _span = grainy_core::timing::Span::new("preview.source_key");
+            LoadSettings::new(&job.path, &job.settings)
+        };
         if self.zoom_source.as_ref().is_some_and(|slot| slot.path != job.path || slot.key != key) {
             self.zoom_source = None;
         }
@@ -813,7 +816,10 @@ impl PreviewState {
             Resolution::Full => None,
         };
         self.tokens += 1;
-        let offline = offline_for(&job.path, self.library.as_deref(), Some(job.photo as i64));
+        let offline = {
+            let _span = grainy_core::timing::Span::new("preview.source_location");
+            offline_for(&job.path, self.library.as_deref(), Some(job.photo as i64))
+        };
         let source = if job.resolution == Resolution::Fit && offline.is_none() {
             let (loaded, seed) = grainy_engine::files::load_preview(
                 &job.path,
