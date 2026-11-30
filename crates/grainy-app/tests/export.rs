@@ -731,6 +731,36 @@ fn window(
     harness
 }
 
+#[test]
+fn small_export_dialog_disclosures_can_be_opened_from_the_keyboard() {
+    use egui_kittest::kittest::Queryable;
+    use grainy_app::dialogs::export::{ExportDialog, SamplePhoto};
+    let _turn = common::language_lock();
+    let mut harness = window(Language::English, "small-export", |app| {
+        app.open_dialog(Box::new(ExportDialog::new(ExportOptions::default(), 1, SamplePhoto::fallback())));
+    });
+    for scale in [1.0, 1.25] {
+        harness.set_pixels_per_point(scale);
+        let size = egui::vec2(1366.0, 768.0) / scale;
+        harness.set_size(size);
+        harness.run_steps(3);
+        let footer = harness.get_by_label("Save").rect();
+        assert!(footer.bottom() <= size.y && footer.top() >= 0.0, "{scale}: {footer:?}");
+        let header = harness.get_by_label("Output sharpening");
+        header.scroll_to_me();
+        header.focus();
+        harness.run_steps(4);
+        assert!(harness.get_by_label("Output sharpening").is_focused());
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Sharpen for").is_some());
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert!(harness.query_by_label("Sharpen for").is_none());
+    }
+    grainy_i18n::set_language(Language::Korean);
+}
+
 fn previous_export() -> Value {
     json!({"folder": "D:\\Exports\\Garden", "format": "Original", "quality": 90, "longest": 0, "color_space": "sRGB",
            "keep_metadata": false, "naming": "{stem}_{n:03d}", "grayscale": true, "dither": true})

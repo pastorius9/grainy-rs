@@ -166,7 +166,8 @@ impl ExportDialog {
 
 fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL_WIDTH, 26.0), Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(LABEL_WIDTH, 26.0), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
         widgets::paint_left(ui, rect, label, t::font(t::FONT_SIZE), t::TEXT);
         add(ui);
     });
@@ -180,7 +181,8 @@ fn section_title(ui: &mut Ui, title: &str) {
 fn collapsible_header(ui: &mut Ui, title: &str, summary: &str, active: bool, open: &mut bool) {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
-    let fill = if resp.hovered() { t::PANEL_HEADER_HOVER } else { t::PANEL_HEADER };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title));
+    let fill = if resp.hovered() || resp.has_focus() { t::PANEL_HEADER_HOVER } else { t::PANEL_HEADER };
     ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
     ui.painter().rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, t::PANEL_HEADER_LINE), StrokeKind::Inside);
     let arrow = if *open { "▾" } else { "▸" };
