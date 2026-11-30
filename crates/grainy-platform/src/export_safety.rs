@@ -304,7 +304,7 @@ fn is_windows_reserved_device(name: &str) -> bool {
             && base.as_bytes()[3] != b'0')
 }
 
-/// Validate that `subfolder` resolves to a direct non-symlink child directory inside `base`
+/// Validate that `subfolder` resolves to a single named child of `base`, following the chosen directory
 /// and does not point into Grainy's protected folders.
 pub fn resolve_safe_subfolder(base: &Path, subfolder: &str) -> Result<PathBuf, String> {
     if subfolder.is_empty() {
@@ -321,35 +321,14 @@ pub fn resolve_safe_subfolder(base: &Path, subfolder: &str) -> Result<PathBuf, S
         return Err("subfolder must be one valid folder name without path separators".into());
     }
     let child = base.join(subfolder);
-    if let Ok(meta) = fs::symlink_metadata(&child) {
-        if meta.file_type().is_symlink() {
-            return Err("subfolder must not be a symbolic link or junction".into());
-        }
-        if !meta.file_type().is_dir() {
-            return Err("subfolder path already exists as a file".into());
-        }
-    }
-    let resolved_base = resolved_path(base).map_err(|e| format!("cannot resolve export folder: {e}"))?;
     let resolved_child = resolved_path(&child).map_err(|e| format!("cannot resolve subfolder: {e}"))?;
-    let child_parent = resolved_child.parent().map(strip_verbatim_prefix).unwrap_or_default();
-    if platform_path_key(&child_parent) != platform_path_key(&strip_verbatim_prefix(&resolved_base)) {
-        return Err("subfolder must stay directly inside the chosen export folder".into());
-    }
-    let resolved_name = resolved_child.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let name_matches = match System::current() {
-        System::Windows => resolved_name.to_lowercase() == subfolder.to_lowercase(),
-        System::MacOs => {
-            resolved_name.nfc().collect::<String>().to_lowercase() == subfolder.nfc().collect::<String>().to_lowercase()
-        }
-        System::Other => resolved_name == subfolder,
-    };
-    if !name_matches {
-        return Err("subfolder must not be a symbolic link or junction".into());
+    if resolved_child.exists() && !resolved_child.is_dir() {
+        return Err("subfolder path already exists as a file".into());
     }
     if user_paths::is_oracle_folder(&resolved_child, &Environment::current()) {
         return Err("the Python Grainy folder is read-only".into());
     }
-    Ok(child)
+    Ok(resolved_child)
 }
 
 fn check_protected(

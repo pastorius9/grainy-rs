@@ -396,16 +396,11 @@ pub fn export_folder(root: &Path, subfolder: Option<&Value>, own: &[PathBuf], cr
             if owned_as_written(own, &child) {
                 return Err(service(format!("the export folder is inside {OWN_TEXT}")));
             }
-            if std::fs::symlink_metadata(&child).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(service(message));
-            }
             let target = resolved(&child).map_err(io)?;
             let base = resolved(root).map_err(io)?;
             let parent = target.parent().map(path_text).unwrap_or_default();
-            let resolved_name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if platform().path_key(&parent) != platform().path_key(&path_text(&base))
-                || platform().path_key(&resolved_name) != platform().path_key(s)
-            {
+            // MCP accepts a single child of its chosen root, including another spelling of a sibling.
+            if platform().path_key(&parent) != platform().path_key(&path_text(&base)) {
                 return Err(service(message));
             }
             target

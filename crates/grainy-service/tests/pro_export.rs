@@ -246,3 +246,34 @@ fn cancel_flag_leaves_existing_verified_export_intact_and_counts_as_skipped() {
     // Verify PlanRefusal Korean + English messages are non-empty and distinct.
     assert_ne!(PlanRefusal::PathEscape.english_message(), PlanRefusal::PathEscape.korean_message());
 }
+
+#[cfg(any(windows, unix))]
+#[test]
+fn linked_export_folders_keep_desktop_and_mcp_destination_rules() {
+    use grainy_platform::export_safety::resolve_safe_subfolder;
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("exports");
+    let sibling = root.join("actual");
+    let outside = dir.path().join("another-drive");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    for (name, target) in [("sibling", &sibling), ("external", &outside)] {
+        let link = root.join(name);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        #[cfg(windows)]
+        assert!(std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let chosen = resolve_safe_subfolder(&root, name).unwrap();
+        assert_eq!(chosen.canonicalize().unwrap(), target.canonicalize().unwrap());
+        let mcp = export_folder(&root, Some(&json!(name)), &[], false);
+        assert_eq!(mcp.is_ok(), name == "sibling");
+        assert!(export_folder(&link, None, &[], false).is_ok());
+    }
+}

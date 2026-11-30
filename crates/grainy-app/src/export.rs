@@ -794,12 +794,8 @@ fn target_folder_of(options: &ExportOptions) -> Result<PathBuf, String> {
     validate_subfolder(&options.subfolder)
         .map_err(|_| tr("하위 폴더는 경로 구분자 없는 한 단계 폴더 이름만 입력할 수 있습니다."))?;
     let child = resolve_safe_subfolder(&base, &options.subfolder).map_err(|msg| {
-        if msg.contains("symbolic link") {
-            tr("하위 폴더에는 심볼릭 링크를 사용할 수 없습니다.")
-        } else if msg.contains("exists as a file") {
+        if msg.contains("exists as a file") {
             tr("하위 폴더 경로에 이미 같은 이름의 파일이 있습니다.")
-        } else if msg.contains("stay directly inside") {
-            tr("하위 폴더는 선택한 내보내기 폴더 안에 있어야 합니다.")
         } else {
             tr("하위 폴더는 경로 구분자 없는 한 단계 폴더 이름만 입력할 수 있습니다.")
         }
