@@ -36,9 +36,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+struct QueuedPreview {
+    job: PreviewJob,
+    view: Option<usize>,
+    tile_roi: Option<[f32; 4]>,
+}
+
 #[derive(Default)]
 struct Queues {
-    preview: Option<PreviewJob>,
+    preview: Option<QueuedPreview>,
     /// Neighbours of the open photo to read ahead (the preview thread does it when it has nothing else to do).
     prefetch: Vec<PrefetchJob>,
     thumbnails: Vec<ThumbnailJob>,
@@ -230,9 +236,10 @@ impl Renderer for Worker {
         self.last_preview = Some(job.clone());
         let mut queues = lock(&self.shared.queues);
         if let Some(old) = &queues.preview {
-            log::debug!("preview request {} replaced by {}", old.id, job.id);
+            log::debug!("preview request {} replaced by {}", old.job.id, job.id);
         }
-        queues.preview = Some(job);
+        queues.preview =
+            Some(QueuedPreview { job, view: *lock(&self.shared.view), tile_roi: *lock(&self.shared.tile_roi) });
         self.shared.preview_ready.notify_one();
     }
 
@@ -1044,7 +1051,7 @@ fn preview_loop(shared: &Shared) {
     }
     let mut prepare_at = None;
     loop {
-        let job = {
+        let QueuedPreview { job, view, tile_roi } = {
             let mut queues = lock(&shared.queues);
             loop {
                 if shared.shutdown.load(Ordering::SeqCst) {
@@ -1099,8 +1106,6 @@ fn preview_loop(shared: &Shared) {
         let monitor = lock(&shared.monitor).clone();
         let soft_proof = lock(&shared.soft_proof).clone();
         let hdr_view = *lock(&shared.hdr_view);
-        let view = *lock(&shared.view);
-        let tile_roi = *lock(&shared.tile_roi);
         {
             let mut seed = lock(&shared.analysis_seed);
             if seed
@@ -1126,6 +1131,7 @@ fn preview_loop(shared: &Shared) {
                 {
                     let mut queues = lock(&shared.queues);
                     if let Some(next) = queues.preview.take_if(|next| {
+                        let next = &next.job;
                         next.photo == job.photo
                             && next.path == job.path
                             && next.settings == job.settings
@@ -1135,7 +1141,7 @@ fn preview_loop(shared: &Shared) {
                             && *lock(&shared.soft_proof) == soft_proof
                             && *lock(&shared.hdr_view) == hdr_view
                     }) {
-                        frame.id = next.id;
+                        frame.id = next.job.id;
                     }
                 }
                 log::info!(

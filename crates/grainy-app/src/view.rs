@@ -106,6 +106,16 @@ impl AppContext {
         if cfg!(target_os = "macos") && response.hovered() && self.zoom != Zoom::Fit {
             self.pan += ui.input(|i| trackpad_pan(&i.events));
         }
+        // The open tool takes the pointer first (in frame coordinates); otherwise a drag pans.
+        let view = ViewTransform { rect: self.photo_rect.unwrap_or(area) };
+        let used = self.doc.current().is_some() && tools::dispatch(ui, &response, &view, self, tools);
+        if self.zoom != Zoom::Fit && response.dragged_by(egui::PointerButton::Primary) && !used {
+            self.pan += response.drag_delta();
+        }
+        if response.double_clicked_by(egui::PointerButton::Primary) && !used {
+            self.run("view.zoom_toggle");
+            scale = self.scale_for(self.zoom, area, size, ppp);
+        }
         let shown = size * scale;
         // The fitted photo's long side in device pixels, rounded up to 128 so small layout changes keep the preview.
         // Previews developed at this size are as sharp on screen as the full fit source and cost a fraction of it.
@@ -115,18 +125,9 @@ impl AppContext {
             let long = long.max(crate::native_hdr::fitted_side(self, size));
             long.div_ceil(128).max(4) * 128
         });
-        // The open tool takes the pointer first (in frame coordinates); otherwise a drag pans.
-        let view = ViewTransform { rect: self.photo_rect.unwrap_or(area) };
-        let used = self.doc.current().is_some() && tools::dispatch(ui, &response, &view, self, tools);
-        if self.zoom != Zoom::Fit && response.dragged_by(egui::PointerButton::Primary) && !used {
-            self.pan += response.drag_delta();
-        }
         // Keep the photo covering the view when it is larger, centred when smaller.
         let limit = ((shown - area.size()) / 2.0).max(Vec2::ZERO);
         self.pan = self.pan.clamp(-limit, limit);
-        if response.double_clicked_by(egui::PointerButton::Primary) && !used {
-            self.run("view.zoom_toggle");
-        }
         // Whole device pixels at the top left, so 1:1 shows each photo pixel on one screen pixel.
         let min = area.center() + self.pan - shown / 2.0;
         let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);

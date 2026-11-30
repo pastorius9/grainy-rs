@@ -971,10 +971,11 @@ impl AppContext {
 
     /// Collects the renderer's replies and sends the requests the screen needs now.
     pub fn refresh_picture(&mut self) {
-        self.refresh_picture_inner(false);
+        self.poll_picture(false);
+        self.request_preview();
     }
 
-    pub(crate) fn refresh_picture_inner(&mut self, preserve_status: bool) {
+    pub(crate) fn poll_picture(&mut self, preserve_status: bool) {
         for reply in self.renderer.poll() {
             match reply {
                 Reply::Frame(frame) => {
@@ -1061,7 +1062,6 @@ impl AppContext {
                 }
             }
         }
-        self.request_preview();
         self.request_thumbnails();
     }
 
@@ -1104,7 +1104,13 @@ impl AppContext {
         };
         // Refresh the reduced whole-image background and its histogram before painting
         // a tile developed with a new edit, crop or display configuration.
-        if wanted.tile.is_some() && !self.base_wanted.is_some_and(|base| wanted.same_development(base)) {
+        let opening_zoomed = wanted.resolution == Resolution::Full
+            && self.frame.is_none()
+            && self.wgpu_render_state.is_some()
+            && self.renderer.gpu_status().is_some_and(|gpu| gpu.usable);
+        if opening_zoomed
+            || (wanted.tile.is_some() && !self.base_wanted.is_some_and(|base| wanted.same_development(base)))
+        {
             wanted.resolution = Resolution::Fit;
             wanted.view = self.view_need;
             wanted.tile = None;
