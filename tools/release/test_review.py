@@ -68,7 +68,7 @@ class PublicationTests(unittest.TestCase):
             'certificate by [SignPath Foundation](https://signpath.org)',
             unsigned,
         )
-        self.assertIn('**Status:** This release is not signed.', unsigned)
+        self.assertIn('**Status:** The Windows executables are unsigned.', unsigned)
         self.assertIn('https://github.com/pastorius9/grainy-rs/blob/main/CODE_SIGNING_POLICY.md', unsigned)
         self.assertEqual(
             publish_release.append_signing_policy(unsigned, 'pastorius9/grainy-rs', signed=False), unsigned
@@ -82,7 +82,7 @@ class PublicationTests(unittest.TestCase):
             (root / 's').mkdir()
             args_unsigned = publish_release.release_notes_args(note, 'pastorius9/grainy-rs', False, root / 'u')
             self.assertEqual(args_unsigned[0], '--notes-file')
-            self.assertIn('**Status:** This release is not signed.', Path(args_unsigned[1]).read_text(encoding='utf-8'))
+            self.assertIn('**Status:** The Windows executables are unsigned.', Path(args_unsigned[1]).read_text(encoding='utf-8'))
 
             args_signed = publish_release.release_notes_args(note, 'pastorius9/grainy-rs', True, root / 's')
             self.assertEqual(args_signed[0], '--notes-file')
@@ -93,8 +93,21 @@ class PublicationTests(unittest.TestCase):
             missing = root / 'missing.md'
             gen_unsigned = publish_release.release_notes_args(missing, 'pastorius9/grainy-rs', False, root / 'g')
             self.assertEqual(gen_unsigned[:2], ['--generate-notes', '--notes'])
-            self.assertIn('**Status:** This release is not signed.', gen_unsigned[2])
+            self.assertIn('**Status:** The Windows executables are unsigned.', gen_unsigned[2])
             self.assertIn('CODE_SIGNING_POLICY.md', gen_unsigned[2])
+
+    def test_release_footer_tracks_artifacts_on_reruns(self):
+        repo = 'pastorius9/grainy-rs'
+        notes = 'See CODE_SIGNING_POLICY.md for details.'
+        for state in (True, False, True):
+            notes = publish_release.append_signing_policy(notes, repo, signed=state)
+            self.assertIn('Windows executables are ' + ('signed' if state else 'unsigned'), notes)
+            self.assertIn('macOS', notes)
+            self.assertIn('not notarized', notes)
+            self.assertEqual(notes.count('### Code signing policy'), 1)
+            notes += '\n## Other notes\n\nKeep this paragraph.\n'
+        self.assertIn('See CODE_SIGNING_POLICY.md for details.', notes)
+        self.assertEqual(notes.count('Keep this paragraph.'), 3)
 
     def test_binary_path_check_handles_foreign_slashes_case_and_utf16(self):
         with TemporaryDirectory() as tmp:
