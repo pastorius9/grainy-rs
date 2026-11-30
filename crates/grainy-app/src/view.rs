@@ -391,7 +391,7 @@ impl AppContext {
     /// The settings that differ from the defaults, as JSON, the undo depth and the last render (developer
     /// overlay).
     fn paint_debug_overlay(&self, ui: &Ui, area: Rect) {
-        let changed = self.doc.edit().changed();
+        let changed = self.doc.edit().changed_values();
         let (undo, redo) = self.doc.edit().depth();
         let pv = if self.settings().i64("tone_version") >= 4 { "PV4" } else { "PV3" };
         let mut text = format!("debug · {pv} · undo {undo} · redo {redo} · {} changed", changed.len());

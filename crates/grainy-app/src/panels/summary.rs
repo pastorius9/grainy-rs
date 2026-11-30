@@ -14,13 +14,64 @@ type Panels = HashMap<&'static str, Vec<String>>;
 struct Cache {
     key: Option<(u64, u64, u64, grainy_i18n::Language)>,
     panels: Arc<Panels>,
+    headers: HashMap<&'static str, Header>,
+}
+
+struct Header {
+    width: f32,
+    scale: f32,
+    on: bool,
+    expanded: bool,
+    text: String,
+}
+
+pub(super) fn header(
+    ui: &eframe::egui::Ui,
+    cx: &mut AppContext,
+    key: &'static str,
+    width: f32,
+    on: bool,
+    expanded: bool,
+) -> Arc<eframe::egui::Galley> {
+    let cache = cx.state::<Cache>();
+    let scale = ui.ctx().pixels_per_point();
+    let color = if on { crate::theme::LIT } else { crate::theme::PANEL_OFF_TEXT };
+    let layout = |text: &str| crate::widgets::galley(ui, text, crate::theme::font(11.0), color);
+    if let Some(h) = cache.headers.get(key) {
+        if (h.width, h.scale, h.on, h.expanded) == (width, scale, on, expanded) {
+            return layout(&h.text);
+        }
+    }
+    let values = cache.panels.get(key).map(Vec::as_slice).unwrap_or_default();
+    let values = if expanded { &[][..] } else { values };
+    let off = tr("패널 꺼짐");
+    for count in (0..=values.len()).rev() {
+        let mut pieces = Vec::new();
+        if !on {
+            pieces.push(off.as_str());
+        }
+        pieces.extend(values[..count].iter().map(String::as_str));
+        let remaining = values.len() - count;
+        let more;
+        if remaining > 0 {
+            more = tr_with("+{0}", &[&remaining.to_string()]);
+            pieces.push(&more);
+        }
+        let text = pieces.join(" · ");
+        let galley = layout(&text);
+        if galley.size().x <= width || count == 0 {
+            cache.headers.insert(key, Header { width, scale, on, expanded, text });
+            return galley;
+        }
+    }
+    unreachable!("the empty prefix is always considered")
 }
 
 pub(super) fn for_photo(cx: &mut AppContext) -> Arc<Panels> {
     let key = (cx.document_generation, cx.doc.current_id(), cx.edit_state().version(), grainy_i18n::language());
     if cx.state::<Cache>().key != Some(key) {
         let mut panels = Panels::new();
-        for (key, value) in cx.edit_state().changed() {
+        for (key, value) in cx.edit_state().changed_values() {
             let panel = match key.as_str() {
                 "negative" | "negative_range" | "negative_density" | "negative_base" | "negative_peak" | "raw_mode"
                 | "raw_kelvin" | "raw_tint" | "raw_neutral" | "dcp_profile" | "dcp_amount" => "basic",
@@ -34,7 +85,7 @@ pub(super) fn for_photo(cx: &mut AppContext) -> Arc<Panels> {
             let list = panels.entry(panel).or_default();
             describe(list, key, value, cx.edit_state());
         }
-        *cx.state::<Cache>() = Cache { key: Some(key), panels: Arc::new(panels) };
+        *cx.state::<Cache>() = Cache { key: Some(key), panels: Arc::new(panels), headers: Default::default() };
     }
     Arc::clone(&cx.state::<Cache>().panels)
 }

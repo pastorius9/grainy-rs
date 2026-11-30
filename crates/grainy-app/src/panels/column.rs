@@ -319,25 +319,7 @@ fn panel(
     let room = summary_right - summary_left;
     if !on || (!expanded && edited) {
         let color = if on { t::LIT } else { t::PANEL_OFF_TEXT };
-        let mut parts = Vec::new();
-        if !on {
-            parts.push(tr("패널 꺼짐"));
-        }
-        let mut shown = if expanded { 0 } else { summary.len().min(3) };
-        let detail = loop {
-            let mut pieces = parts.clone();
-            pieces.extend_from_slice(&summary[..shown]);
-            let remaining = summary.len() - shown;
-            if remaining > 0 && !expanded {
-                pieces.push(tr_with("+{0}", &[&remaining.to_string()]));
-            }
-            let text = pieces.join(" · ");
-            let g = widgets::galley(ui, &text, t::font(11.0), color);
-            if g.size().x <= room || shown == 0 {
-                break g;
-            }
-            shown -= 1;
-        };
+        let detail = super::summary::header(ui, cx, key, room, on, expanded);
         if room > 0.0 {
             let area = Rect::from_min_max(Pos2::new(summary_left, rect.top()), Pos2::new(summary_right, rect.bottom()));
             ui.painter_at(area).galley(

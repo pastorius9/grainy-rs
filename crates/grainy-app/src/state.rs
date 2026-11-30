@@ -305,7 +305,7 @@ impl EditState {
 
     pub(crate) fn set_origin(&mut self, settings: Settings) {
         self.origin = Some(Arc::new(settings));
-        self.changed.take();
+        self.invalidate();
     }
 
     pub fn origin(&self) -> &Settings {
@@ -313,8 +313,13 @@ impl EditState {
         self.origin.as_deref().unwrap_or_else(|| DEFAULTS.get_or_init(grainy_core::defaults))
     }
 
-    /// Shared by the inspector and the debug overlay. An absent optional key has its engine default.
-    pub fn changed(&self) -> &Map<String, Value> {
+    /// A snapshot of the values changed from the photo's defaults.
+    pub fn changed(&self) -> Map<String, Value> {
+        self.changed_values().clone()
+    }
+
+    /// Borrow the same cached map for painting. An absent optional key has its engine default.
+    pub(crate) fn changed_values(&self) -> &Map<String, Value> {
         self.changed.get_or_init(|| {
             let base = self.origin();
             self.settings
@@ -327,5 +332,25 @@ impl EditState {
                 })
                 .collect()
         })
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn edits_and_undo_use_the_import_baseline() {
+        let mut base = grainy_core::defaults();
+        base.set("exposure", 0.75);
+        let mut edit = EditState::new(base.clone());
+        assert!(edit.changed().contains_key("exposure"));
+        edit.set_origin(base);
+        assert!(edit.changed().is_empty());
+        edit.set("exposure", 0.0);
+        edit.commit("Exposure");
+        assert_eq!(edit.changed()["exposure"].as_f64(), Some(0.0));
+        assert!(edit.undo());
+        assert!(!edit.changed().contains_key("exposure"));
     }
 }
