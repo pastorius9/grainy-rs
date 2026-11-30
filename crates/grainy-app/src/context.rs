@@ -213,6 +213,8 @@ pub struct AppContext {
     /// The fitted photo's long side on screen in device pixels, rounded up (`None` when not fitted): the size the
     /// fit preview is developed at (`Renderer::set_view_size`).
     pub(crate) view_need: Option<usize>,
+    /// Centre viewport predicted at Fit, plus canvas size and physical display scale.
+    pub(crate) actual_hint: Option<([f32; 4], [f32; 3])>,
     /// Visible normalized `[u0, v0, u1, v1]` ROI for true 1:1 GPU tile rendering when zoomed in.
     pub(crate) tile_need: Option<[f32; 4]>,
     pub(crate) debug_overlay: bool,
@@ -307,6 +309,7 @@ impl AppContext {
             scroll_to_current: false,
             photo_rect: None,
             view_need: None,
+            actual_hint: None,
             tile_need: None,
             debug_overlay: false,
             soft_proof: crate::render::SoftProof::default(),
@@ -690,6 +693,7 @@ impl AppContext {
         self.bins = None;
         self.picture_size = Vec2::ZERO;
         self.pan = Vec2::ZERO;
+        self.actual_hint = None;
         self.tile_need = None;
         self.before = false;
         self.auto_note = tr("자동톤: 검정·흰색 양끝 3% 여유\n목표 밝기 약 8–247 / 255");
@@ -1104,6 +1108,34 @@ impl AppContext {
         } else {
             Resolution::Fit
         }
+    }
+
+    pub(crate) fn hint_actual(&mut self) {
+        let hint = self.actual_hint.and_then(|(roi, viewport)| {
+            let frame = self.frame.as_ref()?;
+            (self.mode == Mode::Develop
+                && self.zoom == Zoom::Fit
+                && !self.before
+                && !self.compare
+                && !self.doc.edit().dirty()
+                && frame.resolution == Resolution::Fit
+                && frame.gpu.is_some()
+                && frame.id == self.requests
+                && frame.photo == self.doc.current_id()
+                && self.dialogs.is_empty()
+                && self.renderer.idle()
+                && self.jobs.jobs_idle()
+                && !self.doc.listing_pending()
+                && self.wanted.is_some_and(|w| w.preset_hover == 0 && w.crop == grainy_engine::Crop::Cropped)
+                && self.egui.input(|i| i.focused && i.viewport().minimized != Some(true) && !i.pointer.any_down()))
+            .then_some(crate::render::ActualHint {
+                fit_id: frame.id,
+                roi,
+                viewport,
+                clipping: [self.clip_shadows, self.clip_highlights],
+            })
+        });
+        self.renderer.hint_actual(hint);
     }
 
     pub(crate) fn request_preview(&mut self) {

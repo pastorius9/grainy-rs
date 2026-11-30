@@ -6,6 +6,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <IOKit/ps/IOPowerSources.h>
 #import <QuartzCore/CAMetalLayer.h>
 
 #include <algorithm>
@@ -530,5 +531,24 @@ API int32_t grainy_hdr_test_readback(uint16_t* samples) noexcept {
         if (hr < 0) return hr;
         std::memcpy(samples, readback.contents, 32);
         return kOk;
+    }
+}
+
+API bool grainy_idle_tile_budget(unsigned, unsigned) {
+    @autoreleasepool {
+        CFTypeRef sources = IOPSCopyPowerSourcesInfo();
+        if (!sources) return false;
+        CFStringRef source = IOPSGetProvidingPowerSourceType(sources);
+        bool ac = source && CFEqual(source, CFSTR("AC Power"));
+        CFRelease(sources);
+        if (!ac) return false;
+        if (@available(macOS 12.0, *)) {
+            if (NSProcessInfo.processInfo.lowPowerModeEnabled) return false;
+        }
+        NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
+        if (devices.count != 1) return false;
+        id<MTLDevice> gpu = devices.firstObject;
+        return gpu.recommendedMaxWorkingSetSize > gpu.currentAllocatedSize &&
+            gpu.recommendedMaxWorkingSetSize - gpu.currentAllocatedSize >= (1ull << 30);
     }
 }

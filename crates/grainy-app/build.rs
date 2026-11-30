@@ -35,7 +35,8 @@ fn main() {
             .file("native/hdr_display_macos.mm")
             .file("native/macos_vision.mm")
             .compile("grainy_macos_native");
-        for framework in ["AppKit", "QuartzCore", "Metal", "CoreGraphics", "CoreVideo", "Vision", "Foundation"] {
+        for framework in ["AppKit", "QuartzCore", "Metal", "CoreGraphics", "CoreVideo", "Vision", "Foundation", "IOKit"]
+        {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

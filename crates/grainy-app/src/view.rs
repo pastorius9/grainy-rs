@@ -125,79 +125,19 @@ impl AppContext {
             let long = long.max(crate::native_hdr::fitted_side(self, size));
             long.div_ceil(128).max(4) * 128
         });
-        // Keep the photo covering the view when it is larger, centred when smaller.
         let limit = ((shown - area.size()) / 2.0).max(Vec2::ZERO);
         self.pan = self.pan.clamp(-limit, limit);
-        // Whole device pixels at the top left, so 1:1 shows each photo pixel on one screen pixel.
-        let min = area.center() + self.pan - shown / 2.0;
-        let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
-        let rect = Rect::from_min_size(min, shown);
+        let rect = actual_rect(area, shown, self.pan, ppp);
         self.photo_rect = Some(rect);
-        // Visible viewport ROI for true 1:1 GPU tile rendering when zoomed in past the viewport.
-        // Wait until a full-frame base texture exists so switching photos while zoomed always
-        // populates the base frame and whole-frame histogram first.
-        let has_base_frame = self.gpu_texture.is_some() || self.texture.is_some();
-        self.tile_need = if has_base_frame
-            && self.zoom != Zoom::Fit
-            && self.wgpu_render_state.is_some()
-            && rect.width() > 1.0
-            && rect.height() > 1.0
-            && (rect.width() > area.width() * 1.1 || rect.height() > area.height() * 1.1)
-        {
-            let vis = area.intersect(rect);
-            if vis.width() > 1.0 && vis.height() > 1.0 {
-                let u0 = ((vis.left() - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                let v0 = ((vis.top() - rect.top()) / rect.height()).clamp(0.0, 1.0);
-                let u1 = ((vis.right() - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                let v1 = ((vis.bottom() - rect.top()) / rect.height()).clamp(0.0, 1.0);
-                let pad_u = ((u1 - u0) * 0.2).max(0.03);
-                let pad_v = ((v1 - v0) * 0.2).max(0.03);
-                let q_lo = |x: f32| ((x * 16.0).floor() / 16.0).clamp(0.0, 1.0);
-                let q_hi = |x: f32| ((x * 16.0).ceil() / 16.0).clamp(0.0, 1.0);
-                let roi = [q_lo(u0 - pad_u), q_lo(v0 - pad_v), q_hi(u1 + pad_u), q_hi(v1 + pad_v)];
-                ((roi[2] - roi[0]) * (roi[3] - roi[1]) < 0.75).then(|| {
-                    let s = self.settings();
-                    // At actual size, round the visible area out to 128-pixel blocks.
-                    // The worker adds its 96-pixel filter halo outside these bounds.
-                    // Preserve the original tile coordinates for position-dependent
-                    // adjustments and filters with a larger spatial footprint.
-                    if self.zoom == Zoom::Actual
-                        && !self.before
-                        && [
-                            "lens_vignette",
-                            "vignette",
-                            "grain",
-                            "masks",
-                            "shadows",
-                            "highlights",
-                            "clarity",
-                            "texture",
-                            "defringe",
-                            "ai_denoise",
-                            "noise_luma",
-                            "dehaze",
-                            "hdr",
-                            "film_look",
-                        ]
-                        .iter()
-                        .all(|k| !s.bool(k))
-                        && s.f64("sharpen_radius") <= 3.0
-                        && s.f64("noise_color") <= 50.0
-                    {
-                        let lo = |v: f32, size: f32| (v * size / 128.).floor() * 128. / size;
-                        let hi = |v: f32, size: f32| ((v * size / 128.).ceil() * 128. / size).min(1.);
-                        // A fitted frame may round its inferred original size by a pixel.
-                        // Keep a requested tile when it still covers the corrected viewport.
-                        self.tile_need
-                            .filter(|r| r[0] <= u0 && r[1] <= v0 && r[2] >= u1 && r[3] >= v1)
-                            .unwrap_or_else(|| [lo(u0, size.x), lo(v0, size.y), hi(u1, size.x), hi(v1, size.y)])
-                    } else {
-                        roi
-                    }
-                })
-            } else {
-                None
-            }
+        let tiled = self.wgpu_render_state.is_some() && (self.gpu_texture.is_some() || self.texture.is_some());
+        self.actual_hint = None;
+        if tiled && self.zoom == Zoom::Fit && !self.before {
+            let actual = actual_rect(area, size * self.scale_for(Zoom::Actual, area, size, ppp), Vec2::ZERO, ppp);
+            self.actual_hint = viewport_tile(area, actual, size, Zoom::Actual, false, self.settings(), None)
+                .map(|roi| (roi, [area.width(), area.height(), ppp]));
+        }
+        self.tile_need = if tiled && self.zoom != Zoom::Fit {
+            viewport_tile(area, rect, size, self.zoom, self.before, self.settings(), self.tile_need)
         } else {
             None
         };
@@ -713,6 +653,82 @@ impl AppContext {
     }
 }
 
+fn actual_rect(area: Rect, shown: Vec2, pan: Vec2, ppp: f32) -> Rect {
+    let min = area.center() + pan - shown / 2.0;
+    let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
+    Rect::from_min_size(min, shown)
+}
+
+fn viewport_tile(
+    area: Rect,
+    rect: Rect,
+    size: Vec2,
+    zoom: Zoom,
+    before: bool,
+    s: &grainy_core::Settings,
+    previous: Option<[f32; 4]>,
+) -> Option<[f32; 4]> {
+    if rect.width() <= 1.
+        || rect.height() <= 1.
+        || (rect.width() <= area.width() * 1.1 && rect.height() <= area.height() * 1.1)
+    {
+        return None;
+    }
+    let vis = area.intersect(rect);
+    if vis.width() > 1.0 && vis.height() > 1.0 {
+        let u0 = ((vis.left() - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let v0 = ((vis.top() - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        let u1 = ((vis.right() - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let v1 = ((vis.bottom() - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        let pad_u = ((u1 - u0) * 0.2).max(0.03);
+        let pad_v = ((v1 - v0) * 0.2).max(0.03);
+        let q_lo = |x: f32| ((x * 16.0).floor() / 16.0).clamp(0.0, 1.0);
+        let q_hi = |x: f32| ((x * 16.0).ceil() / 16.0).clamp(0.0, 1.0);
+        let roi = [q_lo(u0 - pad_u), q_lo(v0 - pad_v), q_hi(u1 + pad_u), q_hi(v1 + pad_v)];
+        ((roi[2] - roi[0]) * (roi[3] - roi[1]) < 0.75).then(|| {
+            // At actual size, round the visible area out to 128-pixel blocks.
+            // The worker adds its 96-pixel filter halo outside these bounds.
+            // Preserve the original tile coordinates for position-dependent
+            // adjustments and filters with a larger spatial footprint.
+            if zoom == Zoom::Actual
+                && !before
+                && [
+                    "lens_vignette",
+                    "vignette",
+                    "grain",
+                    "masks",
+                    "shadows",
+                    "highlights",
+                    "clarity",
+                    "texture",
+                    "defringe",
+                    "ai_denoise",
+                    "noise_luma",
+                    "dehaze",
+                    "hdr",
+                    "film_look",
+                ]
+                .iter()
+                .all(|k| !s.bool(k))
+                && s.f64("sharpen_radius") <= 3.0
+                && s.f64("noise_color") <= 50.0
+            {
+                let lo = |v: f32, size: f32| (v * size / 128.).floor() * 128. / size;
+                let hi = |v: f32, size: f32| ((v * size / 128.).ceil() * 128. / size).min(1.);
+                // A fitted frame may round its inferred original size by a pixel.
+                // Keep a requested tile when it still covers the corrected viewport.
+                previous
+                    .filter(|r| r[0] <= u0 && r[1] <= v0 && r[2] >= u1 && r[3] >= v1)
+                    .unwrap_or_else(|| [lo(u0, size.x), lo(v0, size.y), hi(u1, size.x), hi(v1, size.y)])
+            } else {
+                roi
+            }
+        })
+    } else {
+        None
+    }
+}
+
 /// A grey checkerboard where no picture has been rendered yet.
 fn checkerboard(painter: &egui::Painter, rect: Rect) {
     let cell = 16.0;
@@ -754,6 +770,35 @@ pub(crate) fn trackpad_pan(events: &[egui::Event]) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_size_uses_the_same_physical_centre_after_pan_resize_and_dpi_changes() {
+        let settings = grainy_core::defaults();
+        let size = Vec2::new(6048., 4024.);
+        let mut cx = AppContext::new(
+            &Default::default(),
+            Box::<crate::render::TestCard>::default(),
+            Box::<crate::session::Session>::default(),
+        );
+        for ppp in [1., 1.25, 1.5, 2.] {
+            for width in [700., 1231.] {
+                let area = Rect::from_min_size(Pos2::new(120.5, 63.), Vec2::new(width, 601.));
+                let shown = size * cx.scale_for(Zoom::Actual, area, size, ppp);
+                let prediction = actual_rect(area, shown, Vec2::ZERO, ppp);
+                cx.pan = Vec2::new(600., -100.);
+                cx.set_zoom(Zoom::Actual);
+                let actual = actual_rect(area, shown, cx.pan, ppp);
+                assert_eq!(actual, prediction);
+                let roi = viewport_tile(area, actual, size, Zoom::Actual, false, &settings, None).unwrap();
+                for (point, axis) in [(area.left(), 0), (area.top(), 1), (area.right(), 2), (area.bottom(), 3)] {
+                    let (start, extent) =
+                        if axis % 2 == 0 { (actual.left(), actual.width()) } else { (actual.top(), actual.height()) };
+                    let visible = (point - start) / extent;
+                    assert!(if axis < 2 { roi[axis] <= visible } else { roi[axis] >= visible });
+                }
+            }
+        }
+    }
 
     #[test]
     fn hovered_pixels_poll_one_readback_and_discard_old_frames() {

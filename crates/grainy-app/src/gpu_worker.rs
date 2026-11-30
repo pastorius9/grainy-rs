@@ -144,6 +144,32 @@ impl PreviewGpu {
         }
     }
 
+    #[allow(unsafe_code)] // Native query accepts two integer IDs and retains no Rust references.
+    pub(crate) fn idle_device(&self) -> Option<&Gpu> {
+        let gpu = self.gpu.as_deref().filter(|_| self.shared_device && self.control.enabled())?;
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            unsafe extern "C" {
+                fn grainy_idle_tile_budget(vendor: u32, device: u32) -> bool;
+            }
+            let info = gpu.adapter_info();
+            // Native helper only queries power and the current adapter's memory budget.
+            if unsafe { grainy_idle_tile_budget(info.vendor, info.device) } {
+                return Some(gpu);
+            }
+        }
+        let _ = gpu;
+        None
+    }
+
+    pub(crate) fn accept_full_cache(&mut self, cache: GpuCache) -> bool {
+        if !self.shared_device || self.gpu.is_none() || !self.control.enabled() {
+            return false;
+        }
+        self.cache[1] = cache;
+        true
+    }
+
     pub(crate) fn has_shared_device(&self) -> bool {
         self.control.enabled() && self.shared.is_some() && (!self.attempted || self.shared_device)
     }
@@ -558,6 +584,8 @@ mod tests {
         state.attempted = true;
         state.fail("device lost (test)");
         control.set_enabled(true);
+        assert!(!state.accept_full_cache(GpuCache::default()));
+        assert!(state.idle_device().is_none());
         if !control.environment_off {
             assert_eq!(control.status().text, "unavailable (device lost (test))");
         }

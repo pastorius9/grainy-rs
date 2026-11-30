@@ -340,3 +340,26 @@ API void grainy_shell_notify_updated(const wchar_t* path) noexcept {
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, path, nullptr);
     }
 }
+
+// WDDM's current local-memory budget for this process, on the preview adapter.
+API bool grainy_idle_tile_budget(unsigned vendor, unsigned device) {
+    SYSTEM_POWER_STATUS power{};
+    if (!GetSystemPowerStatus(&power) || power.ACLineStatus != 1 || power.SystemStatusFlag == 1) return false;
+    ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return false;
+    bool found = false;
+    for (UINT index = 0;; ++index) {
+        ComPtr<IDXGIAdapter1> adapter;
+        auto result = factory->EnumAdapters1(index, &adapter);
+        if (result == DXGI_ERROR_NOT_FOUND) return found;
+        DXGI_ADAPTER_DESC1 desc{};
+        if (FAILED(result) || FAILED(adapter->GetDesc1(&desc))) return false;
+        if (desc.VendorId != vendor || desc.DeviceId != device) continue;
+        ComPtr<IDXGIAdapter3> budget;
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if (found || FAILED(adapter.As(&budget)) ||
+            FAILED(budget->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) ||
+            info.CurrentUsage >= info.Budget || info.Budget - info.CurrentUsage < (1ull << 30)) return false;
+        found = true;
+    }
+}

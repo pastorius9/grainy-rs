@@ -226,6 +226,7 @@ impl GrainyApp {
         // Shortcuts run before the photo view computes the current viewport. Submit once,
         // with this frame's slider value, fitted size and 1:1 tile bounds.
         cx.request_preview();
+        cx.hint_actual();
         cx.flush_when_ready();
         crate::commands::settings::end_frame(cx, lights);
     }

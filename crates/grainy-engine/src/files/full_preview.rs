@@ -42,6 +42,12 @@ pub struct PreparedFull {
 }
 
 impl PreparedFull {
+    /// Borrow the immutable pixels for speculative development. Foreground use still
+    /// validates and publishes the original through `take_matching`.
+    pub fn pixels_for_preview(&self) -> &Arc<Photo> {
+        &self.photo
+    }
+
     /// The decoded RGB frame and its calibration must fit the worker's read-ahead policy.
     pub fn fits_read_ahead(&self, pixel_budget: usize) -> bool {
         !self.photo.has_spatial_gain_map() && self.photo.pixels().len() <= pixel_budget / size_of::<f32>()
