@@ -6,6 +6,7 @@ use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
 pub const ENGLISH: &[(&str, &str)] = &[
+    ("화면 글꼴: Archivo · Noto Sans KR (SIL OFL 1.1)", "Interface fonts: Archivo · Noto Sans KR (SIL OFL 1.1)"),
     ("커브 점의 수가 올바르지 않습니다.", "Invalid number of curve points."),
     ("XMP 문서의 중첩이 지원 범위를 넘었습니다.", "The XMP document is nested too deeply."),
     ("XMP 파일이 지원 크기를 넘었습니다.", "The XMP file exceeds the size limit."),

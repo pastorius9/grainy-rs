@@ -39,6 +39,9 @@ Redistributable), which is shipped beside the Windows executables.
 
 ## Data
 
+- **Interface fonts**. Viewfinder Latin and Viewfinder Hangul are static subsets of Archivo and Noto Sans KR.
+  The original copyrights and full SIL Open Font License 1.1 are in `crates/grainy-app/assets/fonts/OFL.txt`.
+
 - **Lens correction data: Lensfun project and contributors, CC BY-SA 3.0**. The application embeds all 56
   unmodified [upstream XML files](https://github.com/lensfun/lensfun/tree/37238fcef563196fb798f6151cb9023968b26c40/data/db) in compressed form. The calibration contributors are credited
   in the files. The [CC BY-SA 3.0 Unported licence](https://creativecommons.org/licenses/by-sa/3.0/legalcode)

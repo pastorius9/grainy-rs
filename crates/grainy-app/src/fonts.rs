@@ -1,9 +1,4 @@
-//! The interface font: a Korean system font loaded at start (nothing is bundled).
-//!
-//! The oracle loads `malgun.ttf` / `malgunbd.ttf` from the Windows font folder and uses Apple SD Gothic Neo on
-//! macOS (`UI_FONT` and `configure_application` in luma/app.py). The same files are read here, in this order,
-//! and the first one found becomes the interface font; egui's built-in fonts stay behind it as a fallback for
-//! symbols (arrows, triangles).
+//! Bundled UI faces followed by the original system and symbol fallbacks.
 //!
 //! * Windows: `%WINDIR%\Fonts\malgun.ttf` (regular) and `malgunbd.ttf` (bold), Malgun Gothic.
 //! * macOS: `/System/Library/Fonts/AppleSDGothicNeo.ttc`, the upright face of weight 400 (regular) and for bold the
@@ -161,8 +156,18 @@ pub fn install(ctx: &egui::Context) -> Loaded {
     let loaded = system().clone();
     let mut defs = FontDefinitions::default();
     let builtin_proportional = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let mut proportional = Vec::new();
-    let mut bold = Vec::new();
+    let mut register = |name: &str, bytes: &'static [u8]| {
+        defs.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
+        name.to_owned()
+    };
+    let mut proportional = vec![
+        register("latin", include_bytes!("../assets/fonts/ViewfinderLatin-Regular.ttf")),
+        register("hangul", include_bytes!("../assets/fonts/ViewfinderHangul-Regular.ttf")),
+    ];
+    let mut bold = vec![
+        register("latin-semibold", include_bytes!("../assets/fonts/ViewfinderLatin-SemiBold.ttf")),
+        register("hangul-semibold", include_bytes!("../assets/fonts/ViewfinderHangul-SemiBold.ttf")),
+    ];
     if let Some(font) = &loaded.regular {
         defs.font_data.insert("ui".into(), data(font));
         proportional.push("ui".to_owned());
