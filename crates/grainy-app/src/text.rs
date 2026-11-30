@@ -618,59 +618,18 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("파일 이름 규칙을 확인해 주세요.", "Please check the filename pattern."),
     ("번호 붙이기 (안전)", "Add number (safe)"),
     ("건너뛰기", "Skip existing"),
-    ("이전 내보내기 덮어쓰기", "Overwrite earlier export"),
     (
-        "Grainy가 내보낸 뒤 변경되지 않은 파일만 덮어씁니다. 원본·외부 수정·다른 파일은 유지됩니다.",
-        "Replaces only unchanged files recorded as Grainy exports. Originals, edited files, and other files are left untouched.",
+        "원본 사진 목록을 읽을 수 없습니다: {0}",
+        "Could not read the original photos list: {0}",
     ),
     (
-        "원본 사진 목록을 확인할 수 없어 덮어쓰기를 중단했습니다: {0}",
-        "Stopped overwrite export because the list of original photos could not be read: {0}",
-    ),
-    (
-        "원본 사진 목록에 올바르지 않은 경로가 있어 덮어쓰기를 중단했습니다.",
-        "Stopped overwrite export because the catalog contains an invalid original photo path.",
+        "원본 사진 목록에 올바르지 않은 경로가 있습니다.",
+        "The catalog contains an invalid original photo path.",
     ),
     ("원본 사진에는 덮어쓸 수 없습니다.", "Cannot overwrite an original photo."),
     ("원본 사진의 XMP 파일에는 덮어쓸 수 없습니다.", "Cannot overwrite an original photo's .xmp sidecar."),
     ("내보내기에 사용하는 입력 파일에는 덮어쓸 수 없습니다.", "Cannot overwrite an input file used by this export."),
     ("기존 파일에는 덮어쓸 수 없습니다.", "Cannot overwrite an existing file."),
-    (
-        "Grainy가 내보낸 기록이 없는 파일이라 덮어쓰지 않았습니다.",
-        "Not overwritten: file has no Grainy export record.",
-    ),
-    (
-        "내보내기 확인 기록을 읽을 수 없어 덮어쓰지 않았습니다.",
-        "Not overwritten: export record could not be read.",
-    ),
-    (
-        "대상이 일반 파일이 아니어서 덮어쓰지 않았습니다.",
-        "Not overwritten: destination is not a regular file.",
-    ),
-    (
-        "대상이 심볼릭 링크여서 덮어쓰지 않았습니다.",
-        "Not overwritten: destination is a symbolic link.",
-    ),
-    (
-        "대상에 다른 하드 링크가 연결되어 있어 덮어쓰지 않았습니다.",
-        "Not overwritten: destination has multiple hard links.",
-    ),
-    (
-        "대상 경로가 기록된 내보내기 파일과 일치하지 않아 덮어쓰지 않았습니다.",
-        "Not overwritten: destination path does not match the recorded export.",
-    ),
-    (
-        "내보낸 뒤 파일이 변경되어 덮어쓰지 않았습니다.",
-        "Not overwritten: file changed after Grainy exported it.",
-    ),
-    (
-        "함께 있는 XMP 파일에 Grainy 내보내기 기록이 없어 덮어쓰지 않았습니다.",
-        "Not overwritten: .xmp sidecar has no Grainy export record.",
-    ),
-    (
-        "함께 있는 XMP 파일이 내보낸 뒤 변경되어 덮어쓰지 않았습니다.",
-        "Not overwritten: .xmp sidecar changed after Grainy exported it.",
-    ),
     (
         "함께 있는 XMP 파일이 안전한 일반 파일이 아니어서 덮어쓰지 않았습니다.",
         "Not overwritten: .xmp sidecar is not a safe regular file.",

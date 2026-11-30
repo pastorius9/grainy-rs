@@ -206,8 +206,7 @@ pub fn copy_original(record: &Value, destination: &Path) -> Result<(Value, Value
 }
 
 /// Like [`copy_original`], enforcing [`OverwriteGuard`] for both the copied original and its `.xmp` sidecar,
-/// supporting mid-copy cancellation, rolling back halfway failures so a mixed pair is never left behind, and
-/// recording receipts for both files when `guard.receipts` is set.
+/// with cooperative cancellation and exclusive creation of both outputs.
 pub fn copy_original_with_guard(
     record: &Value,
     destination: &Path,

@@ -774,12 +774,12 @@ impl Outcome {
 pub fn protected_originals_of(catalog: &grainy_catalog::Catalog) -> Result<HashSet<String>, String> {
     let rows = catalog
         .rows("SELECT DISTINCT path FROM photos", [])
-        .map_err(|e| tr_with("원본 사진 목록을 확인할 수 없어 덮어쓰기를 중단했습니다: {0}", &[&e.to_string()]))?;
+        .map_err(|e| tr_with("원본 사진 목록을 읽을 수 없습니다: {0}", &[&e.to_string()]))?;
     let mut set = HashSet::with_capacity(rows.len() * 2);
     for row in rows {
         match row.get("path").and_then(Value::as_str) {
             Some(p) if !p.is_empty() => insert_protected_path(&mut set, Path::new(p)),
-            _ => return Err(tr("원본 사진 목록에 올바르지 않은 경로가 있어 덮어쓰기를 중단했습니다.")),
+            _ => return Err(tr("원본 사진 목록에 올바르지 않은 경로가 있습니다.")),
         }
     }
     Ok(set)

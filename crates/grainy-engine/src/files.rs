@@ -290,7 +290,7 @@ pub struct ExportRequest {
     pub output_sharpen: OutputSharpen,
     /// Colour-managed text or PNG-with-alpha watermark (off by default).
     pub watermark: Watermark,
-    /// Shared overwrite authorization and receipt context. `None` forbids overwriting any existing file.
+    /// Additional input paths reserved by the job. Every destination is created exclusively.
     pub overwrite_guard: Option<Arc<OverwriteGuard>>,
 }
 
@@ -319,7 +319,6 @@ impl Default for ExportRequest {
 
 impl ExportRequest {
     /// Build an `ExportRequest` from a shared `ExportSpec` so App, CLI and MCP always pass identical options.
-    /// Callers must attach an [`OverwriteGuard`] explicitly when receipt recording or verified overwrite is needed.
     pub fn from_spec(
         spec: &grainy_core::export::ExportSpec,
         user_metadata: Metadata,

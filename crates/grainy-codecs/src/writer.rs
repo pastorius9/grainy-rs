@@ -81,7 +81,7 @@ pub struct ExportOptions {
     pub output_sharpen: OutputSharpen,
     /// Colour-managed text or PNG-with-alpha watermark (off by default).
     pub watermark: Watermark,
-    /// Shared overwrite authorization and receipt context. `None` forbids overwriting any existing file.
+    /// Additional input paths reserved by the job. Every destination is created exclusively.
     pub overwrite_guard: Option<Arc<OverwriteGuard>>,
 }
 impl Default for ExportOptions {

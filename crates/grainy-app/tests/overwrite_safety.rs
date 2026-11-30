@@ -156,3 +156,77 @@ fn same_name_presets_write_two_files_and_report_them_accurately() {
     assert!(lib.out.join("same_2.jpg").is_file());
     assert!(!lib.cx.dialog_open("export_failures"));
 }
+
+#[test]
+fn two_library_jobs_never_mix_an_original_and_settings() {
+    let _turn = common::language_lock();
+    let mut first = setup_library("simultaneous-first", &["same.png"]);
+    let mut second = setup_library("simultaneous-second", &["same.png"]);
+    let second_source = second.src.join("same.png");
+    image::RgbImage::from_pixel(8, 8, image::Rgb([9, 8, 7])).save(&second_source).unwrap();
+    let first_bytes = std::fs::read(first.src.join("same.png")).unwrap();
+    let second_bytes = std::fs::read(second_source).unwrap();
+    for (lib, rating) in [(&first, 2), (&second, 4)] {
+        lib.cx.doc.metadata_catalog().unwrap().connection().execute("UPDATE photos SET rating = ?1", [rating]).unwrap();
+    }
+    let opts = options(&first.out, "Original", CollisionPolicy::Rename);
+    commands::start_export(&mut first.cx, opts.clone());
+    commands::start_export(&mut second.cx, opts);
+    wait_export(&mut first.cx);
+    wait_export(&mut second.cx);
+    let photos = std::fs::read_dir(&first.out)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "png"))
+        .collect::<Vec<_>>();
+    assert_eq!(photos.len(), [&first, &second].iter().filter(|l| !l.cx.dialog_open("export_failures")).count());
+    assert!(!photos.is_empty());
+    for path in photos {
+        let bytes = std::fs::read(&path).unwrap();
+        let expected = if bytes == first_bytes {
+            2
+        } else {
+            assert_eq!(bytes, second_bytes);
+            4
+        };
+        let xmp = std::fs::read_to_string(path.with_extension("xmp")).unwrap();
+        assert!(xmp.contains(&format!(r#"xmp:Rating="{expected}""#)), "{xmp}");
+    }
+}
+
+#[test]
+fn queued_presets_preserve_changes_when_original_list_becomes_unreadable() {
+    use grainy_app::export::{protected_originals_of, run_batches_with_protected};
+    let _turn = common::language_lock();
+    let lib = setup_library("vanished-list", &["garden.png"]);
+    let catalog = lib.cx.doc.metadata_catalog().unwrap();
+    let originals = protected_originals_of(catalog).unwrap();
+    let records = [catalog.photo(1).unwrap().unwrap()];
+    let opts = options(&lib.out, "JPEG", CollisionPolicy::Rename);
+    let mut second = opts.clone();
+    second.naming = "incoming".into();
+    let occupied = lib.out.join("incoming.jpg");
+    let catalog_dir = lib.lib.clone();
+    let progress = |done, _| {
+        if done == 1 {
+            let connection = Catalog::new(&catalog_dir).unwrap();
+            connection.connection().execute_batch("DROP TABLE photos").unwrap();
+            assert!(protected_originals_of(&connection).is_err());
+            std::fs::write(&occupied, b"photo copied during export").unwrap();
+        }
+    };
+    let outcome = run_batches_with_protected(
+        &records,
+        &[opts, second],
+        originals,
+        &progress,
+        &std::sync::atomic::AtomicBool::new(false),
+        false,
+    )
+    .unwrap();
+    assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
+    assert_eq!(outcome.outputs.len(), 2);
+    assert_eq!(std::fs::read(occupied).unwrap(), b"photo copied during export");
+    assert!(lib.out.join("incoming_2.jpg").is_file());
+}

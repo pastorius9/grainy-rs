@@ -547,9 +547,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let photo = dir.path().join("copy.raw");
         let sidecar = dir.path().join("copy.xmp");
+        let mut stage = create_stage_in(dir.path()).unwrap();
+        stage.write_all(b"Grainy copy").unwrap();
         let result = publish_pair(&sidecar, b"xmp", || {
             fs::write(&photo, b"another program's file")?;
-            Err(io::Error::other("cannot publish photo").into())
+            publish(stage, &photo)
         });
         assert!(result.is_err());
         assert_eq!(fs::read(&photo).unwrap(), b"another program's file");
@@ -557,6 +559,25 @@ mod tests {
         assert!(!sidecar.exists());
         #[cfg(not(windows))]
         assert_eq!(fs::read(sidecar).unwrap(), b"xmp");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_destination_or_cancellation_before_photo_commit_removes_only_our_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let xmp = dir.path().join("photo.xmp");
+        for error in [ExportWriteError::Io(io::Error::from_raw_os_error(112)), ExportWriteError::Cancelled] {
+            assert!(publish_pair(&xmp, b"settings", || Err(error)).is_err());
+            assert!(!xmp.exists());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_path_keys_treat_verbatim_and_unc_spelling_equally() {
+        let normal = r"\\server\share\folder\photo.jpg";
+        let verbatim = Path::new(r"\\?\UNC\Server\Share\Folder\Photo.jpg");
+        assert_eq!(platform_path_key(&strip_verbatim_prefix(verbatim)), platform_path_key(normal));
     }
 
     #[test]
