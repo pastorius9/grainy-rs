@@ -384,10 +384,7 @@ impl Dialog for ExportDialog {
     }
 
     fn show(&mut self, ctx: &egui::Context, cx: &mut AppContext) -> bool {
-        let frame = egui::Frame::new()
-            .fill(t::BG)
-            .stroke(Stroke::new(1.0, t::MENU_BORDER))
-            .inner_margin(egui::Margin::same(16));
+        let frame = super::frame();
         let presets = cmd::all_presets(cx);
         let mut action: Option<bool> = None;
         let mut choose_folder = false;
@@ -400,7 +397,7 @@ impl Dialog for ExportDialog {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 7.0);
 
             // Header
-            ui.label(egui::RichText::new(tr("사진 내보내기")).font(t::bold(14.0)).color(t::BRAND));
+            ui.label(egui::RichText::new(tr("사진 내보내기")).font(t::bold(18.0)).color(t::BRAND));
             widgets::muted(ui, &tr_with("선택한 사진 {0}장을 새 파일로 저장합니다.", &[&self.count.to_string()]));
 
             // Scrollable body keeps the dialog comfortable even with all pro panels expanded.
@@ -488,7 +485,8 @@ impl Dialog for ExportDialog {
                     );
                     if self.show_naming_details {
                         egui::Frame::new()
-                            .fill(t::PANEL_BODY)
+                            .corner_radius(5)
+            .fill(t::INPUT_BG)
                             .stroke(Stroke::new(1.0, t::PANEL_HEADER_LINE))
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
@@ -679,7 +677,8 @@ impl Dialog for ExportDialog {
                     collapsible_header(ui, &tr("고급 옵션"), &adv_sum, false, &mut self.show_advanced);
                     if self.show_advanced {
                         egui::Frame::new()
-                            .fill(t::PANEL_BODY)
+                            .corner_radius(5)
+            .fill(t::INPUT_BG)
                             .stroke(Stroke::new(1.0, t::PANEL_HEADER_LINE))
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
@@ -850,7 +849,8 @@ impl ExportDialog {
         // Inline prompt for Save New or Rename
         if self.preset_prompt != PresetPrompt::None {
             egui::Frame::new()
-                .fill(t::PANEL_BODY)
+                .corner_radius(5)
+                .fill(t::INPUT_BG)
                 .stroke(Stroke::new(1.0, t::CHECKED_BORDER))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
@@ -885,7 +885,8 @@ impl ExportDialog {
         });
         if self.multi_preset_mode {
             egui::Frame::new()
-                .fill(t::PANEL_BODY)
+                .corner_radius(5)
+            .fill(t::INPUT_BG)
                 .stroke(Stroke::new(1.0, t::PANEL_HEADER_LINE))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
@@ -968,7 +969,8 @@ impl ExportDialog {
 
     fn sharpen_ui(&mut self, ui: &mut Ui, enabled: bool) {
         egui::Frame::new()
-            .fill(t::PANEL_BODY)
+            .corner_radius(5)
+            .fill(t::INPUT_BG)
             .stroke(Stroke::new(1.0, t::PANEL_HEADER_LINE))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
@@ -1035,7 +1037,8 @@ impl ExportDialog {
     fn watermark_ui(&mut self, ui: &mut Ui, enabled: bool) -> bool {
         let mut pick_png = false;
         egui::Frame::new()
-            .fill(t::PANEL_BODY)
+            .corner_radius(5)
+            .fill(t::INPUT_BG)
             .stroke(Stroke::new(1.0, t::PANEL_HEADER_LINE))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {

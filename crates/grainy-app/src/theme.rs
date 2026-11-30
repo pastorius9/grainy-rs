@@ -60,7 +60,7 @@ pub const LIST_HOVER: Color32 = Color32::from_gray(0x23);
 pub const THUMB_EMPTY: Color32 = Color32::from_gray(0x26);
 
 /// `font-size:12px`: the interface text.
-pub const FONT_SIZE: f32 = 12.0;
+pub const FONT_SIZE: f32 = 13.0;
 
 /// The Develop inspector is the right panel. Dialogs and the library use their own spacing.
 pub fn in_develop_column(ui: &egui::Ui) -> bool {
@@ -118,7 +118,7 @@ pub fn apply(ctx: &egui::Context) {
         v.window_corner_radius = CornerRadius::same(12);
         v.menu_corner_radius = CornerRadius::same(5);
         v.window_shadow = Shadow::NONE;
-        v.popup_shadow = Shadow::NONE;
+        v.popup_shadow = Shadow { offset: [0, 4], blur: 12, spread: 0, color: Color32::from_black_alpha(150) };
         v.extreme_bg_color = BG; // the scroll bar's track (`QScrollBar { background }`)
         v.text_edit_bg_color = Some(INPUT_BG);
         v.faint_bg_color = LIST_BG;

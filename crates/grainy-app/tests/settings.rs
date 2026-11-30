@@ -340,7 +340,14 @@ fn the_about_box_says_what_the_oracles_says() {
         assert_eq!(message.text, format!("Grainy RS {RS_VERSION}"));
         // The oracle's notice, then the Lensfun attribution the Rust app adds for its built-in lens database.
         let oracle = case["box"]["informative"].as_str().unwrap();
-        assert_eq!(message.informative, format!("{oracle}\n\n{}", grainy_app::text::tr(about::LENSFUN_NOTICE)));
+        assert_eq!(
+            message.informative,
+            format!(
+                "{oracle}\n\n{}\n\n{}",
+                grainy_app::text::tr(about::FONT_NOTICE),
+                grainy_app::text::tr(about::LENSFUN_NOTICE)
+            )
+        );
         assert!(message.informative.contains("CC BY-SA 3.0") && message.informative.contains("Lensfun"));
         assert!(message.detail.is_empty());
     }
