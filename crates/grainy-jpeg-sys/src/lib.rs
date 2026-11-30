@@ -60,6 +60,17 @@ pub struct EncodeOptions<'a> {
 /// Port of `luma/engine.py export_image`'s JPEG save: baseline, 4:4:4, default Huffman tables.
 /// Matches Pillow's marker order and ICC chunking for already quantized gray/RGB samples.
 pub fn encode(pixels: &[u8], options: &EncodeOptions<'_>) -> Result<Vec<u8>, Error> {
+    validate_encode(pixels, options)?;
+    ffi::encode(pixels, options)
+}
+
+/// Count the encoded bytes without retaining them, stopping when the budget is exceeded.
+pub fn fits(pixels: &[u8], options: &EncodeOptions<'_>, budget: usize) -> Result<bool, Error> {
+    validate_encode(pixels, options)?;
+    ffi::fits(pixels, options, budget)
+}
+
+fn validate_encode(pixels: &[u8], options: &EncodeOptions<'_>) -> Result<(), Error> {
     let expected = (options.width as usize)
         .checked_mul(options.height as usize)
         .and_then(|v| v.checked_mul(options.channels as usize));
@@ -76,7 +87,7 @@ pub fn encode(pixels: &[u8], options: &EncodeOptions<'_>) -> Result<Vec<u8>, Err
     if options.exif.len() > 65533 || options.icc.len() > 65519 * 255 {
         return Err(Error("JPEG metadata exceeds APP marker limits".into()));
     }
-    ffi::encode(pixels, options)
+    Ok(())
 }
 
 #[cfg(test)]

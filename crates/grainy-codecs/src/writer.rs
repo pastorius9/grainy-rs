@@ -263,35 +263,30 @@ fn encode_jpeg_with_options(
 
     let encoded = if let Some(limit_kb) = options.max_file_size_kb {
         let limit_bytes = (limit_kb as usize).saturating_mul(1024);
-        let lo_q = grainy_core::export::MIN_SIZE_LIMIT_QUALITY;
-        let hi_q = 100u32;
-        let high = encode_jpeg(pixels, width, height, gray, f64::from(hi_q), icc, exif)?;
-        if high.len().saturating_add(extra) <= limit_bytes {
-            high
-        } else {
-            let low = encode_jpeg(pixels, width, height, gray, f64::from(lo_q), icc, exif)?;
-            let low_total = low.len().saturating_add(extra);
-            if low_total > limit_bytes {
-                let min_kb = low_total.div_ceil(1024);
-                return Err(invalid(format!(
-                    "JPEG file-size limit ({limit_kb} KB) cannot be met; even quality {lo_q} requires {min_kb} KB"
-                )));
-            }
-            let mut best = low;
-            let mut lo = lo_q + 1;
-            let mut hi = hi_q - 1;
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                let trial = encode_jpeg(pixels, width, height, gray, f64::from(mid), icc, exif)?;
-                if trial.len().saturating_add(extra) <= limit_bytes {
-                    best = trial;
-                    lo = mid + 1;
-                } else {
-                    hi = mid - 1;
+        let min_quality = grainy_core::export::MIN_SIZE_LIMIT_QUALITY;
+        let mut best = None;
+        if let Some(budget) = limit_bytes.checked_sub(extra) {
+            let mut trial = grainy_jpeg_sys::EncodeOptions {
+                width,
+                height,
+                channels: if gray { 1 } else { 3 },
+                quality: 100,
+                icc,
+                exif: exif.unwrap_or_default(),
+            };
+            // Quantization and Huffman coding can make a higher quality *smaller*.
+            // A failed trial counts into a scratch buffer and stops once it exceeds the budget.
+            for quality in (min_quality..=100).rev() {
+                trial.quality = quality as i32;
+                if grainy_jpeg_sys::fits(pixels, &trial, budget).map_err(codec)? {
+                    best = Some(grainy_jpeg_sys::encode(pixels, &trial).map_err(codec)?);
+                    break;
                 }
             }
-            best
         }
+        best.ok_or_else(|| {
+            invalid(format!("JPEG file-size limit ({limit_kb} KB) cannot be met at quality {min_quality} or higher"))
+        })?
     } else {
         encode_jpeg(pixels, width, height, gray, options.quality, icc, exif)?
     };
@@ -740,6 +735,18 @@ pub fn export_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jpeg_limit_keeps_the_highest_fitting_quality_across_size_reversals() {
+        let pixels: Vec<u8> = (0..8 * 8 * 3).map(|i| ((i / 3 % 2) * 7) as u8).collect();
+        let xmp = vec![b' '; 1024 - 634 - 33];
+        let options = ExportOptions { max_file_size_kb: Some(1), keep_metadata: false, ..ExportOptions::default() };
+        let limited = encode_jpeg_with_options(&pixels, 8, 8, false, &[], None, Some(&xmp), &options).unwrap();
+        let plain = ExportOptions { quality: 91.0, max_file_size_kb: None, ..options };
+        let best = encode_jpeg_with_options(&pixels, 8, 8, false, &[], None, Some(&xmp), &plain).unwrap();
+        assert_eq!(best.len(), 1024);
+        assert_eq!(limited, best);
+    }
 
     #[test]
     fn encode_avif_in_scoped_pool_matches_global_pool_bytes() {
