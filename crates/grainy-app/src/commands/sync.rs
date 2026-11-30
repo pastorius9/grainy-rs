@@ -50,6 +50,24 @@ const OWN_LABELS: [&str; 4] = ["보정 붙여넣기", "보정 동기화", "Auto 
 /// `crop`, `rotation`, `straighten`, `flip`: the group a paste leaves alone unless 붙여넣기에 크롭·회전도 포함.
 const CROP: [&str; 4] = ["crop", "rotation", "straighten", "flip"];
 
+/// Groups left out of the app's default copy/sync set: crop/rotation plus photo-specific masks and healing.
+/// Leaving `"masks"` and `"retouch"` out also preserves the target photo's `"masks"` and `"healing"` panel
+/// switches in `panels_off`, because `panels_of` only carries panels owned by the selected keys.
+pub const DEFAULT_EXCLUDED_GROUPS: [&str; 3] = ["크롭·회전", "마스크", "복구"];
+
+/// The app's default copy/sync set: `grainy_service::edits::copy_keys(None)` without masks (`마스크`) and
+/// healing (`복구`), so default Sync and Paste do not erase a target photo's masks and healing.
+/// Kept separate from `grainy_service::edits::copy_keys(None)` so MCP `copy_from` without `groups` is unchanged.
+pub fn default_copy_keys() -> BTreeSet<String> {
+    let mut keys = grainy_service::edits::copy_keys(None).unwrap_or_default();
+    for title in DEFAULT_EXCLUDED_GROUPS {
+        for key in group(title) {
+            keys.remove(*key);
+        }
+    }
+    keys
+}
+
 /// What the feature keeps between frames (`LibraryManager.copy_keys` / `auto_sync`, `MainWindow.copy_crop`,
 /// `WorkflowTools.previous_id`).
 #[derive(Debug, Clone)]
@@ -74,8 +92,7 @@ pub struct SyncState {
 impl Default for SyncState {
     fn default() -> Self {
         Self {
-            // `set(defaults()) - set(EDIT_GROUPS['크롭·회전']) - {'panels_off'}`.
-            copy_keys: grainy_service::edits::copy_keys(None).unwrap_or_default(),
+            copy_keys: default_copy_keys(),
             copy_crop: false,
             auto: false,
             previous: None,
@@ -557,6 +574,9 @@ fn detail_sync_carries_denoise_and_process_version_including_legacy_zero() {
     let keys = crate::dialogs::copy_items::keys_of(&[("디테일", true)]);
     assert!(keys.contains("detail_version") && keys.contains("ai_denoise"));
     assert!(grainy_service::edits::copy_keys(None).unwrap().contains("ai_denoise"));
+    let app_default = default_copy_keys();
+    assert!(app_default.contains("ai_denoise"));
+    assert!(!app_default.contains("masks") && !app_default.contains("retouch"));
     let old = grainy_core::defaults();
     let mut src = old.clone();
     src.set("ai_denoise", 42);

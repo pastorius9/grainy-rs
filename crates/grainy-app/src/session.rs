@@ -297,9 +297,10 @@ impl Session {
         self.copied.is_some()
     }
 
-    /// Port of `paste_edits` with the default copy items (`manager.copy_keys`: everything but crop and rotation
-    /// and `panels_off`), through `grainy_service::edits::copied_settings`: pastes into each photo of `targets`,
-    /// one undo step "보정 붙여넣기" per photo. Returns how many photos changed, or the service's message.
+    /// Port of `paste_edits` with the app's default copy items (`commands::sync::default_copy_keys`: everything
+    /// except crop/rotation, masks, healing and `panels_off`), through `grainy_service::edits::copied_settings`:
+    /// pastes into each photo of `targets`, one undo step "보정 붙여넣기" per photo. Returns how many photos
+    /// changed, or the service's message.
     pub fn paste(&mut self, targets: &[usize]) -> Result<usize, String> {
         let Some(copied) = self.copied.clone() else { return Ok(0) };
         let mut changed = 0;
@@ -315,13 +316,13 @@ impl Session {
     }
 }
 
-/// `paste_edits` for one photo: `copied` over `target` with the default copy items
-/// (`grainy_service::edits::copied_settings`, crop and rotation kept).
+/// `paste_edits` for one photo: `copied` over `target` with the app's default copy items
+/// (`commands::sync::default_copy_keys`: crop/rotation, masks and healing kept).
 pub fn pasted_settings(copied: &Settings, target: &Settings) -> Result<Settings, String> {
-    let mut keys = grainy_service::edits::copy_keys(None).map_err(|e| e.to_string())?;
+    let mut keys = crate::commands::sync::default_copy_keys();
     if crate::panels::metadata::paste_crop() {
         // 붙여넣기에 크롭·회전도 포함 (`copy_crop_changed`): `EDIT_GROUPS['크롭·회전']` joins the copy keys.
-        keys.extend(["crop", "rotation", "straighten", "flip"].map(String::from));
+        keys.extend(crate::dialogs::copy_items::group("크롭·회전").iter().map(|k| (*k).to_owned()));
     }
     let source = Value::Object(copied.0.clone());
     let info = Value::Object(Map::new());

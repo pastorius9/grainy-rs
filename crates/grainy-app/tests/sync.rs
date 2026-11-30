@@ -221,6 +221,13 @@ fn rs_copy_keys(legacy: &Value) -> Vec<String> {
     keys.into_iter().collect()
 }
 
+/// Intentional divergence from the Python oracle: Grainy RS leaves `"masks"` and `"retouch"` out of the app's
+/// initial default copy/sync set so default Sync and Paste do not erase a target photo's masks and healing.
+/// Kept narrow to the initial default only; once `choose` explicitly selects groups, RS matches `rs_copy_keys`.
+fn rs_default_copy_keys(legacy: &Value) -> Vec<String> {
+    rs_copy_keys(legacy).into_iter().filter(|k| k != "masks" && k != "retouch").collect()
+}
+
 fn run_session(name: &str) {
     // The interface language is process-wide and the status lines are compared in Korean: not while a window test
     // renders in English.
@@ -231,6 +238,7 @@ fn run_session(name: &str) {
     let (dir, mut cx) = golden_library(&format!("sync-{name}"));
     let path = dir.join("catalog.sqlite");
     let mut steps = session["steps"].as_array().unwrap().iter();
+    let mut chosen = false;
     for step in session["script"].as_array().unwrap() {
         let a = step.as_array().unwrap();
         if a[0] == "check" {
@@ -240,6 +248,9 @@ fn run_session(name: &str) {
             equal(&project(&path), &session["checkpoints"][label], label);
             println!("checkpoint {label}: the catalogue equals the oracle's");
             continue;
+        }
+        if a[0] == "choose" {
+            chosen = true;
         }
         let expected = steps.next().expect("one record per step");
         assert_eq!(&expected["step"], step);
@@ -254,7 +265,12 @@ fn run_session(name: &str) {
         }
         let state = cx.state::<SyncState>().clone();
         let keys: Vec<String> = state.copy_keys.iter().cloned().collect();
-        assert_eq!(keys, rs_copy_keys(&expected["copy_keys"]), "{at}: the copy set");
+        let expected_keys = if chosen {
+            rs_copy_keys(&expected["copy_keys"])
+        } else {
+            rs_default_copy_keys(&expected["copy_keys"])
+        };
+        assert_eq!(keys, expected_keys, "{at}: the copy set");
         assert_eq!(state.copy_crop, expected["copy_crop"].as_bool().unwrap(), "{at}: crop and rotation");
         assert_eq!(state.previous, expected["previous"].as_u64(), "{at}: the previous photo");
     }
@@ -314,17 +330,29 @@ fn the_copy_groups_and_the_default_copy_set_are_the_oracle_s() {
             "복구"
         ]
     );
-    let default = rs_copy_keys(&meta["default_copy_keys"]);
+    let oracle_default = rs_copy_keys(&meta["default_copy_keys"]);
+    assert!(oracle_default.iter().any(|k| k == "masks") && oracle_default.iter().any(|k| k == "retouch"));
+    // Intentional divergence from the Python oracle: Grainy RS omits masks and healing from the app's default copy
+    // set so default Sync and Paste do not erase target photos' masks and healing.
+    let default = rs_default_copy_keys(&meta["default_copy_keys"]);
     let state = SyncState::default();
-    assert_eq!(state.copy_keys.iter().cloned().collect::<Vec<_>>(), default, "everything but crop and rotation");
+    assert_eq!(
+        state.copy_keys.iter().cloned().collect::<Vec<_>>(),
+        default,
+        "everything except crop/rotation, masks and healing"
+    );
     assert!(!state.copy_crop && !state.auto && state.previous.is_none());
-    // Every group of the default set shows ticked, the crop group not.
+    // Every group of the default set shows ticked; crop/rotation, masks and healing do not.
     let dialog = CopyItems::new(&state.copy_keys);
     for (title, on) in dialog.checks() {
-        assert_eq!(*on, *title != "크롭·회전", "{title}");
+        assert_eq!(*on, !sync::DEFAULT_EXCLUDED_GROUPS.contains(title), "{title}");
     }
-    let grouped: usize = EDIT_GROUPS.iter().filter(|(t, _)| *t != "크롭·회전").map(|(_, k)| k.len()).sum();
-    assert_eq!(keys_of(dialog.checks()).len(), grouped, "the ticked groups: no crop keys");
+    let grouped: usize = EDIT_GROUPS
+        .iter()
+        .filter(|(t, _)| !sync::DEFAULT_EXCLUDED_GROUPS.contains(t))
+        .map(|(_, k)| k.len())
+        .sum();
+    assert_eq!(keys_of(dialog.checks()).len(), grouped, "the ticked groups: no crop, masks or healing keys");
 }
 
 // ---- documents without a catalogue and read-only libraries ------------------------------------------------
@@ -512,4 +540,243 @@ fn synced_photos_korean() {
 #[test]
 fn synced_photos_english() {
     synced_snapshot(Language::English, "sync-synced-en", "sync-synced-en");
+}
+
+// ---- masks and healing default protection (reproduction and behaviour) ----------------------------------------
+
+fn sample_masks_one() -> Value {
+    json!([{
+        "name": "하늘",
+        "enabled": true,
+        "opacity": 1.0,
+        "invert": false,
+        "components": [{
+            "type": "linear",
+            "operation": "add",
+            "enabled": true,
+            "start": [0.5, 0.0],
+            "end": [0.5, 0.45]
+        }],
+        "adjustments": {"exposure": -0.6, "highlights": -30.0}
+    }])
+}
+
+fn sample_retouch_one() -> Value {
+    json!([
+        {
+            "type": "heal",
+            "version": 2,
+            "points": [[0.2, 0.3], [0.22, 0.31]],
+            "source": [0.35, 0.3],
+            "radius": 0.015,
+            "feather": 60.0
+        },
+        {
+            "type": "dust",
+            "spots": [[0.7, 0.2, 0.004]]
+        }
+    ])
+}
+
+fn sample_masks_two() -> Value {
+    json!([{
+        "name": "피사체",
+        "enabled": true,
+        "opacity": 0.85,
+        "invert": false,
+        "components": [{
+            "type": "radial",
+            "operation": "add",
+            "enabled": true,
+            "center": [0.5, 0.5],
+            "rx": 0.25,
+            "ry": 0.3,
+            "feather": 50.0,
+            "angle": 0.0
+        }],
+        "adjustments": {"exposure": 0.4, "clarity": 15.0}
+    }])
+}
+
+fn sample_retouch_two() -> Value {
+    json!([{
+        "type": "clone",
+        "version": 2,
+        "points": [[0.6, 0.7]],
+        "source": [0.5, 0.7],
+        "radius": 0.02,
+        "feather": 50.0
+    }])
+}
+
+fn three_photo_catalog(name: &str) -> (PathBuf, AppContext) {
+    let dir = common::temp_dir(name);
+    let photos_dir = dir.join("photos");
+    std::fs::create_dir_all(&photos_dir).unwrap();
+    let photos = common::eight_photos(&photos_dir)[..3].to_vec();
+    let library = dir.join("Library");
+    let mut doc = CatalogDocument::open(&library).unwrap();
+    assert_eq!(doc.add_files(photos, &[]).unwrap(), 3);
+    doc.refresh_now().unwrap();
+    (library, context(doc))
+}
+
+fn seed_three_photos(cx: &mut AppContext) -> (Value, Value, Value, Value) {
+    let m1 = sample_masks_one();
+    let r1 = sample_retouch_one();
+    let m2 = sample_masks_two();
+    let r2 = sample_retouch_two();
+
+    // Photo 1: its own masks and healing.
+    open(cx, 1);
+    cx.doc.edit_mut().set("masks", m1.clone());
+    cx.doc.edit_mut().set("retouch", r1.clone());
+    cx.doc.edit_mut().commit("부분 보정");
+    frame(cx);
+
+    // Photo 2: different masks and healing.
+    open(cx, 2);
+    cx.doc.edit_mut().set("masks", m2.clone());
+    cx.doc.edit_mut().set("retouch", r2.clone());
+    cx.doc.edit_mut().commit("부분 보정");
+    frame(cx);
+
+    // Photo 3: global edits only, neither masks nor healing.
+    open(cx, 3);
+    cx.doc.edit_mut().set("exposure", 0.75);
+    cx.doc.edit_mut().set("contrast", 20.0);
+    cx.doc.edit_mut().commit("보정 변경");
+    frame(cx);
+
+    (m1, r1, m2, r2)
+}
+
+#[test]
+fn default_sync_from_plain_photo_preserves_target_masks_and_healing() {
+    let _turn = common::language_lock();
+    grainy_i18n::set_language(Language::Korean);
+    let (_lib, mut cx) = three_photo_catalog("sync-default-keeps-masks-healing");
+    let (m1, r1, m2, r2) = seed_three_photos(&mut cx);
+
+    open(&mut cx, 3);
+    select_ids(&mut cx, &[3, 1, 2]);
+    assert!(cx.run("sync.selected"));
+    frame(&mut cx);
+
+    let p1 = cx.doc.stored_settings_of(1).unwrap();
+    let p2 = cx.doc.stored_settings_of(2).unwrap();
+    assert_eq!(p1.f64("exposure"), 0.75, "global exposure synced to photo 1");
+    assert_eq!(p1.f64("contrast"), 20.0, "global contrast synced to photo 1");
+    assert_eq!(p2.f64("exposure"), 0.75, "global exposure synced to photo 2");
+    assert_eq!(p2.f64("contrast"), 20.0, "global contrast synced to photo 2");
+
+    assert_eq!(p1.value("masks"), &m1, "photo 1 keeps its exact masks after default Sync");
+    assert_eq!(p1.value("retouch"), &r1, "photo 1 keeps its exact healing after default Sync");
+    assert_eq!(p2.value("masks"), &m2, "photo 2 keeps its exact masks after default Sync");
+    assert_eq!(p2.value("retouch"), &r2, "photo 2 keeps its exact healing after default Sync");
+}
+
+#[test]
+fn default_paste_from_plain_photo_preserves_target_masks_and_healing() {
+    let _turn = common::language_lock();
+    grainy_i18n::set_language(Language::Korean);
+    let (_lib, mut cx) = three_photo_catalog("paste-default-keeps-masks-healing");
+    let (m1, r1, m2, r2) = seed_three_photos(&mut cx);
+
+    open(&mut cx, 3);
+    assert!(cx.run("develop.copy_edits"));
+    frame(&mut cx);
+
+    open(&mut cx, 1);
+    select_ids(&mut cx, &[1, 2]);
+    assert!(cx.run("develop.paste_edits"));
+    frame(&mut cx);
+
+    let p1 = cx.doc.stored_settings_of(1).unwrap();
+    let p2 = cx.doc.stored_settings_of(2).unwrap();
+    assert_eq!(p1.f64("exposure"), 0.75);
+    assert_eq!(p2.f64("exposure"), 0.75);
+    assert_eq!(p1.value("masks"), &m1, "photo 1 keeps its exact masks after default Paste");
+    assert_eq!(p1.value("retouch"), &r1, "photo 1 keeps its exact healing after default Paste");
+    assert_eq!(p2.value("masks"), &m2, "photo 2 keeps its exact masks after default Paste");
+    assert_eq!(p2.value("retouch"), &r2, "photo 2 keeps its exact healing after default Paste");
+
+    // Direct Document::paste / session::pasted_settings must follow the same default.
+    let mut session = Session::default();
+    session.add(three_photos("session-paste-default-keeps"));
+    session.select(0);
+    session.edit.set("masks", m1.clone());
+    session.edit.set("retouch", r1.clone());
+    session.edit.commit("부분 보정");
+    session.select(1);
+    session.edit.set("masks", m2.clone());
+    session.edit.set("retouch", r2.clone());
+    session.edit.commit("부분 보정");
+    session.select(2);
+    session.edit.set("exposure", 0.75);
+    session.edit.commit("보정 변경");
+    assert!(session.copy());
+    assert_eq!(session.paste(&[0, 1]), Ok(2));
+    assert_eq!(session.settings_of(0).f64("exposure"), 0.75);
+    assert_eq!(session.settings_of(1).f64("exposure"), 0.75);
+    assert_eq!(session.settings_of(0).value("masks"), &m1);
+    assert_eq!(session.settings_of(0).value("retouch"), &r1);
+    assert_eq!(session.settings_of(1).value("masks"), &m2);
+    assert_eq!(session.settings_of(1).value("retouch"), &r2);
+}
+
+#[test]
+fn explicit_masks_and_healing_sync_replaces_targets_and_undo_is_per_photo() {
+    let _turn = common::language_lock();
+    grainy_i18n::set_language(Language::Korean);
+    let (_lib, mut cx) = three_photo_catalog("sync-explicit-erasure-undo-history");
+    let (m1, r1, m2, r2) = seed_three_photos(&mut cx);
+
+    // Tick every group including Masks and Healing, then Sync from photo 3 (which has neither).
+    open(&mut cx, 3);
+    let all_titles: Vec<&str> = EDIT_GROUPS.iter().map(|(t, _)| *t).collect();
+    choose(&mut cx, &all_titles);
+    frame(&mut cx);
+    select_ids(&mut cx, &[3, 1, 2]);
+    assert!(cx.run("sync.selected"));
+    frame(&mut cx);
+
+    // Both targets lost their masks and healing (replaced with photo 3's empty lists).
+    assert_eq!(cx.doc.stored_settings_of(1).unwrap().value("masks"), &json!([]));
+    assert_eq!(cx.doc.stored_settings_of(1).unwrap().value("retouch"), &json!([]));
+    assert_eq!(cx.doc.stored_settings_of(2).unwrap().value("masks"), &json!([]));
+    assert_eq!(cx.doc.stored_settings_of(2).unwrap().value("retouch"), &json!([]));
+
+    // One undo while still on photo 3 undoes photo 3's own edit, NOT photo 1 or photo 2.
+    assert!(cx.run("develop.undo"));
+    frame(&mut cx);
+    assert_eq!(cx.doc.stored_settings_of(3).unwrap().f64("exposure"), 0.0, "one undo reverted photo 3 instead");
+    assert_eq!(cx.doc.stored_settings_of(1).unwrap().value("masks"), &json!([]), "photo 1 still missing masks");
+    assert_eq!(cx.doc.stored_settings_of(1).unwrap().value("retouch"), &json!([]), "photo 1 still missing healing");
+    assert_eq!(cx.doc.stored_settings_of(2).unwrap().value("masks"), &json!([]), "photo 2 still missing masks");
+    assert_eq!(cx.doc.stored_settings_of(2).unwrap().value("retouch"), &json!([]), "photo 2 still missing healing");
+
+    // Opening photo 1: its edit history row for "보정 동기화" still holds the pre-sync state, and per-photo undo restores it.
+    open(&mut cx, 1);
+    let rows1 = cx.doc.history_rows().into_owned();
+    assert_eq!(rows1[0].label, "보정 동기화 이전");
+    let pre_sync_1 = rows1[0].settings.as_ref().expect("catalog history holds pre-sync settings");
+    assert_eq!(pre_sync_1.value("masks"), &m1);
+    assert_eq!(pre_sync_1.value("retouch"), &r1);
+    assert!(cx.run("develop.undo"));
+    frame(&mut cx);
+    assert_eq!(cx.doc.stored_settings_of(1).unwrap().value("masks"), &m1);
+    assert_eq!(cx.doc.stored_settings_of(1).unwrap().value("retouch"), &r1);
+    // Photo 2 is still missing its masks and healing until opened and restored separately.
+    assert_eq!(cx.doc.stored_settings_of(2).unwrap().value("masks"), &json!([]));
+    assert_eq!(cx.doc.stored_settings_of(2).unwrap().value("retouch"), &json!([]));
+
+    // Opening photo 2: restoring from edit history ("보정 동기화" row) brings everything back.
+    open(&mut cx, 2);
+    let rows2 = cx.doc.history_rows().into_owned();
+    assert_eq!(rows2[0].label, "보정 동기화 이전");
+    assert!(cx.doc.restore_history(0));
+    frame(&mut cx);
+    assert_eq!(cx.doc.stored_settings_of(2).unwrap().value("masks"), &m2);
+    assert_eq!(cx.doc.stored_settings_of(2).unwrap().value("retouch"), &r2);
 }
