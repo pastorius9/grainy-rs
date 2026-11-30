@@ -139,7 +139,7 @@ def settle(regions, quiet=0.6, limit=8.0):
     return last
 
 
-def watch(regions, base, t0, limit, quiet):
+def watch(regions, base, t0, limit, quiet, sample_times=None):
     """Times (ms after t0) of the first change from `base` and of the last change, per region, plus the count of
     distinct updates."""
     first = [None] * len(regions)
@@ -150,6 +150,8 @@ def watch(regions, base, t0, limit, quiet):
     while now() - t0 < limit:
         cur = [r.grab() for r in regions]
         t = now()
+        if sample_times is not None:
+            sample_times.append(t)
         for i, (c, p, b) in enumerate(zip(cur, prev, base)):
             if differs(c, p, 0.3):
                 updates[i] += 1
@@ -186,13 +188,15 @@ def step(cfg, reps, out):
         time.sleep(0.12)
         t0 = now()
         mouse(x + sign * dx, hy)
-        first, last, updates = watch(regions, base, t0, limit=6.0, quiet=0.7)
+        samples = []
+        first, last, updates = watch(regions, base, t0, limit=6.0, quiet=0.7, sample_times=samples)
         held = [r.grab() for r in regions]
         t1 = now()
         mouse(x + sign * dx, hy, LUP)
         rfirst, rlast, rupdates = watch(regions, held, t1, limit=6.0, quiet=1.0)
         x += sign * dx
         row = {'rep': rep, 'drag_main_first': first[0], 'drag_main_last': last[0],
+               'sample_period_ms': sample_period(samples),
                'release_main_change': rlast[0], 'thumb_after_release': rlast[1] if len(regions) > 1 else None,
                'thumb_during_drag': first[1] if len(regions) > 1 else None}
         rows.append(row)
@@ -222,16 +226,20 @@ def sweep(cfg, reps, out):
         time.sleep(0.12)
         t0 = now()
         seen, prev, first = 0, base[0], None
+        samples, positions = [], {x}
         for k in range(1, 61):
             target = t0 + k / 60
             while now() < target:
                 cur = regions[0].grab()
+                samples.append(now())
                 if differs(cur, prev, 0.3):
                     seen += 1
                     if first is None:
                         first = (now() - t0) * 1000
                 prev = cur
-            mouse(int(x + sign * dx * k / 60), hy)
+            dest = int(x + sign * dx * k / 60)
+            positions.add(dest)
+            mouse(dest, hy)
         tstop = now()
         _, last, more = watch(regions, prev, tstop, limit=6.0, quiet=0.8)
         mouse(int(x + sign * dx), hy, LUP)
@@ -239,6 +247,7 @@ def sweep(cfg, reps, out):
         settle(regions, quiet=0.8)
         x += sign * dx
         row = {'rep': rep, 'updates_while_moving_per_s': seen / (tstop - t0), 'first_update_ms': first,
+               'distinct_move_positions': len(positions) - 1, 'sample_period_ms': sample_period(samples),
                'settle_after_stop_ms': last[0]}
         rows.append(row)
         print(json.dumps(row))
@@ -246,6 +255,10 @@ def sweep(cfg, reps, out):
         for row in rows:
             f.write(json.dumps({'mode': 'sweep', 'title': cfg['title'], **row}) + '\n')
     summarize(rows)
+
+
+def sample_period(times):
+    return float(np.median(np.diff(times)) * 1000) if len(times) > 1 else None
 
 
 def zoom_result(samples):
@@ -305,7 +318,7 @@ def summarize(rows):
     for k in keys:
         vals = sorted(v for v in (r[k] for r in rows) if v is not None)
         if vals:
-            print(f'  {k:28s} median {vals[len(vals) // 2]:8.1f}   min {vals[0]:8.1f}   max {vals[-1]:8.1f}   n={len(vals)}')
+            print(f'  {k:28s} median {np.median(vals):8.1f}   min {vals[0]:8.1f}   max {vals[-1]:8.1f}   n={len(vals)}')
         else:
             print(f'  {k:28s} (no change seen)')
 
