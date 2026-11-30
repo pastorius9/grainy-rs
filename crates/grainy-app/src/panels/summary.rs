@@ -24,6 +24,7 @@ pub(super) fn for_photo(cx: &mut AppContext) -> Arc<Panels> {
             let panel = match key.as_str() {
                 "negative" | "negative_range" | "negative_density" | "negative_base" | "negative_peak" | "raw_mode"
                 | "raw_kelvin" | "raw_tint" | "raw_neutral" | "dcp_profile" | "dcp_amount" => "basic",
+                "hdr" | "dcp_huesat" | "dcp_look" | "dcp_tone" | "dcp_exposure" | "embedded_gain_map" => "basic",
                 "working_space" | "creative_profile" | "profile_amount" => "calibration",
                 other => match super::owner(other) {
                     Some(panel) => panel,

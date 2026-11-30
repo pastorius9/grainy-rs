@@ -554,7 +554,7 @@ impl AppContext {
         painter.rect(rect, CornerRadius::ZERO, fill, Stroke::new(1.0, border), StrokeKind::Inside);
         let area = Rect::from_min_max(rect.min + Vec2::splat(inset.0), rect.max - Vec2::new(inset.0, inset.1));
         if current {
-            widgets::brackets(painter, rect.shrink(1.0), 11.0);
+            widgets::brackets(painter, area.expand(3.0), 9.0);
         }
         let thumb = self.thumbs.get(&id);
         match thumb {
@@ -598,7 +598,8 @@ impl AppContext {
         painter.galley(label.center() - galley.size() / 2.0, galley, color);
         if !stars.is_empty() {
             let line = label.translate(Vec2::new(0.0, 16.0));
-            let galley = widgets::galley(ui, stars, t::font(t::FONT_SIZE), color);
+            let size = (line.width() / stars.chars().count() as f32).min(t::FONT_SIZE);
+            let galley = widgets::galley(ui, stars, t::font(size), color);
             painter.galley(line.center() - galley.size() / 2.0, galley, color);
         }
         self.thumbs_drawn.insert(id, index);

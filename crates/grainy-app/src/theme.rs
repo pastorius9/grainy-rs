@@ -59,7 +59,7 @@ pub const LIST_SELECTED_BORDER: Color32 = Color32::from_gray(0xc9);
 pub const LIST_HOVER: Color32 = Color32::from_gray(0x23);
 pub const THUMB_EMPTY: Color32 = Color32::from_gray(0x26);
 
-/// `font-size:12px`: the interface text.
+/// Standard body and control text.
 pub const FONT_SIZE: f32 = 13.0;
 
 /// The Develop inspector is the right panel. Dialogs and the library use their own spacing.

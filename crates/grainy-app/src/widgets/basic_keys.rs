@@ -26,8 +26,42 @@ pub(super) fn arrow_step(spec: &Spec) -> i64 {
 
 /// Runs inside the widget so keyboard and pointer input go through the same edit code,
 /// including camera-relative RAW white balance.
-pub(super) fn on_row(response: &Response, spec: &Spec, value: f64, event: &mut RowEvent) {
-    if matches!(spec.place, Place::Panel(_) | Place::LensManual | Place::Crop) {
+pub(super) fn on_row(response: &Response, spec: &Spec, value: f64, event: &mut RowEvent, inspector: bool) {
+    if !inspector || matches!(spec.place, Place::Panel(_) | Place::LensManual | Place::Crop) {
+        if response.has_focus() && !egui::Popup::is_any_open(&response.ctx) {
+            response.ctx.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    response.id,
+                    egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() },
+                )
+            });
+            let delta = response.ctx.input_mut(|i| {
+                let mut delta = 0;
+                i.events.retain(|e| {
+                    let Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
+                    if modifiers.command || modifiers.ctrl || modifiers.alt || modifiers.mac_cmd {
+                        return true;
+                    }
+                    let sign = match key {
+                        Key::ArrowRight | Key::ArrowUp => 1,
+                        Key::ArrowLeft | Key::ArrowDown => -1,
+                        _ => return true,
+                    };
+                    delta += sign * if modifiers.shift { 10 } else { 1 };
+                    false
+                });
+                delta
+            });
+            if delta != 0 {
+                let (low, high) = spec.steps();
+                let position = spec.position(value);
+                let target = (position + delta * arrow_step(spec)).clamp(low, high);
+                if target != position {
+                    event.set = Some(spec.value_at(target));
+                    event.commit = true;
+                }
+            }
+        }
         return;
     }
     let ctx = &response.ctx;

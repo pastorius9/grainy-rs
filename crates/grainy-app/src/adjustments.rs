@@ -209,6 +209,11 @@ impl Spec {
     /// Reads a typed number (an optional sign, a decimal point or comma), clamped to the range and snapped to a
     /// slider step, as the oracle's spin box and `number_changed` do. `None` when it is not a number.
     pub fn parse(&self, text: &str) -> Option<f64> {
+        let text = if matches!(self.key, "dcp_amount" | "profile_amount" | "preset_amount") {
+            text.trim_end().trim_end_matches('%')
+        } else {
+            text
+        };
         let cleaned: String = text.trim().replace(',', ".").chars().filter(|c| !c.is_whitespace()).collect();
         let number: f64 = cleaned.parse().ok()?;
         if !number.is_finite() {

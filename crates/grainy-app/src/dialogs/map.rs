@@ -27,8 +27,8 @@ pub const SEA: Color32 = Color32::from_rgb(0x12, 0x1b, 0x26);
 pub const LAND: Color32 = Color32::from_rgb(0x28, 0x3b, 0x48);
 pub const COAST: Color32 = Color32::from_rgb(0x53, 0x64, 0x76);
 /// A marker's fill and pen.
-pub const MARKER: Color32 = Color32::from_rgb(0xe5, 0xa8, 0x53);
-pub const MARKER_PEN: Color32 = Color32::from_rgb(0xf7, 0xe3, 0xbd);
+pub const MARKER: Color32 = crate::theme::TEXT;
+pub const MARKER_PEN: Color32 = crate::theme::WINDOW;
 /// Radius of a marker in pixels (`addEllipse(-3, -3, 6, 6)`, which ignores the view's scale).
 pub const MARKER_RADIUS: f32 = 3.0;
 /// The dialog's size (`dialog.resize(1050, 650)`).

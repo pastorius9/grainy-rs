@@ -242,7 +242,8 @@ fn tool_strip(ui: &mut Ui, cx: &mut AppContext, summaries: &std::collections::Ha
         }
         let color = if checked { t::TOOL_CHECKED } else { t::TOOL_TEXT };
         let tab_label = tr(title);
-        painter.text(rect.center(), egui::Align2::CENTER_CENTER, &tab_label, t::font(t::FONT_SIZE), color);
+        let font = if checked { t::bold(t::FONT_SIZE) } else { t::font(t::FONT_SIZE) };
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, &tab_label, font, color);
         let accessible = tab_label.clone();
         response.widget_info(move || WidgetInfo::selected(Role::Tab, true, checked, accessible.clone()));
         // Healing and masks: their dot in the strip, since their panel shows only while the tool is open.
@@ -291,7 +292,7 @@ fn panel(
         Rect::from_min_size(Pos2::new(rect.right() - 9.0 - 22.0, rect.center().y - 6.0), Vec2::new(22.0, 12.0));
     let switch_response = switch.then(|| {
         let resp = ui
-            .interact(switch_rect.expand(3.0), egui::Id::unique(("panel_switch", key)), Sense::click())
+            .interact(switch_rect.expand2(Vec2::new(4.0, 6.0)), egui::Id::unique(("panel_switch", key)), Sense::click())
             .on_hover_text(tr("이 패널의 보정을 켜고 끕니다. 꺼도 값은 그대로 남습니다."));
         let switch_label = tr_with("{0} 패널 켜기·끄기", &[&title_text]);
         resp.widget_info(move || WidgetInfo::selected(Role::Switch, true, on, switch_label.clone()));

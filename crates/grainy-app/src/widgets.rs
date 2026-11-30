@@ -156,13 +156,13 @@ impl<'a> Button<'a> {
         let hover = self.enabled && response.hovered();
         let pressed = self.enabled && response.is_pointer_button_down_on();
         let (fill, border, text) = match self.kind {
+            _ if !self.enabled => (t::BUTTON, Some(t::BUTTON_BORDER), t::BUTTON_DISABLED_TEXT),
             Kind::Primary => (if hover { t::PRIMARY_HOVER } else { t::PRIMARY }, None, t::PRIMARY_TEXT),
             Kind::Feedback if pressed => {
                 (crate::theme::CHECKED, Some(t::FEEDBACK_HOVER_BORDER), crate::theme::CHECKED_TEXT)
             }
             Kind::Feedback if hover => (t::FEEDBACK_HOVER, Some(t::FEEDBACK_HOVER_BORDER), t::FEEDBACK_HOVER_TEXT),
             Kind::Feedback => (Color32::TRANSPARENT, Some(t::FEEDBACK_BORDER), t::FEEDBACK_TEXT),
-            _ if !self.enabled => (t::BUTTON, Some(crate::theme::PANEL_HEADER_LINE), t::BUTTON_DISABLED_TEXT),
             _ if pressed || self.checked => (t::CHECKED, Some(t::CHECKED_BORDER), t::CHECKED_TEXT),
             _ if hover => (t::BUTTON_HOVER, Some(t::BUTTON_HOVER_BORDER), t::TEXT),
             _ => (t::BUTTON, Some(t::BUTTON_BORDER), t::TEXT),
@@ -482,8 +482,8 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
             event.commit = true;
         }
     }
-    if compact && enabled && ui.is_enabled() {
-        basic_keys::on_row(&response, spec, value, &mut event);
+    if enabled && ui.is_enabled() {
+        basic_keys::on_row(&response, spec, value, &mut event, compact);
     }
     let painter = ui.painter();
     let shown = event.set.map_or(position, |v| spec.position(v));
@@ -505,6 +505,9 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     painter.text(inner.left_top() + Vec2::new(3.0, 0.0), Align2::LEFT_TOP, label, label_font, color);
     let rail = Rect::from_min_max(Pos2::new(track.left(), rail_y - 0.5), Pos2::new(track.right(), rail_y + 0.5));
     paint_rail(painter, rail, spec.key, illuminated);
+    for x in [track.left(), track.right()] {
+        painter.vline(x, rail_y - 2.0..=rail_y + 2.0, Stroke::new(1.0, t::INPUT_BORDER));
+    }
     if hover || dragging {
         for i in 0..=10 {
             let x = egui::lerp(track.x_range(), i as f32 / 10.0);
@@ -536,8 +539,11 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     let field_id = base.with("value");
     let focused = ui.memory(|m| m.has_focus(field_id));
     let shown_value = spec.value_at(shown);
+    let percentage = matches!(spec.key, "dcp_amount" | "profile_amount" | "preset_amount");
     let mut text: String = if focused {
         ui.data(|d| d.get_temp::<String>(field_id)).unwrap_or_else(|| spec.format(shown_value))
+    } else if percentage {
+        format!("{shown_value}%")
     } else {
         spec.format(shown_value)
     };

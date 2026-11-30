@@ -1713,7 +1713,7 @@ impl DustDialog {
             for (i, s) in d.spots.iter().enumerate() {
                 let checked = d.checks.get(i).copied().unwrap_or(false);
                 let colour = if i as i64 == d.view_current {
-                    Color32::from_rgb(0xff, 0xe2, 0xa1)
+                    crate::theme::BRAND
                 } else if checked {
                     Color32::from_rgb(0xff, 0x6d, 0x52)
                 } else if truthy(s.get("review")) {

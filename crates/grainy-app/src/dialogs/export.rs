@@ -243,8 +243,8 @@ fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
 }
 
 fn section_title(ui: &mut Ui, title: &str) {
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new(title).font(t::bold(12.0)).color(t::SECTION));
+    ui.add_space(6.0);
+    ui.label(egui::RichText::new(title).font(t::bold(t::FONT_SIZE)).color(t::TEXT));
 }
 
 fn collapsible_header(ui: &mut Ui, title: &str, summary: &str, active: bool, open: &mut bool) {
@@ -254,10 +254,9 @@ fn collapsible_header(ui: &mut Ui, title: &str, summary: &str, active: bool, ope
     let fill = if resp.hovered() || resp.has_focus() { t::PANEL_HEADER_HOVER } else { t::PANEL_HEADER };
     ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
     ui.painter().rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, t::PANEL_HEADER_LINE), StrokeKind::Inside);
-    let arrow = if *open { "▾" } else { "▸" };
-    let left_text = format!("{arrow}  {title}");
-    let left_rect = Rect::from_min_max(rect.min + Vec2::new(10.0, 0.0), rect.max - Vec2::new(10.0, 0.0));
-    widgets::paint_left(ui, left_rect, &left_text, t::bold(t::FONT_SIZE), t::PANEL_HEADER_TEXT);
+    widgets::arrow(ui, egui::pos2(rect.left() + 13.0, rect.center().y), *open, t::SECTION);
+    let left_rect = Rect::from_min_max(rect.min + Vec2::new(25.0, 0.0), rect.max - Vec2::new(10.0, 0.0));
+    widgets::paint_left(ui, left_rect, title, t::bold(t::FONT_SIZE), t::PANEL_HEADER_TEXT);
     if !summary.is_empty() {
         let color = if active { t::ACCENT } else { t::MUTED };
         let g = widgets::galley(ui, summary, t::font(11.0), color);

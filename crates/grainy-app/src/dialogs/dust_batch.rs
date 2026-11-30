@@ -695,7 +695,8 @@ impl DustBatch {
     /// The colour of row `index`'s state.
     pub fn state_colour(&self, index: usize) -> Color32 {
         match self.entries[index]["state"].as_str().unwrap_or("") {
-            "ready" | "failed" => Color32::from_rgb(0xe9, 0xc4, 0x8b),
+            "ready" => crate::theme::TEXT,
+            "failed" => Color32::from_rgb(0xe9, 0xc4, 0x8b),
             "reviewed" | "applied" => Color32::from_rgb(0xa6, 0xd1, 0xba),
             _ => crate::theme::VALUE,
         }
@@ -1682,9 +1683,7 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
     ui.spacing_mut().item_spacing.y = 5.0;
     ui.label(egui::RichText::new(tr("여러 사진의 먼지 감지")).font(t::bold(14.0)).color(t::BRAND));
     ui.label(
-        egui::RichText::new(tr("사진별로 찾고, 확인한 먼지만 제거"))
-            .font(t::font(20.0))
-            .color(crate::theme::TEXT),
+        egui::RichText::new(tr("사진별로 찾고, 확인한 먼지만 제거")).font(t::font(20.0)).color(crate::theme::TEXT),
     );
     plain(ui, &tr("검출 → 사진별 검토 → 검토한 사진에 적용\n검출 결과와 완료한 검토는 자동 저장됩니다. 닫거나 앱을 다시 실행해도 이어갈 수 있습니다."));
     // 저장한 작업.
