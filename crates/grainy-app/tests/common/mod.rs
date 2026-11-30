@@ -183,6 +183,11 @@ pub fn save_tiff(image: &Array3<f32>, path: &Path) {
 
 /// Eight PNG/TIFF chart variants in `dir`, with different exposures, color casts and orientations.
 pub fn eight_photos(dir: &Path) -> Vec<PathBuf> {
+    sample_photos(dir, 8)
+}
+
+/// Write only the photos that belong to the scene, including when its folder is rescanned.
+pub fn sample_photos(dir: &Path, count: usize) -> Vec<PathBuf> {
     let variants: [([f32; 3], bool, &str); 8] = [
         ([1.0, 1.0, 1.0], false, "garden-01.png"),
         ([0.5, 0.5, 0.5], false, "garden-02.png"),
@@ -195,6 +200,7 @@ pub fn eight_photos(dir: &Path) -> Vec<PathBuf> {
     ];
     variants
         .iter()
+        .take(count)
         .map(|(gain, flip, name)| {
             let path = dir.join(name);
             let image = garden(2, *gain, *flip);

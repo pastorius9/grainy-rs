@@ -711,7 +711,7 @@ fn window(
     let dir = common::temp_dir(scene);
     let source = dir.join("photos");
     std::fs::create_dir_all(&source).unwrap();
-    let photos: Vec<PathBuf> = common::eight_photos(&source).into_iter().take(3).collect();
+    let photos = common::sample_photos(&source, 3);
     let library = dir.join("Library");
     let mut harness = builder().wgpu().build_eframe(move |cc| {
         let doc = CatalogDocument::open(&library).expect("library");
