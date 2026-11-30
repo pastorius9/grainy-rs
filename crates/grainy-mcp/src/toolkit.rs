@@ -1198,10 +1198,9 @@ impl GrainyTools {
             None => None,
         };
         let parsed_collision = match a.get("on_collision").and_then(Value::as_str) {
-            Some(s) => Some(
-                CollisionPolicy::parse(s)
-                    .ok_or_else(|| service_error("on_collision must be rename, skip or overwrite"))?,
-            ),
+            Some(s) => {
+                Some(CollisionPolicy::parse(s).ok_or_else(|| service_error("on_collision must be rename or skip"))?)
+            }
             None => None,
         };
         let box_size = if boxed {
@@ -1363,25 +1362,13 @@ impl GrainyTools {
         }
 
         let own = self.service.own_folders();
-        let uses_overwrite = resolved_specs.iter().any(|(_, spec, _)| spec.collision == CollisionPolicy::Overwrite);
-        let protected_originals = match protected_originals_result {
-            Ok(set) => set,
-            Err(msg) if uses_overwrite => {
-                return Err(service_error(format!(
-                    "cannot overwrite exports because the list of original photos could not be read: {msg}"
-                )));
-            }
-            Err(_) => std::collections::HashSet::new(),
-        };
+        let protected_originals = protected_originals_result.unwrap_or_default();
         for (_, spec, _) in &resolved_specs {
             if spec.watermark.kind == grainy_core::export::WatermarkKind::Image {
                 let wm_path = spec.watermark.image_path.trim();
                 grainy_service::export::named_folder(&Value::String(wm_path.to_owned()), &own, "watermark.image_path")?;
             }
         }
-        let receipts: Arc<dyn grainy_platform::export_safety::ReceiptStore> =
-            Arc::new(grainy_catalog::export_receipts::SqliteReceiptStore::open_lazy(&library, false));
-
         let root_folder = self.destination(a, deadline, !dry_run)?;
         let caller_subfolder = a.get("subfolder").is_some();
         let mut batches: Vec<(PathBuf, grainy_service::export::ExportOptions)> =
@@ -1400,7 +1387,6 @@ impl GrainyTools {
             let mut opts =
                 grainy_service::export::ExportOptions::from_spec(&spec, preset_name, protected_originals.clone());
             opts.longest = size;
-            opts.receipts = Some(receipts.clone());
             batches.push((batch_folder, opts));
         }
 
@@ -1428,8 +1414,7 @@ impl GrainyTools {
                                     "error": refusal.english_message()
                                 }));
                             }
-                            grainy_service::export::PlanAction::Write
-                            | grainy_service::export::PlanAction::Overwrite => {
+                            grainy_service::export::PlanAction::Write => {
                                 let mut probe = |r: &Value| crate::engine::probe(r);
                                 match grainy_service::export::planned_size(&item.record, &opts.longest, &mut probe) {
                                     Ok((w, h)) => outputs.push(json!({

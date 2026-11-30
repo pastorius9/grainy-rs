@@ -428,7 +428,7 @@ impl grainy_service::export::Exporter for EngineExporter {
         self.copy_original_with_guard(
             record,
             destination,
-            &grainy_platform::export_safety::OverwriteGuard::disallow(None),
+            &grainy_platform::export_safety::OverwriteGuard::default(),
             None,
         )
     }

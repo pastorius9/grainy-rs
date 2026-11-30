@@ -711,7 +711,7 @@ where
     if same_target_path(source_path, output_path) {
         return Err(Error::Refused("원본 파일에는 덮어쓸 수 없습니다.".into()));
     }
-    let base_guard = request.overwrite_guard.as_deref().cloned().unwrap_or_else(|| OverwriteGuard::disallow(None));
+    let base_guard = request.overwrite_guard.as_deref().cloned().unwrap_or_default();
     let effective_guard =
         if request.watermark.kind == WatermarkKind::Image && !request.watermark.image_path.trim().is_empty() {
             let mut aux = (*base_guard.protected_auxiliary).clone();
@@ -720,8 +720,8 @@ where
         } else {
             Arc::new(base_guard)
         };
-    if let Err(refusal) = preflight_file(output_path, Some(source_path), &effective_guard, false) {
-        if refusal == OverwriteRefusal::OverwriteNotAllowed && !effective_guard.allow_replace {
+    if let Err(refusal) = preflight_file(output_path, Some(source_path), &effective_guard) {
+        if refusal == OverwriteRefusal::OverwriteNotAllowed {
             return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the output file exists")));
         }
         return Err(Error::OverwriteRefused(refusal));

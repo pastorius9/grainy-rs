@@ -271,6 +271,13 @@ struct CliOverrides {
 }
 
 impl CliOverrides {
+    fn settings_spec(&self, mut map: Map<String, Value>) -> Result<ExportSpec, String> {
+        if let Some(collision) = self.collision {
+            map.insert("collision".into(), json!(collision.as_str()));
+        }
+        ExportSpec::from_json_map(&map, true, true, true)
+    }
+
     fn apply_to_spec(&self, base: &ExportSpec) -> Result<ExportSpec, String> {
         let mut spec = base.clone();
         spec.apply_format_quality(
@@ -354,11 +361,6 @@ impl CliOverrides {
             spec.collision = col;
         }
         spec.validate(true, true)?;
-        if spec.collision == CollisionPolicy::Overwrite {
-            return Err(
-                "overwrite collision policy is not supported in grainy-cli (use --on-collision rename or skip)".into(),
-            );
-        }
         Ok(spec)
     }
 }
@@ -394,7 +396,7 @@ impl Exporter for CliExporter {
             }
         });
         let settings = job.record.get("settings").and_then(Value::as_object).cloned().unwrap_or_default();
-        let guard = Arc::new(OverwriteGuard::disallow(None));
+        let guard = Arc::new(OverwriteGuard::default());
         let request = ExportRequest {
             format,
             quality: options.quality as f64,
@@ -420,7 +422,7 @@ impl Exporter for CliExporter {
     }
 
     fn copy_original(&self, record: &Value, destination: &Path) -> Result<Value, Failure> {
-        self.copy_original_with_guard(record, destination, &OverwriteGuard::disallow(None), None)
+        self.copy_original_with_guard(record, destination, &OverwriteGuard::default(), None)
     }
 
     fn copy_original_with_guard(
@@ -430,7 +432,7 @@ impl Exporter for CliExporter {
         _guard: &OverwriteGuard,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, Failure> {
-        let guard = OverwriteGuard::disallow(None);
+        let guard = OverwriteGuard::default();
         let (w, h) = grainy_library::quick_export::copy_original_with_guard(record, destination, &guard, cancel)
             .map_err(|e| cli_library_failure(&e))?;
         Ok(json!([w, h]))
@@ -632,9 +634,6 @@ fn render(args: &[String]) -> Result<(), String> {
                 let text = value(arg)?;
                 let parsed = CollisionPolicy::parse(&text)
                     .ok_or_else(|| format!("--on-collision must be rename or skip, not {text:?}"))?;
-                if parsed == CollisionPolicy::Overwrite {
-                    return Err("--on-collision overwrite is not supported in grainy-cli; use rename or skip".into());
-                }
                 ov.collision = Some(parsed);
             }
             "--overwrite" => {
@@ -690,7 +689,7 @@ fn render(args: &[String]) -> Result<(), String> {
             out
         } else if let Some(ref path) = export_settings_file {
             let map = read_json_object(path, "export settings file")?;
-            let base = ExportSpec::from_json_map(&map, true, true, true)?;
+            let base = ov.settings_spec(map)?;
             vec![(String::new(), ov.apply_to_spec(&base)?)]
         } else {
             let base = ExportSpec { grayscale: false, dither: false, ..ExportSpec::default() };
@@ -752,23 +751,19 @@ fn render(args: &[String]) -> Result<(), String> {
         } else {
             let path = export_settings_file.as_deref().unwrap();
             let map = read_json_object(path, "export settings file")?;
-            ExportSpec::from_json_map(&map, true, true, true)?
+            ov.settings_spec(map)?
         };
         let spec = ov.apply_to_spec(&base)?;
         if spec.format == "Original" {
             let rec = export_record(1, source, &settings, &ov);
-            let (w, h) = grainy_library::quick_export::copy_original_with_guard(
-                &rec,
-                &output,
-                &OverwriteGuard::disallow(None),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+            let (w, h) =
+                grainy_library::quick_export::copy_original_with_guard(&rec, &output, &OverwriteGuard::default(), None)
+                    .map_err(|e| e.to_string())?;
             println!("{} ({w}x{h})", output.display());
             return Ok(());
         }
         let mut req = ExportRequest::from_spec(&spec, ov.user_metadata, ov.keywords).map_err(|e| e.to_string())?;
-        req.overwrite_guard = Some(Arc::new(OverwriteGuard::disallow(None)));
+        req.overwrite_guard = Some(Arc::new(OverwriteGuard::default()));
         if let Some((width, height)) = ov.boxed {
             req.longest = Some(SizeLimit::Box { width, height, cover: ov.cover });
         }
@@ -778,13 +773,9 @@ fn render(args: &[String]) -> Result<(), String> {
         if ov.format_name.as_deref() == Some("Original") {
             ov.apply_to_spec(&ExportSpec::default())?;
             let rec = export_record(1, source, &settings, &ov);
-            let (w, h) = grainy_library::quick_export::copy_original_with_guard(
-                &rec,
-                &output,
-                &OverwriteGuard::disallow(None),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+            let (w, h) =
+                grainy_library::quick_export::copy_original_with_guard(&rec, &output, &OverwriteGuard::default(), None)
+                    .map_err(|e| e.to_string())?;
             println!("{} ({w}x{h})", output.display());
             return Ok(());
         }
@@ -826,7 +817,7 @@ fn render(args: &[String]) -> Result<(), String> {
                 color: ov.wm_color.unwrap_or([255, 255, 255]),
                 font: ov.wm_font.unwrap_or(WatermarkFont::Sans),
             },
-            overwrite_guard: Some(Arc::new(OverwriteGuard::disallow(None))),
+            overwrite_guard: Some(Arc::new(OverwriteGuard::default())),
         };
         if req.format == ExportFormat::JpegXl && ov.quality.is_none() && ov.jxl_lossless.is_none() {
             req.jxl_lossless = true;

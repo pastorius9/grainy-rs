@@ -18,20 +18,16 @@
 //!   --verify-against <ref_dir>                     (verify exact pixels vs reference)
 //!   --per-photo                                    (print per-photo timings in serial modes)
 
-use std::collections::HashSet;
 use std::env;
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 use std::time::Instant;
 
 use grainy_app::export::{self, AppExporter, ExportOptions, FORMATS};
-use grainy_catalog::export_receipts::SqliteReceiptStore;
 use grainy_core::Settings;
 use grainy_engine::files::Cms;
-use grainy_platform::export_safety::ReceiptStore;
 use grainy_service::export::{export_records, Exporter};
 use serde_json::{json, Map, Value};
 
@@ -50,7 +46,6 @@ struct Config {
     workers: Option<usize>,
     only: Option<String>,
     verify_against: Option<PathBuf>,
-    receipts_dir: Option<PathBuf>,
     per_photo: bool,
 }
 
@@ -74,7 +69,6 @@ fn parse_args() -> Result<Config, Box<dyn Error>> {
         workers: None,
         only: None,
         verify_against: None,
-        receipts_dir: None,
         per_photo: false,
     };
     let mut i = 2;
@@ -118,10 +112,6 @@ fn parse_args() -> Result<Config, Box<dyn Error>> {
             "--verify-against" => {
                 i += 1;
                 cfg.verify_against = Some(PathBuf::from(args.get(i).ok_or("--verify-against needs a value")?));
-            }
-            "--receipts-dir" => {
-                i += 1;
-                cfg.receipts_dir = Some(PathBuf::from(args.get(i).ok_or("--receipts-dir needs a value")?));
             }
             "--per-photo" => cfg.per_photo = true,
             other => return Err(format!("unknown argument: {other}").into()),
@@ -328,27 +318,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             ..ExportOptions::default()
         };
         opts.set_format(format_idx);
-        let receipts: Option<Arc<dyn ReceiptStore>> = cfg.receipts_dir.as_ref().map(|dir| {
-            let _ = fs::create_dir_all(dir);
-            Arc::new(SqliteReceiptStore::open_lazy(dir, false)) as Arc<dyn ReceiptStore>
-        });
-        let mut service_opts = opts.service();
-        service_opts.receipts = receipts.clone();
+        let service_opts = opts.service();
         let cancel = AtomicBool::new(false);
         let start = Instant::now();
         let (exported, failures) = match cfg.mode.as_str() {
             "gui" => {
                 if cfg.workers.is_none() {
                     let progress = |_: usize, _: usize| {};
-                    let out = export::run_records_with_safety(
-                        &records,
-                        &opts,
-                        HashSet::new(),
-                        receipts.clone(),
-                        &progress,
-                        &cancel,
-                        true,
-                    )?;
+                    let out = export::run_records(&records, &opts, &progress, &cancel)?;
                     (out.outputs.len(), out.failures)
                 } else {
                     let exporter = AppExporter::new();

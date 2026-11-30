@@ -187,7 +187,8 @@ impl ExportDialog {
         }
         let cached = self.preview_result.as_ref().filter(|(options, _, _)| options == &self.options);
         let interval = std::time::Duration::from_secs(2);
-        if !self.options.folder.is_empty() && self.preview_pending.is_none()
+        if !self.options.folder.is_empty()
+            && self.preview_pending.is_none()
             && cached.is_none_or(|(_, at, _)| at.elapsed() >= interval)
         {
             let (tx, rx) = channel();
@@ -453,7 +454,6 @@ impl Dialog for ExportDialog {
                         let names = vec![
                             tr("번호 붙이기 (안전)"),
                             tr("건너뛰기"),
-                            tr("이전 내보내기 덮어쓰기"),
                         ];
                         let cur = CollisionPolicy::ALL
                             .iter()
@@ -470,19 +470,6 @@ impl Dialog for ExportDialog {
                             self.options.collision = CollisionPolicy::ALL[i];
                         }
                     });
-                    if self.options.collision == CollisionPolicy::Overwrite {
-                        ui.horizontal(|ui| {
-                            ui.add_space(LABEL_WIDTH + 6.0);
-                            ui.vertical(|ui| {
-                                ui.set_max_width(FIELD_WIDTH);
-                                widgets::muted(
-                                    ui,
-                                    &tr("Grainy가 내보낸 뒤 변경되지 않은 파일만 덮어씁니다. 원본·외부 수정·다른 파일은 유지됩니다."),
-                                );
-                            });
-                        });
-                    }
-
                     // Collapsible naming details (tokens, custom text, sequence start, subfolder)
                     let naming_summary = if !self.options.custom_text.is_empty()
                         || !self.options.subfolder.is_empty()

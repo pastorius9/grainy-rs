@@ -202,7 +202,7 @@ pub fn validate_previous(value: &Value, hdr_feature: bool) -> Option<Map<String,
 /// an error) and cleans up only its own files on failure. `record` is the catalogue row (`path`, `info`, ...).
 /// Returns `info['width']`, `info['height']` (0 when absent).
 pub fn copy_original(record: &Value, destination: &Path) -> Result<(Value, Value)> {
-    copy_original_with_guard(record, destination, &OverwriteGuard::disallow(None), None)
+    copy_original_with_guard(record, destination, &OverwriteGuard::default(), None)
 }
 
 /// Like [`copy_original`], enforcing [`OverwriteGuard`] for both the copied original and its `.xmp` sidecar,
@@ -231,7 +231,7 @@ pub fn copy_original_with_guard(
     }
 
     if let Err(refusal) = preflight_original_pair(destination, &sidecar_path, original_path, guard) {
-        if refusal == OverwriteRefusal::OverwriteNotAllowed && !guard.allow_replace {
+        if refusal == OverwriteRefusal::OverwriteNotAllowed {
             let existing = if fs::symlink_metadata(destination).is_ok() { destination } else { &sidecar_path };
             return Err(Error::os(
                 &io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"),
@@ -261,7 +261,7 @@ pub fn copy_original_with_guard(
     write_original_and_sidecar(original_path, destination, &sidecar_path, &xmp_bytes, guard, cancel).map_err(
         |err| match err {
             ExportWriteError::Cancelled => Error::Cancelled,
-            ExportWriteError::Refused(OverwriteRefusal::OverwriteNotAllowed) if !guard.allow_replace => {
+            ExportWriteError::Refused(OverwriteRefusal::OverwriteNotAllowed) => {
                 let existing = if fs::symlink_metadata(destination).is_ok() { destination } else { &sidecar_path };
                 Error::os(&io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"), existing, true)
             }

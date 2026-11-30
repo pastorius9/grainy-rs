@@ -304,81 +304,14 @@ fn mcp_export_matches_engine_supports_presets_collisions_and_protects_originals(
     assert_eq!(done["skipped"], 1);
     assert_eq!(std::fs::read(&foreign).unwrap(), b"FOREIGN_FILE");
 
-    // Overwrite refuses unproven foreign file and leaves it untouched.
     let (err, res) = call_tool(
         &tools,
         "export_photos",
         json!({
-            "ids": [1],
-            "destination": "path",
-            "path": col_dir.to_string_lossy(),
-            "format": "PNG",
-            "naming": "{stem}",
-            "on_collision": "overwrite"
+            "ids":[1], "destination":"path", "path":col_dir, "format":"PNG", "naming":"{stem}", "on_collision":"overwrite"
         }),
     );
-    assert!(!err);
-    let done = wait_if_job(&tools, res);
-    assert_eq!(done["exported"], 0);
-    assert_eq!(done["failed"], 1);
+    assert!(err, "{res}");
     assert_eq!(std::fs::read(&foreign).unwrap(), b"FOREIGN_FILE");
-
-    // Export legitimately via MCP (records receipt), then overwrite the unchanged export cleanly.
-    let verified_dir = dir.path().join("verified_overwrite");
-    let (err, res) = call_tool(
-        &tools,
-        "export_photos",
-        json!({
-            "ids": [1],
-            "destination": "path",
-            "path": verified_dir.to_string_lossy(),
-            "format": "JPEG",
-            "quality": 60,
-            "naming": "{stem}"
-        }),
-    );
-    assert!(!err);
-    let done = wait_if_job(&tools, res);
-    assert_eq!(done["exported"], 1);
-    let verified_file = verified_dir.join("garden.jpg");
-    let first_bytes = std::fs::read(&verified_file).unwrap();
-
-    let (err, res) = call_tool(
-        &tools,
-        "export_photos",
-        json!({
-            "ids": [1],
-            "destination": "path",
-            "path": verified_dir.to_string_lossy(),
-            "format": "JPEG",
-            "quality": 95,
-            "naming": "{stem}",
-            "on_collision": "overwrite"
-        }),
-    );
-    assert!(!err);
-    let done = wait_if_job(&tools, res);
-    assert_eq!(done["exported"], 1);
-    assert_eq!(done["failed"], 0);
-    assert!(std::fs::read(&verified_file).unwrap().len() > first_bytes.len());
-
-    // Trying to overwrite the original photo in photos/ with on_collision=overwrite MUST be refused!
-    let (err, res) = call_tool(
-        &tools,
-        "export_photos",
-        json!({
-            "ids": [1],
-            "destination": "path",
-            "path": photo_path.parent().unwrap().to_string_lossy(),
-            "format": "PNG",
-            "naming": "{stem}",
-            "on_collision": "overwrite"
-        }),
-    );
-    assert!(!err);
-    let done = wait_if_job(&tools, res);
-    assert_eq!(done["exported"], 0);
-    assert_eq!(done["failed"], 1);
-    assert!(done["failures"][0].as_str().unwrap().contains("cannot overwrite an original photo"));
     assert_eq!(std::fs::read(&photo_path).unwrap(), original_bytes);
 }

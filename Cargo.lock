@@ -1682,7 +1682,6 @@ dependencies = [
  "chrono",
  "flate2",
  "grainy-core",
- "grainy-platform",
  "grainy-testkit",
  "half",
  "image",

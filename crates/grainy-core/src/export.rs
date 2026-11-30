@@ -494,18 +494,15 @@ pub enum CollisionPolicy {
     Rename,
     /// Leave the existing file untouched and skip writing this photo.
     Skip,
-    /// Replace an earlier exported file (never overwrites an original photo).
-    Overwrite,
 }
 
 impl CollisionPolicy {
-    pub const ALL: [Self; 3] = [Self::Rename, Self::Skip, Self::Overwrite];
+    pub const ALL: [Self; 2] = [Self::Rename, Self::Skip];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Rename => "rename",
             Self::Skip => "skip",
-            Self::Overwrite => "overwrite",
         }
     }
 
@@ -513,7 +510,6 @@ impl CollisionPolicy {
         match text.trim().to_ascii_lowercase().as_str() {
             "rename" | "unique" | "number" => Some(Self::Rename),
             "skip" => Some(Self::Skip),
-            "overwrite" | "replace" => Some(Self::Overwrite),
             _ => None,
         }
     }
@@ -934,7 +930,7 @@ impl ExportSpec {
             spec.collision = v
                 .as_str()
                 .and_then(CollisionPolicy::parse)
-                .ok_or_else(|| "collision must be rename, skip or overwrite".to_owned())?;
+                .ok_or_else(|| "collision must be rename or skip".to_owned())?;
         }
         if let Some(v) = object.get("subfolder") {
             spec.subfolder = v.as_str().ok_or_else(|| "subfolder must be a string".to_owned())?.to_owned();

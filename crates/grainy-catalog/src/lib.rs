@@ -2,7 +2,6 @@
 //! All filesystem access is rooted in the explicitly supplied catalog directory.
 
 mod catalog;
-pub mod export_receipts;
 pub mod folders;
 pub mod json;
 pub mod preview;

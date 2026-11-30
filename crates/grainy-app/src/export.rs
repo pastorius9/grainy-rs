@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
 
 use grainy_codecs::SizeLimit;
 use grainy_core::export::{
@@ -19,7 +18,7 @@ use grainy_core::export::{
 use grainy_core::Settings;
 use grainy_engine::files::{export_photo_with_cancel, parse_format, ExportRequest};
 use grainy_library::pyformat::{self, Arg};
-use grainy_platform::export_safety::{insert_protected_path, resolve_safe_subfolder, OverwriteGuard, ReceiptStore};
+use grainy_platform::export_safety::{insert_protected_path, resolve_safe_subfolder, OverwriteGuard};
 use grainy_service::export::{ExportJob, Exporter, Longest};
 use grainy_service::Failure;
 use serde_json::{json, Map, Value};
@@ -719,7 +718,7 @@ impl Exporter for AppExporter {
     }
 
     fn copy_original(&self, record: &Value, destination: &Path) -> Result<Value, Failure> {
-        self.copy_original_with_guard(record, destination, &OverwriteGuard::disallow(None), None)
+        self.copy_original_with_guard(record, destination, &OverwriteGuard::default(), None)
     }
 
     fn copy_original_with_guard(
@@ -811,16 +810,14 @@ fn target_folder_of(options: &ExportOptions) -> Result<PathBuf, String> {
 }
 
 /// Port of `photo_service.export_records` for the dialog's values: `progress(done, total)` after each photo; a
-/// cancel skips the photos not started. An existing file is never overwritten unless explicitly requested
-/// (`CollisionPolicy::Overwrite`) and proven unchanged via a Grainy export receipt, and original photos are never
-/// overwritten under any policy.
+/// cancellation skips unfinished photos. Every output is published exclusively.
 pub fn run_records(
     records: &[Value],
     options: &ExportOptions,
     progress: &(dyn Fn(usize, usize) + Sync),
     cancel: &AtomicBool,
 ) -> Result<Outcome, String> {
-    run_records_with_safety(records, options, HashSet::new(), None, progress, cancel, true)
+    run_records_with_protected(records, options, HashSet::new(), progress, cancel, true)
 }
 
 pub fn run_records_with_protected(
@@ -831,25 +828,13 @@ pub fn run_records_with_protected(
     cancel: &AtomicBool,
     enabled: bool,
 ) -> Result<Outcome, String> {
-    run_records_with_safety(records, options, protected_originals, None, progress, cancel, enabled)
-}
-
-pub fn run_records_with_safety(
-    records: &[Value],
-    options: &ExportOptions,
-    protected_originals: HashSet<String>,
-    receipts: Option<Arc<dyn ReceiptStore>>,
-    progress: &(dyn Fn(usize, usize) + Sync),
-    cancel: &AtomicBool,
-    enabled: bool,
-) -> Result<Outcome, String> {
     let folder = target_folder_of(options)?;
     let total = records.len();
     let workers = grainy_library::quick_export::rs_export_concurrency_here(records).map_err(|e| e.to_string())?;
     let report = |done: usize| progress(done, total);
     let exporter = AppExporter::with_gpu(enabled);
-    let mut service_opts = options.service_with_protected(protected_originals);
-    service_opts.receipts = receipts;
+    let service_opts = options.service_with_protected(protected_originals);
+
     let result = grainy_service::export::export_records(
         records,
         &folder,
@@ -878,24 +863,11 @@ pub fn run_batches_with_protected(
     cancel: &AtomicBool,
     enabled: bool,
 ) -> Result<Outcome, String> {
-    run_batches_with_safety(records, option_batches, protected_originals, None, progress, cancel, enabled)
-}
-
-/// Like [`run_batches_with_protected`], attaching a shared [`ReceiptStore`] across all batches.
-pub fn run_batches_with_safety(
-    records: &[Value],
-    option_batches: &[ExportOptions],
-    protected_originals: HashSet<String>,
-    receipts: Option<Arc<dyn ReceiptStore>>,
-    progress: &(dyn Fn(usize, usize) + Sync),
-    cancel: &AtomicBool,
-    enabled: bool,
-) -> Result<Outcome, String> {
     let mut batches = Vec::with_capacity(option_batches.len());
     for opts in option_batches {
         let folder = target_folder_of(opts)?;
-        let mut service_opts = opts.service_with_protected(protected_originals.clone());
-        service_opts.receipts = receipts.clone();
+        let service_opts = opts.service_with_protected(protected_originals.clone());
+
         batches.push((folder, service_opts));
     }
     let total = records.len() * batches.len();

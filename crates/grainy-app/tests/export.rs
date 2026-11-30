@@ -1130,7 +1130,7 @@ fn old_settings_migrate_new_settings_survive_restart_and_bad_values_fail() {
 }
 
 #[test]
-fn app_export_matches_engine_byte_for_byte_and_protects_originals_on_overwrite() {
+fn app_export_matches_engine_byte_for_byte_and_preserves_existing_photos() {
     use grainy_core::export::{
         CollisionPolicy, OutputSharpen, SharpenAmount, SharpenMedia, Watermark, WatermarkFont, WatermarkKind,
     };
@@ -1184,36 +1184,12 @@ fn app_export_matches_engine_byte_for_byte_and_protects_originals_on_overwrite()
     wait(&mut l.cx, "export");
     assert_eq!(std::fs::read(&app_file).unwrap(), first_app_bytes);
 
-    // Unchanged earlier Grainy export MUST be replaced cleanly under Overwrite.
-    let mut overwrite_opts = opts.clone();
-    overwrite_opts.quality = 70;
-    overwrite_opts.max_file_size_kb = None;
-    overwrite_opts.collision = CollisionPolicy::Overwrite;
-    commands::start_export(&mut l.cx, overwrite_opts.clone());
+    std::fs::write(&app_file, b"edited outside the app").unwrap();
+    commands::start_export(&mut l.cx, opts);
     wait(&mut l.cx, "export");
-    let replaced_bytes = std::fs::read(&app_file).unwrap();
-    assert_ne!(replaced_bytes, first_app_bytes, "unchanged earlier Grainy export should be replaced");
-
-    // Once modified externally, Overwrite MUST refuse and keep the user's edited bytes intact.
-    std::fs::write(&app_file, b"USER_EDITED_OUTSIDE_GRAINY").unwrap();
-    commands::start_export(&mut l.cx, overwrite_opts);
-    wait(&mut l.cx, "export");
-    assert_eq!(std::fs::read(&app_file).unwrap(), b"USER_EDITED_OUTSIDE_GRAINY");
-    assert!(l.cx.dialog_open("export_failures"), "modified export refusal must be reported");
-    l.cx.dialogs.clear();
-
-    // Attempting to export onto the original photo's own folder with naming `{stem}` + Overwrite MUST fail!
-    let danger_opts = ExportOptions {
-        folder: src_path.parent().unwrap().to_string_lossy().into_owned(),
-        format: FORMATS.iter().position(|f| *f == "PNG").unwrap(),
-        naming: "{stem}".into(),
-        collision: CollisionPolicy::Overwrite,
-        ..ExportOptions::default()
-    };
-    commands::start_export(&mut l.cx, danger_opts);
-    wait(&mut l.cx, "export");
-    assert_eq!(std::fs::read(&src_path).unwrap(), original_bytes, "original photo must never be overwritten");
-    assert!(l.cx.dialog_open("export_failures"), "original-protection failure must be reported to user");
+    assert_eq!(std::fs::read(&app_file).unwrap(), b"edited outside the app");
+    assert!(l.out.join("a_app_2.jpg").is_file());
+    assert_eq!(std::fs::read(&src_path).unwrap(), original_bytes);
 }
 
 fn pro_dialog_snapshot(language: Language, name: &str) {
@@ -1235,7 +1211,7 @@ fn pro_dialog_snapshot(language: Language, name: &str) {
             naming: "{yyyymmdd}_{custom}_{stem}_{n:03d}".into(),
             custom_text: "Seoul".into(),
             sequence_start: 10,
-            collision: CollisionPolicy::Overwrite,
+            collision: CollisionPolicy::Skip,
             max_file_size_kb: Some(500),
             output_sharpen: OutputSharpen {
                 media: SharpenMedia::MattePaper,

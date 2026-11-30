@@ -547,7 +547,7 @@ pub fn export_image_with_cancel(
             return Err(invalid("cannot overwrite source"));
         }
     }
-    let base_guard = options.overwrite_guard.as_deref().cloned().unwrap_or_else(|| OverwriteGuard::disallow(None));
+    let base_guard = options.overwrite_guard.as_deref().cloned().unwrap_or_default();
     let guard = if options.watermark.kind == WatermarkKind::Image && !options.watermark.image_path.trim().is_empty() {
         let mut aux = (*base_guard.protected_auxiliary).clone();
         insert_protected_path(&mut aux, Path::new(options.watermark.image_path.trim()));
@@ -555,8 +555,8 @@ pub fn export_image_with_cancel(
     } else {
         base_guard
     };
-    if let Err(refusal) = preflight_file(output, src_opt, &guard, false) {
-        if refusal == OverwriteRefusal::OverwriteNotAllowed && !guard.allow_replace {
+    if let Err(refusal) = preflight_file(output, src_opt, &guard) {
+        if refusal == OverwriteRefusal::OverwriteNotAllowed {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "export destination exists").into());
         }
         return Err(crate::Error::OverwriteRefused(refusal));
@@ -745,7 +745,7 @@ pub fn export_image_with_cancel(
     let _timing = grainy_core::timing::Span::new("export.write");
     write_export_bytes(output, src_opt, &bytes, &guard, cancel).map_err(|err| match err {
         ExportWriteError::Cancelled => crate::Error::Cancelled,
-        ExportWriteError::Refused(OverwriteRefusal::OverwriteNotAllowed) if !guard.allow_replace => {
+        ExportWriteError::Refused(OverwriteRefusal::OverwriteNotAllowed) => {
             std::io::Error::new(std::io::ErrorKind::AlreadyExists, "export destination exists").into()
         }
         ExportWriteError::Refused(refusal) => crate::Error::OverwriteRefused(refusal),
