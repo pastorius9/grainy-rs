@@ -105,7 +105,13 @@ def bundle_files() -> list[str]:
 
 
 def readme_text(version: str) -> str:
-    return README.read_text(encoding='utf-8').replace('{version}', version).replace('\r\n', '\n')
+    ad_hoc = (os.environ.get('GRAINY_SIGN_IDENTITY') or '-') == '-'
+    return README.read_text(encoding='utf-8').format(
+        version=version,
+        signature='ad hoc' if ad_hoc else 'with a self-signed certificate',
+        permissions=('macOS may ask for folder and disk permissions again after an update.' if ad_hoc else
+                     'Updates keep the same signature, so macOS keeps the permissions it gave the app.'),
+    )
 
 
 def check_repository_inputs(version: str) -> list[str]:

@@ -9,11 +9,10 @@ Install and first start
 -----------------------
 Open the disk image and drag "Grainy RS" to the Applications folder.
 
-The app is signed with a self-signed certificate and is not notarized by Apple, so macOS asks once:
+The app is signed {signature} and is not notarized by Apple. To open it for the first time:
   - Right-click (or Control-click) "Grainy RS" in the Applications folder, choose Open, then Open again; or
   - try to open it, then go to System Settings > Privacy & Security and press "Open Anyway".
-After that it starts normally. Updates keep the same signature, so macOS keeps the permissions it gave the app
-(folders, external disks).
+{permissions}
 
 The command-line program is inside the app:
     "/Applications/Grainy RS.app/Contents/MacOS/grainy-cli" render photo.jpg -o out.jpg --settings settings.json

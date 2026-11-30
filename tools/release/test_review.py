@@ -124,6 +124,15 @@ class PublicationTests(unittest.TestCase):
         self.assertIn('target-feature=+crt-static', flags)
         self.assertIn(f'--remap-path-prefix={layout.REPO}=/build/grainy', flags)
 
+    def test_macos_readme_matches_codesign_identity(self):
+        from unittest.mock import patch
+        for identity in ('', '-', 'release certificate'):
+            with patch.dict('os.environ', GRAINY_SIGN_IDENTITY=identity):
+                readme = make_macos.readme_text('1.0.0')
+                self.assertIn('not notarized', readme)
+                self.assertIn('ad hoc' if identity in ('', '-') else 'self-signed', readme)
+                self.assertEqual('Updates keep the same signature' in readme, identity == 'release certificate')
+
     def test_hdiutil_retries_only_resource_busy_with_growing_delay(self):
         with TemporaryDirectory() as tmp:
             stage = Path(tmp) / 'stage'
