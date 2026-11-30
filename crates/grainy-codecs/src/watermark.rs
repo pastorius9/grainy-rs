@@ -287,9 +287,11 @@ fn apply_text_watermark(
     let mut px_h = ((f64::from(wm.size) / 100.0) * short_edge).max(8.0) as f32;
     let (mut box_w, mut box_h, mut widths, mut ascent, mut line_h) =
         measure_lines(&lines, px_h, &primary, secondary.as_ref(), cjk);
-    let fit = (max_w / box_w).min(max_h / box_h).min(1.0);
+    let pad_x = if max_w >= 3.0 { 1 } else { 0 };
+    let pad_y = if max_h >= 3.0 { 1 } else { 0 };
+    let fit = ((max_w - (2 * pad_x) as f32) / box_w).min((max_h - (2 * pad_y) as f32) / box_h).min(1.0);
     if fit < 1.0 {
-        px_h = (px_h * fit).max(4.0);
+        px_h *= fit;
         let measured = measure_lines(&lines, px_h, &primary, secondary.as_ref(), cjk);
         box_w = measured.0;
         box_h = measured.1;
@@ -298,8 +300,8 @@ fn apply_text_watermark(
         line_h = measured.4;
     }
 
-    let mask_w = ((box_w.ceil() as usize) + 2).clamp(1, w);
-    let mask_h = ((box_h.ceil() as usize) + 2).clamp(1, h);
+    let mask_w = ((box_w.ceil() as usize) + 2 * pad_x).clamp(1, max_w as usize);
+    let mask_h = ((box_h.ceil() as usize) + 2 * pad_y).clamp(1, max_h as usize);
     let mut coverage = vec![0.0_f32; mask_w * mask_h];
 
     let align = match wm.anchor {
@@ -309,8 +311,8 @@ fn apply_text_watermark(
     };
 
     for (line_idx, (line, &lw)) in lines.iter().zip(&widths).enumerate() {
-        let mut pen = 1.0 + (box_w - lw) * align;
-        let baseline = 1.0 + ascent + line_idx as f32 * line_h;
+        let mut pen = pad_x as f32 + (box_w - lw) * align;
+        let baseline = pad_y as f32 + ascent + line_idx as f32 * line_h;
         let mut prev: Option<(&FontRef<'static>, GlyphId)> = None;
         for ch in line.chars() {
             let (font, id) = pick_font(ch, &primary, secondary.as_ref(), cjk);

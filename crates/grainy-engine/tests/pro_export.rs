@@ -578,6 +578,30 @@ fn overwrite_policy_replaces_earlier_export_but_always_protects_source() {
 }
 
 #[test]
+fn text_watermark_fits_the_last_glyph_on_a_small_photo() {
+    let dir = tempdir().unwrap();
+    let black = Image::zeros((32, 64, 3));
+    let render = |last: char| {
+        let out = dir.path().join(format!("{last}.png"));
+        let opts = ExportOptions {
+            format: ExportFormat::Png16,
+            watermark: Watermark {
+                kind: WatermarkKind::Text,
+                font: WatermarkFont::Mono,
+                text: format!("{}{last}", "I".repeat(100)),
+                opacity: 100.0,
+                inset: 0.0,
+                ..Watermark::default()
+            },
+            ..ExportOptions::default()
+        };
+        export_image(&black, "", &out, &opts, &Cms::for_loading()).unwrap();
+        grainy_codecs::decode_bitmap(&out, &LoadOptions::default()).unwrap().samples
+    };
+    assert_ne!(render('I'), render('W'));
+}
+
+#[test]
 fn translucent_watermark_blends_in_linear_light_in_each_output_space() {
     let dir = tempdir().unwrap();
     let mark = dir.path().join("half.png");
