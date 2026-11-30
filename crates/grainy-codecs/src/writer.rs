@@ -236,7 +236,7 @@ fn encode_jpeg_with_options(
     exif: Option<&[u8]>,
     xmp: Option<&[u8]>,
     options: &ExportOptions,
-    cancel: Option<&AtomicBool>,
+    mut cancelled: impl FnMut() -> bool,
 ) -> Result<Vec<u8>> {
     const NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
     let need_meta_wrap = xmp.is_some() || options.keep_metadata;
@@ -274,12 +274,12 @@ fn encode_jpeg_with_options(
             // Quantization and Huffman coding can make a higher quality *smaller*.
             // A failed trial counts into a scratch buffer and stops once it exceeds the budget.
             for quality in (min_quality..=100).rev() {
-                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                if cancelled() {
                     return Err(crate::Error::Cancelled);
                 }
                 trial.quality = quality as i32;
                 if grainy_jpeg_sys::fits(&pixels, &trial, budget).map_err(codec)? {
-                    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    if cancelled() {
                         return Err(crate::Error::Cancelled);
                     }
                     best = Some(grainy_jpeg_sys::encode(&pixels, &trial).map_err(codec)?);
@@ -707,7 +707,7 @@ pub fn export_image_with_cancel(
                 exif.as_deref(),
                 xmp.as_deref(),
                 options,
-                cancel,
+                || cancel.is_some_and(|c| c.load(Ordering::SeqCst)),
             )?
         }
         ExportFormat::Tiff8 => {
@@ -759,13 +759,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancellation_after_a_size_trial_aborts_the_current_jpeg() {
+        let options = ExportOptions { max_file_size_kb: Some(8192), keep_metadata: false, ..ExportOptions::default() };
+        let mut checks = 0;
+        // Exercise the 100 MP handoff case with real encoder trials without relying on thread scheduling.
+        let pixels = (0..100_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8).collect();
+        let result = encode_jpeg_with_options(pixels, 10000, 10000, true, &[], None, None, &options, || {
+            checks += 1;
+            checks == 2
+        });
+        assert!(matches!(result, Err(crate::Error::Cancelled)));
+        assert_eq!(checks, 2);
+    }
+
+    #[test]
     fn jpeg_limit_keeps_the_highest_fitting_quality_across_size_reversals() {
         let pixels: Vec<u8> = (0..8 * 8 * 3).map(|i| ((i / 3 % 2) * 7) as u8).collect();
         let xmp = vec![b' '; 1024 - 634 - 33];
         let options = ExportOptions { max_file_size_kb: Some(1), keep_metadata: false, ..ExportOptions::default() };
-        let limited = encode_jpeg_with_options(pixels.clone(), 8, 8, false, &[], None, Some(&xmp), &options).unwrap();
+        let limited =
+            encode_jpeg_with_options(pixels.clone(), 8, 8, false, &[], None, Some(&xmp), &options, || false).unwrap();
         let plain = ExportOptions { quality: 91.0, max_file_size_kb: None, ..options };
-        let best = encode_jpeg_with_options(pixels, 8, 8, false, &[], None, Some(&xmp), &plain).unwrap();
+        let best = encode_jpeg_with_options(pixels, 8, 8, false, &[], None, Some(&xmp), &plain, || false).unwrap();
         assert_eq!(best.len(), 1024);
         assert_eq!(limited, best);
     }
