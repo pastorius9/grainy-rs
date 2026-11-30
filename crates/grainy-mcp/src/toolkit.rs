@@ -54,6 +54,15 @@ impl From<grainy_catalog::Error> for ToolError {
     }
 }
 
+fn overlay_fields(mut base: Value, patch: &Value) -> Value {
+    if let (Some(fields), Some(overrides)) = (base.as_object_mut(), patch.as_object()) {
+        fields.extend(overrides.clone());
+        base
+    } else {
+        patch.clone()
+    }
+}
+
 fn service_error(text: impl Into<String>) -> ToolError {
     ToolError::Service(text.into())
 }
@@ -1182,14 +1191,6 @@ impl GrainyTools {
         if let Some(ct) = a.get("custom_text").and_then(Value::as_str) {
             validate_custom_text(ct).map_err(service_error)?;
         }
-        let parsed_sharpen = match a.get("output_sharpen") {
-            Some(v) => Some(OutputSharpen::from_json(v).map_err(service_error)?),
-            None => None,
-        };
-        let parsed_watermark = match a.get("watermark") {
-            Some(v) => Some(Watermark::from_json(v).map_err(service_error)?),
-            None => None,
-        };
         let parsed_tiff_comp = match a.get("tiff_compression").and_then(Value::as_str) {
             Some(s) => Some(
                 TiffCompression::parse(s).ok_or_else(|| service_error("tiff_compression must be none, lzw or zip"))?,
@@ -1324,11 +1325,13 @@ impl GrainyTools {
             if let Some(kb) = a.get("max_file_size_kb").and_then(Value::as_u64) {
                 spec.max_file_size_kb = Some(kb as u32);
             }
-            if let Some(sh) = parsed_sharpen {
-                spec.output_sharpen = sh;
+            if let Some(patch) = a.get("output_sharpen") {
+                let settings = overlay_fields(spec.output_sharpen.to_json(), patch);
+                spec.output_sharpen = OutputSharpen::from_json(&settings).map_err(service_error)?;
             }
-            if let Some(ref wm) = parsed_watermark {
-                spec.watermark = wm.clone();
+            if let Some(patch) = a.get("watermark") {
+                let settings = overlay_fields(spec.watermark.to_json(), patch);
+                spec.watermark = Watermark::from_json(&settings).map_err(service_error)?;
             }
             if let Some(ct) = a.get("custom_text").and_then(Value::as_str) {
                 spec.custom_text = ct.to_owned();
