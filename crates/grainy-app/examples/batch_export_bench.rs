@@ -315,6 +315,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             grayscale: true,
             dither: cfg.dither,
             naming: "{stem}_grainy".into(),
+            ..ExportOptions::default()
         };
         opts.set_format(format_idx);
         let service_opts = opts.service();

@@ -23,6 +23,8 @@ pub enum Purpose {
     ImportFolder,
     /// The export dialog's folder.
     ExportFolder,
+    /// A PNG image file for the export watermark.
+    WatermarkImage,
     /// A library folder to open (파일 관리 → 라이브러리 폴더 열기).
     OpenLibrary,
 }
@@ -80,6 +82,10 @@ pub fn open(purpose: Purpose, title: String, start: Option<PathBuf>, tx: Sender<
         Purpose::ImportFolder | Purpose::ExportFolder | Purpose::OpenLibrary => {
             let answer = dialog.pick_folder();
             await_answer(answer, move |folder| send(folder.map(path_of).into_iter().collect()));
+        }
+        Purpose::WatermarkImage => {
+            let answer = dialog.add_filter("PNG", &["png"]).pick_file();
+            await_answer(answer, move |file| send(file.map(path_of).into_iter().collect()));
         }
     }
 }

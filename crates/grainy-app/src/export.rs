@@ -4,19 +4,26 @@
 //! and the export run (a background job of the window): `photo_service.export_records` through `grainy_service`
 //! with `grainy_engine::files::export_photo` for the files and `quick_export.copy_original` for "원본 + 설정".
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
 
 use grainy_codecs::SizeLimit;
+use grainy_core::export::{
+    validate_custom_text, validate_naming_template, validate_subfolder, CollisionPolicy, ExportSpec, OutputSharpen,
+    TiffCompression, Watermark, WatermarkKind, MAX_PAPER_PPI, MAX_SEQUENCE_START, MAX_SIZE_LIMIT_KB, MIN_PAPER_PPI,
+    MIN_SIZE_LIMIT_KB,
+};
 use grainy_core::Settings;
 use grainy_engine::files::{export_photo, parse_format, ExportRequest};
 use grainy_library::pyformat::{self, Arg};
-use grainy_service::export::{ExportJob, Exporter, Longest};
+use grainy_service::export::{original_path_key, ExportJob, Exporter, Longest};
 use grainy_service::Failure;
 use serde_json::{json, Map, Value};
 
 use crate::render::Waker;
+use crate::text::tr;
 
 /// Stable format indices; append new formats so existing selections keep their meaning.
 /// "Original" copies the source and writes a Grainy XMP.
@@ -72,6 +79,24 @@ pub struct ExportOptions {
     pub grayscale: bool,
     pub dither: bool,
     pub naming: String,
+    /// Lossless TIFF compression for 8-bit and 16-bit TIFF files.
+    pub tiff_compression: TiffCompression,
+    /// Optional maximum JPEG file size in KB (1 KB = 1024 bytes).
+    pub max_file_size_kb: Option<u32>,
+    /// Post-resize output sharpening (off by default).
+    pub output_sharpen: OutputSharpen,
+    /// Colour-managed text or PNG-with-alpha watermark (off by default).
+    pub watermark: Watermark,
+    /// Custom text for the `{custom}` naming token.
+    pub custom_text: String,
+    /// Starting sequence number for `{n}` / `{n:0Nd}`.
+    pub sequence_start: u32,
+    /// Collision behaviour for existing non-original files (`Rename` by default).
+    pub collision: CollisionPolicy,
+    /// Optional single subfolder inside `folder`.
+    pub subfolder: String,
+    /// Active preset name used for `{export_preset}` token expansion.
+    pub export_preset_name: String,
 }
 
 impl Default for ExportOptions {
@@ -88,6 +113,15 @@ impl Default for ExportOptions {
             grayscale: true,
             dither: true,
             naming: NAMING.to_owned(),
+            tiff_compression: TiffCompression::None,
+            max_file_size_kb: None,
+            output_sharpen: OutputSharpen::default(),
+            watermark: Watermark::default(),
+            custom_text: String::new(),
+            sequence_start: 1,
+            collision: CollisionPolicy::Rename,
+            subfolder: String::new(),
+            export_preset_name: String::new(),
         }
     }
 }
@@ -101,6 +135,10 @@ pub struct Fields {
     pub keep_metadata: bool,
     pub grayscale: bool,
     pub dither: bool,
+    pub tiff_compression: bool,
+    pub max_file_size_kb: bool,
+    pub output_sharpen: bool,
+    pub watermark: bool,
 }
 
 /// The naming check of the dialog and of `quick_export.previous`: the name for `stem='photo', n=1` is not empty,
@@ -164,6 +202,10 @@ impl ExportOptions {
             keep_metadata: f != "Original",
             grayscale: matches!(f, "JPEG" | "PNG" | "TIFF 8-bit" | "TIFF 16-bit"),
             dither: matches!(f, "JPEG" | "AVIF" | "PNG" | "TIFF 8-bit") || (f == "JPEG XL" && self.jxl_8bit),
+            tiff_compression: matches!(f, "TIFF 8-bit" | "TIFF 16-bit"),
+            max_file_size_kb: f == "JPEG",
+            output_sharpen: f != "Original",
+            watermark: f != "Original",
         }
     }
 
@@ -181,6 +223,71 @@ impl ExportOptions {
         } else {
             self.quality = self.quality.max(40);
         }
+        if self.format_name() != "JPEG" {
+            self.max_file_size_kb = None;
+        }
+        if !matches!(self.format_name(), "TIFF 8-bit" | "TIFF 16-bit") {
+            self.tiff_compression = TiffCompression::None;
+        }
+    }
+
+    /// Convert to the shared [`ExportSpec`] used by presets, CLI and MCP.
+    pub fn to_spec(&self) -> ExportSpec {
+        let f = self.format_name();
+        ExportSpec {
+            format: f.to_owned(),
+            quality: self.quality,
+            jxl_lossless: f == "JPEG XL" && self.jxl_lossless,
+            jxl_8bit: f == "JPEG XL" && self.jxl_8bit,
+            longest: self.longest,
+            color_space: COLOR_SPACES[self.color_space.min(3)].to_owned(),
+            keep_metadata: self.keep_metadata,
+            naming: self.naming.clone(),
+            grayscale: self.grayscale,
+            dither: self.dither,
+            tiff_compression: if matches!(f, "TIFF 8-bit" | "TIFF 16-bit") {
+                self.tiff_compression
+            } else {
+                TiffCompression::None
+            },
+            max_file_size_kb: if f == "JPEG" { self.max_file_size_kb } else { None },
+            output_sharpen: if f == "Original" { OutputSharpen::default() } else { self.output_sharpen },
+            watermark: if f == "Original" { Watermark::default() } else { self.watermark.clone() },
+            custom_text: self.custom_text.clone(),
+            sequence_start: self.sequence_start.max(1),
+            collision: self.collision,
+            subfolder: self.subfolder.clone(),
+        }
+    }
+
+    /// Build dialog options from a shared [`ExportSpec`], keeping the given destination folder.
+    pub fn from_spec(spec: &ExportSpec, folder: String, export_preset_name: String) -> Self {
+        let format = FORMATS.iter().position(|f| *f == spec.format).unwrap_or(0);
+        let color_space = COLOR_SPACES.iter().position(|c| *c == spec.color_space).unwrap_or(0);
+        let mut opts = Self {
+            folder,
+            format,
+            quality: spec.quality,
+            jxl_lossless: spec.format == "JPEG XL" && spec.jxl_lossless,
+            jxl_8bit: spec.format == "JPEG XL" && spec.jxl_8bit,
+            longest: spec.longest,
+            color_space,
+            keep_metadata: spec.keep_metadata,
+            grayscale: spec.grayscale,
+            dither: spec.dither,
+            naming: spec.naming.clone(),
+            tiff_compression: spec.tiff_compression,
+            max_file_size_kb: spec.max_file_size_kb,
+            output_sharpen: spec.output_sharpen,
+            watermark: spec.watermark.clone(),
+            custom_text: spec.custom_text.clone(),
+            sequence_start: spec.sequence_start.max(1),
+            collision: spec.collision,
+            subfolder: spec.subfolder.clone(),
+            export_preset_name,
+        };
+        opts.set_format(opts.format);
+        opts
     }
 
     /// Port of `ExportDialog.validate`: the Korean source of the message when the values cannot be used.
@@ -194,23 +301,69 @@ impl ExportOptions {
         Ok(())
     }
 
-    /// The values `start_export` keeps as the "previous export" (`options` of `start_export`, in its order).
-    pub fn saved(&self) -> Map<String, Value> {
-        let mut map = Map::new();
-        map.insert("folder".into(), self.folder.clone().into());
-        map.insert("format".into(), self.format_name().into());
-        map.insert("quality".into(), self.quality.into());
-        if self.format_name() == "JPEG XL" {
-            map.insert("jxl_lossless".into(), self.jxl_lossless.into());
-            map.insert("jxl_8bit".into(), self.jxl_8bit.into());
+    /// Full dialog validation covering extended tokens, custom text, subfolder, size limit,
+    /// output sharpening and watermark settings, returning a localized message on error.
+    pub fn validate_dialog(&self) -> Result<(), String> {
+        if self.folder.trim().is_empty() || !Path::new(&self.folder).is_dir() {
+            return Err(tr("저장할 폴더를 선택해 주세요."));
         }
-        map.insert("longest".into(), self.longest.into());
-        map.insert("color_space".into(), COLOR_SPACES[self.color_space.min(3)].into());
-        map.insert("keep_metadata".into(), self.keep_metadata.into());
-        map.insert("naming".into(), self.naming.clone().into());
-        map.insert("grayscale".into(), self.grayscale.into());
-        map.insert("dither".into(), self.dither.into());
-        map
+        if validate_naming_template(&self.naming).is_err() {
+            return Err(tr("파일 이름 규칙이 올바르지 않습니다. 허용된 토큰과 유효한 파일 이름 문자만 사용하세요."));
+        }
+        if validate_custom_text(&self.custom_text).is_err() {
+            return Err(tr("사용자 텍스트에 사용할 수 없는 파일 이름 문자가 포함되어 있습니다."));
+        }
+        if validate_subfolder(&self.subfolder).is_err() {
+            return Err(tr("하위 폴더는 경로 구분자 없는 한 단계 폴더 이름만 입력할 수 있습니다."));
+        }
+        if !(1..=MAX_SEQUENCE_START).contains(&self.sequence_start) {
+            return Err(tr("시작 번호는 1에서 999999 사이여야 합니다."));
+        }
+        if let Some(kb) = self.max_file_size_kb {
+            if self.format_name() == "JPEG" && !(MIN_SIZE_LIMIT_KB..=MAX_SIZE_LIMIT_KB).contains(&kb) {
+                return Err(tr("JPEG 파일 크기 제한은 1~1000000 KB 사이여야 합니다."));
+            }
+        }
+        if self.format_name() != "Original" {
+            if self.output_sharpen.is_enabled()
+                && !(MIN_PAPER_PPI..=MAX_PAPER_PPI).contains(&self.output_sharpen.resolution_ppi)
+            {
+                return Err(tr("인쇄 해상도는 72~1200 PPI 사이여야 합니다."));
+            }
+            if self.watermark.is_enabled() {
+                if self.watermark.validate().is_err() {
+                    return Err(match self.watermark.kind {
+                        WatermarkKind::Text => tr("워터마크 텍스트와 크기·불투명도 값을 확인해 주세요."),
+                        WatermarkKind::Image => tr("워터마크 PNG 파일을 선택하고 크기·불투명도 값을 확인해 주세요."),
+                        WatermarkKind::None => tr("워터마크 설정이 올바르지 않습니다."),
+                    });
+                }
+                if self.watermark.kind == WatermarkKind::Image {
+                    let p = Path::new(self.watermark.image_path.trim());
+                    if !p.is_file() {
+                        return Err(tr("선택한 워터마크 PNG 파일을 찾을 수 없습니다."));
+                    }
+                    let ok_sig = std::fs::File::open(p)
+                        .and_then(|mut f| {
+                            use std::io::Read;
+                            let mut buf = [0u8; 8];
+                            f.read_exact(&mut buf)?;
+                            Ok(buf == *b"\x89PNG\r\n\x1a\n")
+                        })
+                        .unwrap_or(false);
+                    if !ok_sig {
+                        return Err(tr("워터마크 이미지는 올바른 PNG 파일이어야 합니다."));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The values `start_export` keeps as the "previous export" (`options` of `start_export`, in its order).
+    /// New optional keys are omitted when off/default so legacy golden expectations stay identical.
+    pub fn saved(&self) -> Map<String, Value> {
+        self.to_spec().to_json_map(Some(&self.folder))
     }
 
     /// The dialog's values for a saved export (`quick_export.previous`'s result, or a preset with a folder).
@@ -219,6 +372,30 @@ impl ExportOptions {
         let flag = |key: &str| saved.get(key).and_then(Value::as_bool).unwrap_or(true);
         let format = text("format");
         let space = text("color_space");
+        let tiff_compression = saved
+            .get("tiff_compression")
+            .and_then(Value::as_str)
+            .and_then(TiffCompression::parse)
+            .unwrap_or(TiffCompression::None);
+        let max_file_size_kb = saved
+            .get("max_file_size_kb")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&kb| (MIN_SIZE_LIMIT_KB..=MAX_SIZE_LIMIT_KB).contains(&kb));
+        let output_sharpen =
+            saved.get("output_sharpen").and_then(|v| OutputSharpen::from_json(v).ok()).unwrap_or_default();
+        let watermark = saved.get("watermark").and_then(|v| Watermark::from_json(v).ok()).unwrap_or_default();
+        let collision = saved
+            .get("collision")
+            .and_then(Value::as_str)
+            .and_then(CollisionPolicy::parse)
+            .unwrap_or(CollisionPolicy::Rename);
+        let sequence_start = saved
+            .get("sequence_start")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| (1..=MAX_SEQUENCE_START).contains(&n))
+            .unwrap_or(1);
         Self {
             folder: text("folder"),
             // Presets from lossless-only releases continue to produce lossless 16-bit files.
@@ -232,41 +409,38 @@ impl ExportOptions {
             grayscale: flag("grayscale"),
             dither: flag("dither"),
             naming: text("naming"),
+            tiff_compression,
+            max_file_size_kb,
+            output_sharpen,
+            watermark,
+            custom_text: text("custom_text"),
+            sequence_start,
+            collision,
+            subfolder: text("subfolder"),
+            export_preset_name: String::new(),
         }
     }
 
     /// The options of `photo_service.export_records` (the values go through as the oracle passes them).
     pub fn service(&self) -> grainy_service::export::ExportOptions {
-        grainy_service::export::ExportOptions {
-            format: self.format_name().to_owned(),
-            quality: i64::from(self.quality),
-            jxl_lossless: self.jxl_lossless,
-            jxl_8bit: self.jxl_8bit,
-            longest: Longest::Side(i64::from(self.longest)),
-            color_space: COLOR_SPACES[self.color_space.min(3)].to_owned(),
-            keep_metadata: self.keep_metadata,
-            naming: self.naming.clone(),
-            grayscale: self.grayscale,
-            dither: self.dither,
-        }
+        self.service_with_protected(HashSet::new())
+    }
+
+    /// Like [`ExportOptions::service`] with the set of protected original photo path keys.
+    pub fn service_with_protected(
+        &self,
+        protected_originals: HashSet<String>,
+    ) -> grainy_service::export::ExportOptions {
+        let spec = self.to_spec();
+        grainy_service::export::ExportOptions::from_spec(&spec, &self.export_preset_name, protected_originals)
     }
 
     /// The engine's request for these values (a plain photo without catalogue metadata).
     pub fn request(&self) -> Result<ExportRequest, String> {
-        let format =
-            parse_format(self.format_name()).ok_or_else(|| format!("unknown format {}", self.format_name()))?;
-        Ok(ExportRequest {
-            format,
-            quality: f64::from(self.quality.clamp(if self.format_name() == "JPEG XL" { 0 } else { 40 }, 100)),
-            jxl_lossless: self.jxl_lossless,
-            jxl_8bit: self.jxl_8bit,
-            longest: (self.longest > 0).then_some(SizeLimit::Longest(self.longest as usize)),
-            color_space: COLOR_SPACES[self.color_space.min(3)].to_owned(),
-            keep_metadata: self.keep_metadata,
-            grayscale: self.grayscale,
-            dither: self.dither,
-            ..ExportRequest::default()
-        })
+        let spec = self.to_spec();
+        let mut req = ExportRequest::from_spec(&spec, Map::new(), String::new()).map_err(|e| e.to_string())?;
+        req.quality = f64::from(self.quality.clamp(if self.format_name() == "JPEG XL" { 0 } else { 40 }, 100));
+        Ok(req)
     }
 }
 
@@ -505,6 +679,11 @@ impl Exporter for AppExporter {
             dither: options.dither,
             jxl_lossless: options.jxl_lossless,
             jxl_8bit: options.jxl_8bit,
+            tiff_compression: options.tiff_compression,
+            max_file_size_kb: options.max_file_size_kb,
+            output_sharpen: options.output_sharpen,
+            watermark: options.watermark.clone(),
+            overwrite: job.overwrite,
         };
         let path = get("path");
         let settings = get("settings").as_object().cloned().unwrap_or_default();
@@ -514,12 +693,21 @@ impl Exporter for AppExporter {
     }
 
     fn copy_original(&self, record: &Value, destination: &Path) -> Result<Value, Failure> {
+        self.copy_original_with_overwrite(record, destination, false)
+    }
+
+    fn copy_original_with_overwrite(
+        &self,
+        record: &Value,
+        destination: &Path,
+        overwrite: bool,
+    ) -> Result<Value, Failure> {
         // The sidecar writes the settings as they are given: in the oracle's key order, as `normalized()` has them.
         let mut record = record.clone();
         if let Some(settings) = record.get("settings").and_then(Value::as_object) {
             record["settings"] = Value::Object(python_order(settings));
         }
-        let (w, h) = grainy_library::quick_export::copy_original(&record, destination)
+        let (w, h) = grainy_library::quick_export::copy_original_with_overwrite(&record, destination, overwrite)
             .map_err(|e| Failure::new("OSError", e.to_string()))?;
         Ok(json!([w, h]))
     }
@@ -555,34 +743,98 @@ impl Outcome {
     }
 }
 
+/// Collect canonical platform path keys for every original photo in `catalog`.
+pub fn protected_originals_of(catalog: &grainy_catalog::Catalog) -> HashSet<String> {
+    let mut set = HashSet::new();
+    if let Ok(rows) = catalog.rows("SELECT path FROM photos WHERE virtual_source IS NULL", []) {
+        for row in rows {
+            if let Some(p) = row.get("path").and_then(Value::as_str) {
+                set.insert(original_path_key(Path::new(p)));
+            }
+        }
+    }
+    set
+}
+
+fn target_folder_of(options: &ExportOptions) -> Result<PathBuf, String> {
+    let base = PathBuf::from(&options.folder);
+    crate::paths::writable(&base).map_err(|e| e.to_string())?;
+    let sub = options.subfolder.trim();
+    if sub.is_empty() {
+        return Ok(base);
+    }
+    validate_subfolder(sub)?;
+    let child = base.join(sub);
+    crate::paths::writable(&child).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&child).map_err(|e| e.to_string())?;
+    Ok(child)
+}
+
 /// Port of `photo_service.export_records` for the dialog's values: `progress(done, total)` after each photo; a
-/// cancel skips the photos not started. An existing file is never overwritten (names are planned around the
-/// files in the folder and the writers create files exclusively).
+/// cancel skips the photos not started. An existing file is never overwritten unless explicitly requested
+/// (`CollisionPolicy::Overwrite`), and original photos are never overwritten under any policy.
 pub fn run_records(
     records: &[Value],
     options: &ExportOptions,
     progress: &(dyn Fn(usize, usize) + Sync),
     cancel: &AtomicBool,
 ) -> Result<Outcome, String> {
-    run_records_with_gpu(records, options, progress, cancel, true)
+    run_records_with_protected(records, options, HashSet::new(), progress, cancel, true)
 }
 
-pub(crate) fn run_records_with_gpu(
+pub fn run_records_with_protected(
     records: &[Value],
     options: &ExportOptions,
+    protected_originals: HashSet<String>,
     progress: &(dyn Fn(usize, usize) + Sync),
     cancel: &AtomicBool,
     enabled: bool,
 ) -> Result<Outcome, String> {
-    crate::paths::writable(Path::new(&options.folder)).map_err(|e| e.to_string())?;
+    let folder = target_folder_of(options)?;
     let total = records.len();
     let workers = grainy_library::quick_export::rs_export_concurrency_here(records).map_err(|e| e.to_string())?;
     let report = |done: usize| progress(done, total);
     let exporter = AppExporter::with_gpu(enabled);
     let result = grainy_service::export::export_records(
         records,
-        Path::new(&options.folder),
-        &options.service(),
+        &folder,
+        &options.service_with_protected(protected_originals),
+        Some(cancel),
+        Some(&report),
+        &exporter,
+        false,
+        workers,
+    )
+    .map_err(|e| e.to_string())?;
+    let list = |key: &str| result[key].as_array().cloned().unwrap_or_default();
+    Ok(Outcome {
+        outputs: list("outputs"),
+        failures: list("failures").iter().filter_map(|f| f.as_str().map(str::to_owned)).collect(),
+        skipped: result["skipped"].as_u64().unwrap_or(0) as usize,
+    })
+}
+
+/// Export `records` across multiple [`ExportOptions`] batches (multi-preset export) in a single run.
+pub fn run_batches_with_protected(
+    records: &[Value],
+    option_batches: &[ExportOptions],
+    protected_originals: HashSet<String>,
+    progress: &(dyn Fn(usize, usize) + Sync),
+    cancel: &AtomicBool,
+    enabled: bool,
+) -> Result<Outcome, String> {
+    let mut batches = Vec::with_capacity(option_batches.len());
+    for opts in option_batches {
+        let folder = target_folder_of(opts)?;
+        batches.push((folder, opts.service_with_protected(protected_originals.clone())));
+    }
+    let total = records.len() * batches.len();
+    let workers = grainy_library::quick_export::rs_export_concurrency_here(records).map_err(|e| e.to_string())?;
+    let report = |done: usize| progress(done, total);
+    let exporter = AppExporter::with_gpu(enabled);
+    let result = grainy_service::export::export_batches(
+        records,
+        &batches,
         Some(cancel),
         Some(&report),
         &exporter,

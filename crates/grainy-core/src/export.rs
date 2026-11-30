@@ -1134,7 +1134,9 @@ pub fn rename_user_preset(
     let clean_new = validate_preset_name(new_name)?;
     let old_key = preset_key(old_name);
     let new_key = preset_key(&clean_new);
-    let Some(index) = presets.iter().position(|p| !p.builtin && preset_key(&p.name) == old_key) else {
+    let Some(index) =
+        presets.iter().position(|p| !p.builtin && (preset_key(&p.name) == old_key || preset_key(&p.id) == old_key))
+    else {
         return Err(format!("user preset {old_name:?} not found"));
     };
     if presets.iter().enumerate().any(|(i, p)| i != index && !p.builtin && preset_key(&p.name) == new_key) {
@@ -1145,10 +1147,12 @@ pub fn rename_user_preset(
     Ok(presets[index].clone())
 }
 
-/// Delete a user preset by name. Only removes the preset definition; never touches exported files.
+/// Delete a user preset by name or ID. Only removes the preset definition; never touches exported files.
 pub fn delete_user_preset(presets: &mut Vec<ExportPreset>, name: &str) -> Result<(), String> {
     let key = preset_key(name);
-    let Some(index) = presets.iter().position(|p| !p.builtin && preset_key(&p.name) == key) else {
+    let Some(index) =
+        presets.iter().position(|p| !p.builtin && (preset_key(&p.name) == key || preset_key(&p.id) == key))
+    else {
         return Err(format!("user preset {name:?} not found"));
     };
     presets.remove(index);
