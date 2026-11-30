@@ -4,7 +4,7 @@ The notes Grainy RS shows the first time it opens after an update (Korean: ko.md
 
 ## 0.6.0 — Faster RAW export and photo selection
 
-- **Exporting ten RAWs to JPEG took 14.2 seconds, down from 51.1 seconds in 0.5.4.** That is about 3.6× faster. In an earlier test, Grainy RS was 4.8× faster than 0.5.4 and finished ahead of Lightroom Classic (13.0 vs 19.7 seconds).
+- **Exporting ten RAWs to JPEG took 14.2 seconds, down from 51.1 seconds in 0.5.4.** That is about 3.6× faster. Measured in the open app with the same ten RAWs freshly imported, Grainy RS took 16.4 seconds and Lightroom Classic took 19.7 seconds.
 - Importing 40 RAWs and showing their thumbnails took 13 seconds, down from 26. Auto-Advance moves to the next photo as you rate or flag a shot. Use the Filter Bar above the grid to find photos, or collect just the duplicate copies.
 - Hover over a preset to see it on your photo, then adjust its strength. Save a named snapshot from any step in your editing history.
 - Lighten or darken eight colours separately in a black-and-white conversion. Fine-tune shadow tint in RAW calibration, or import a .cube LUT or a compatible Camera Raw profile.
