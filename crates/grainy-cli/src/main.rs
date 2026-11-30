@@ -5,6 +5,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 use grainy_codecs::{ExportFormat, Metadata, SizeLimit};
 use grainy_core::export::{
@@ -13,7 +15,8 @@ use grainy_core::export::{
     WatermarkAnchor, WatermarkFont, WatermarkKind, MAX_PAPER_PPI, MAX_SEQUENCE_START, MAX_SIZE_LIMIT_KB, MIN_PAPER_PPI,
     MIN_SIZE_LIMIT_KB,
 };
-use grainy_engine::files::{export_photo, parse_format, photo_info, ExportRequest};
+use grainy_engine::files::{export_photo, export_photo_with_cancel, parse_format, photo_info, ExportRequest};
+use grainy_platform::export_safety::{resolve_safe_subfolder, OverwriteGuard};
 use grainy_service::export::{
     check_export_naming, export_batches, original_path_key, ExportJob, ExportOptions as ServiceExportOptions, Exporter,
     Longest,
@@ -30,7 +33,7 @@ usage:
   grainy-cli merge hdr|panorama <first> <second> [more photos] -o <new file.tif>
 
 render options:
-  -o, --output <file>         the single file to create (sources are never overwritten)
+  -o, --output <file>         the single new file to create (never overwrites existing files)
   --output-dir <dir>          export one or more photos into <dir> using naming templates / presets
   --settings <file.json>      develop settings JSON (missing keys are defaults)
   --export-settings <file>    shared ExportSpec JSON (same format as app/MCP presets)
@@ -69,8 +72,7 @@ render options:
   --custom-text <text>        value for {custom} naming token
   --sequence-start <N>        starting number for {n} / {n:0Nd} (default 1)
   --subfolder <name>          one subfolder inside --output-dir
-  --on-collision <policy>     rename | skip | overwrite (default rename; originals are never overwritten)
-  --overwrite                 shorthand for --on-collision overwrite (originals are still protected)
+  --on-collision <policy>     rename | skip (default rename; grainy-cli never overwrites existing files)
 JPEG XL defaults to lossless unless --quality is supplied.";
 
 fn main() -> ExitCode {
@@ -358,11 +360,34 @@ impl CliOverrides {
             spec.collision = col;
         }
         spec.validate(true, true)?;
+        if spec.collision == CollisionPolicy::Overwrite {
+            return Err(
+                "overwrite collision policy is not supported in grainy-cli (use --on-collision rename or skip)".into(),
+            );
+        }
         Ok(spec)
     }
 }
 
 struct CliExporter;
+
+fn cli_files_failure(error: &grainy_engine::files::Error) -> Failure {
+    use grainy_engine::files::Error as E;
+    match error {
+        E::Cancelled => Failure::new("Cancelled", "cancelled"),
+        E::OverwriteRefused(refusal) => Failure::new("OverwriteRefused", refusal.english_message()),
+        E::Io(e) | E::Codecs(grainy_codecs::Error::Io(e)) => Failure::io(e),
+        _ => Failure::new("ValueError", error.to_string()),
+    }
+}
+
+fn cli_library_failure(error: &grainy_library::Error) -> Failure {
+    match error {
+        grainy_library::Error::Cancelled => Failure::new("Cancelled", "cancelled"),
+        grainy_library::Error::OverwriteRefused(refusal) => Failure::new("OverwriteRefused", refusal.english_message()),
+        _ => Failure::new("OSError", error.to_string()),
+    }
+}
 
 impl Exporter for CliExporter {
     fn export_image(&self, job: &ExportJob<'_>) -> Result<Value, Failure> {
@@ -375,6 +400,7 @@ impl Exporter for CliExporter {
             }
         });
         let settings = job.record.get("settings").and_then(Value::as_object).cloned().unwrap_or_default();
+        let guard = Arc::new(OverwriteGuard::disallow(None));
         let request = ExportRequest {
             format,
             quality: options.quality as f64,
@@ -391,28 +417,28 @@ impl Exporter for CliExporter {
             max_file_size_kb: options.max_file_size_kb,
             output_sharpen: options.output_sharpen,
             watermark: options.watermark.clone(),
-            overwrite: job.overwrite,
+            overwrite_guard: Some(guard),
         };
         let path = job.record.get("path").and_then(Value::as_str).unwrap_or("");
-        let (w, h) = export_photo(path, job.destination, &settings, &request)
-            .map_err(|e| Failure::new("ValueError", e.to_string()))?;
+        let (w, h) = export_photo_with_cancel(path, job.destination, &settings, &request, job.cancel)
+            .map_err(|e| cli_files_failure(&e))?;
         Ok(json!([w, h]))
     }
 
     fn copy_original(&self, record: &Value, destination: &Path) -> Result<Value, Failure> {
-        let (w, h) = grainy_library::quick_export::copy_original(record, destination)
-            .map_err(|e| Failure::new("OSError", e.to_string()))?;
-        Ok(json!([w, h]))
+        self.copy_original_with_guard(record, destination, &OverwriteGuard::disallow(None), None)
     }
 
-    fn copy_original_with_overwrite(
+    fn copy_original_with_guard(
         &self,
         record: &Value,
         destination: &Path,
-        overwrite: bool,
+        _guard: &OverwriteGuard,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Value, Failure> {
-        let (w, h) = grainy_library::quick_export::copy_original_with_overwrite(record, destination, overwrite)
-            .map_err(|e| Failure::new("OSError", e.to_string()))?;
+        let guard = OverwriteGuard::disallow(None);
+        let (w, h) = grainy_library::quick_export::copy_original_with_guard(record, destination, &guard, cancel)
+            .map_err(|e| cli_library_failure(&e))?;
         Ok(json!([w, h]))
     }
 
@@ -595,12 +621,19 @@ fn render(args: &[String]) -> Result<(), String> {
             }
             "--on-collision" => {
                 let text = value(arg)?;
-                ov.collision = Some(
-                    CollisionPolicy::parse(&text)
-                        .ok_or_else(|| format!("--on-collision must be rename, skip or overwrite, not {text:?}"))?,
+                let parsed = CollisionPolicy::parse(&text)
+                    .ok_or_else(|| format!("--on-collision must be rename or skip, not {text:?}"))?;
+                if parsed == CollisionPolicy::Overwrite {
+                    return Err("--on-collision overwrite is not supported in grainy-cli; use rename or skip".into());
+                }
+                ov.collision = Some(parsed);
+            }
+            "--overwrite" => {
+                return Err(
+                    "--overwrite is not supported in grainy-cli; existing files are never overwritten (use --on-collision rename or skip)"
+                        .into(),
                 );
             }
-            "--overwrite" => ov.collision = Some(CollisionPolicy::Overwrite),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -667,7 +700,7 @@ fn render(args: &[String]) -> Result<(), String> {
 
         let mut batches = Vec::with_capacity(specs.len());
         for (preset_name, spec) in specs {
-            let folder = if spec.subfolder.is_empty() { root_dir.clone() } else { root_dir.join(&spec.subfolder) };
+            let folder = resolve_safe_subfolder(&root_dir, &spec.subfolder)?;
             if grainy_platform::user_paths::is_oracle_folder(&folder, &grainy_platform::Environment::current()) {
                 return Err("the Python Grainy folder is read-only".into());
             }
@@ -681,7 +714,7 @@ fn render(args: &[String]) -> Result<(), String> {
 
         let workers = grainy_library::quick_export::rs_export_concurrency_here(&records).unwrap_or(1).max(1);
         let result =
-            export_batches(&records, &batches, None, None, &CliExporter, false, workers).map_err(|e| e.to_string())?;
+            export_batches(&records, &batches, None, None, &CliExporter, true, workers).map_err(|e| e.to_string())?;
         if let Some(outputs) = result.get("outputs").and_then(Value::as_array) {
             for item in outputs {
                 let p = item["path"].as_str().unwrap_or("");
@@ -733,16 +766,18 @@ fn render(args: &[String]) -> Result<(), String> {
                 "user_metadata": Value::Object(ov.user_metadata),
                 "keywords": ov.keywords,
             });
-            let (w, h) = grainy_library::quick_export::copy_original_with_overwrite(
+            let (w, h) = grainy_library::quick_export::copy_original_with_guard(
                 &rec,
                 &output,
-                spec.collision == CollisionPolicy::Overwrite,
+                &OverwriteGuard::disallow(None),
+                None,
             )
             .map_err(|e| e.to_string())?;
             println!("{} ({w}x{h})", output.display());
             return Ok(());
         }
         let mut req = ExportRequest::from_spec(&spec, ov.user_metadata, ov.keywords).map_err(|e| e.to_string())?;
+        req.overwrite_guard = Some(Arc::new(OverwriteGuard::disallow(None)));
         if let Some((width, height)) = ov.boxed {
             req.longest = Some(SizeLimit::Box { width, height, cover: ov.cover });
         }
@@ -759,10 +794,11 @@ fn render(args: &[String]) -> Result<(), String> {
                 "user_metadata": Value::Object(ov.user_metadata),
                 "keywords": ov.keywords,
             });
-            let (w, h) = grainy_library::quick_export::copy_original_with_overwrite(
+            let (w, h) = grainy_library::quick_export::copy_original_with_guard(
                 &rec,
                 &output,
-                ov.collision == Some(CollisionPolicy::Overwrite),
+                &OverwriteGuard::disallow(None),
+                None,
             )
             .map_err(|e| e.to_string())?;
             println!("{} ({w}x{h})", output.display());
@@ -806,7 +842,7 @@ fn render(args: &[String]) -> Result<(), String> {
                 color: ov.wm_color.unwrap_or([255, 255, 255]),
                 font: ov.wm_font.unwrap_or(WatermarkFont::Sans),
             },
-            overwrite: ov.collision == Some(CollisionPolicy::Overwrite),
+            overwrite_guard: Some(Arc::new(OverwriteGuard::disallow(None))),
         };
         if req.format == ExportFormat::JpegXl && ov.quality.is_none() && ov.jxl_lossless.is_none() {
             req.jxl_lossless = true;

@@ -193,7 +193,7 @@ fn cli_multi_preset_output_dir_tiff_compression_size_limit_failure_and_original_
     assert!(!fail.status.success());
     assert!(!tiny.exists(), "must not leave an oversized file behind");
 
-    // 3. --overwrite MUST still refuse overwriting the source original.
+    // 3. Overwrite is disabled in grainy-cli and existing files / sources are never overwritten.
     let ow = cli()
         .arg("render")
         .arg(&src)
@@ -201,6 +201,10 @@ fn cli_multi_preset_output_dir_tiff_compression_size_limit_failure_and_original_
         .output()
         .unwrap();
     assert!(!ow.status.success());
+    assert_eq!(std::fs::read(&src).unwrap(), original_bytes);
+    let direct_src =
+        cli().arg("render").arg(&src).args(["-o", src.to_str().unwrap(), "--format", "PNG"]).output().unwrap();
+    assert!(!direct_src.status.success());
     assert_eq!(std::fs::read(&src).unwrap(), original_bytes);
 
     // 4. TIFF compression via CLI (LZW vs None).
