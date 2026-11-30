@@ -94,17 +94,14 @@ fn system_cjk_fallback() -> Option<&'static FontVec> {
 }
 
 /// Convert a single sRGB 8-bit colour into the target export colour space (SDR ICC or HDR linear).
-fn convert_text_color(rgb: [u8; 3], target_profile: &str, hdr: bool, cms: &impl ColorManager) -> Result<[f32; 3]> {
+fn convert_text_color(rgb: [u8; 3], target_profile: &str, cms: &impl ColorManager) -> Result<[f32; 3]> {
     let srgb = [f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0];
-    if !hdr && target_profile == "sRGB" {
-        return Ok(srgb);
-    }
     let src_icc = cms.profile_bytes(&Profile::Named("sRGB".into()))?;
     let dst_icc = cms.profile_bytes(&Profile::Named(target_profile.into()))?;
     let pixel = Image::from_shape_vec((1, 1, 3), srgb.to_vec()).map_err(codec)?;
     let converted = cms.convert_unconditional(&pixel, ColorModel::Rgb, &src_icc, &dst_icc)?;
     let out = [converted[[0, 0, 0]], converted[[0, 0, 1]], converted[[0, 0, 2]]];
-    Ok(if hdr { out.map(|v| v.max(0.0)) } else { out.map(|v| v.clamp(0.0, 1.0)) })
+    Ok(out.map(|v| v.max(0.0)))
 }
 
 /// Compute top-left `(x, y)` placement of a `(wm_w, wm_h)` overlay on a `(photo_w, photo_h)` image.
@@ -350,30 +347,56 @@ fn apply_text_watermark(
         }
     }
 
-    let ink = convert_text_color(wm.color, target_profile, hdr, cms)?;
-    let opacity = (wm.opacity / 100.0).clamp(0.0, 1.0);
-    let (ox, oy) = anchor_origin(w, h, mask_w, mask_h, wm.anchor, inset_px);
-    for my in 0..mask_h {
-        let py = oy + my;
-        if py >= h {
-            break;
+    let linear_name = if hdr { target_profile } else { "Linear ProPhoto" };
+    let ink = convert_text_color(wm.color, linear_name, cms)?;
+    let opacity = wm.opacity / 100.0;
+    let origin = anchor_origin(w, h, mask_w, mask_h, wm.anchor, inset_px);
+    composite(image, origin, (mask_w, mask_h), target_profile, hdr, cms, |x, y| {
+        let a = coverage[y * mask_w + x] * opacity;
+        [ink[0] * a, ink[1] * a, ink[2] * a, a]
+    })
+}
+
+/// Composite premultiplied linear-light samples. Convert only the affected rectangle,
+/// and keep the exact original samples everywhere that the watermark is transparent.
+fn composite(
+    image: &mut Image,
+    (ox, oy): (usize, usize),
+    (w, h): (usize, usize),
+    target: &str,
+    hdr: bool,
+    cms: &impl ColorManager,
+    overlay: impl Fn(usize, usize) -> [f32; 4],
+) -> Result<()> {
+    let blend = |dst: &mut Image, dx, dy| {
+        for y in 0..h {
+            for x in 0..w {
+                let p = overlay(x, y);
+                if p[3] > 0.0 {
+                    for c in 0..3 {
+                        let v = &mut dst[[dy + y, dx + x, c]];
+                        *v = (*v * (1.0 - p[3]) + p[c]).max(0.0);
+                    }
+                }
+            }
         }
-        let row_off = my * mask_w;
-        for mx in 0..mask_w {
-            let cov = coverage[row_off + mx];
-            if cov <= 0.0 {
-                continue;
-            }
-            let px = ox + mx;
-            if px >= w {
-                break;
-            }
-            let a = (cov * opacity).clamp(0.0, 1.0);
-            let inv = 1.0 - a;
-            for (c, &ink_c) in ink.iter().enumerate() {
-                let dst = image[[py, px, c]];
-                let blended = dst * inv + ink_c * a;
-                image[[py, px, c]] = if hdr { blended.max(0.0) } else { blended.clamp(0.0, 1.0) };
+    };
+    if hdr {
+        blend(image, ox, oy);
+        return Ok(());
+    }
+    let output = cms.profile_bytes(&Profile::Named(target.into()))?;
+    let linear = cms.profile_bytes(&Profile::Named("Linear ProPhoto".into()))?;
+    let region = Image::from_shape_fn((h, w, 3), |(y, x, c)| image[[oy + y, ox + x, c]]);
+    let mut colors = cms.convert_unconditional(&region, ColorModel::Rgb, &output, &linear)?;
+    blend(&mut colors, 0, 0);
+    let encoded = cms.convert_unconditional(&colors, ColorModel::Rgb, &linear, &output)?;
+    for y in 0..h {
+        for x in 0..w {
+            if overlay(x, y)[3] > 0.0 {
+                for c in 0..3 {
+                    image[[oy + y, ox + x, c]] = encoded[[y, x, c]].clamp(0.0, 1.0);
+                }
             }
         }
     }
@@ -495,17 +518,9 @@ fn apply_image_watermark(
             if decoded.model == ColorModel::Gray { "Gray sRGB" } else { "sRGB" }.into(),
         ))?,
     };
-    let dst_profile = cms.profile_bytes(&Profile::Named(target_profile.into()))?;
-    let is_srgb_src = match &decoded.profile {
-        None => decoded.model == ColorModel::Rgb,
-        Some(Profile::Named(n)) => decoded.model == ColorModel::Rgb && n == "sRGB",
-        _ => false,
-    };
-    let rgb = if !hdr && is_srgb_src && target_profile == "sRGB" {
-        color_img
-    } else {
-        cms.convert_unconditional(&color_img, decoded.model, &src_profile, &dst_profile)?
-    };
+    let linear_name = if hdr { target_profile } else { "Linear ProPhoto" };
+    let dst_profile = cms.profile_bytes(&Profile::Named(linear_name.into()))?;
+    let rgb = cms.convert_unconditional(&color_img, decoded.model, &src_profile, &dst_profile)?;
 
     // Premultiply alpha before resampling so transparent borders never produce dark/light fringes.
     let mut premul = vec![0.0_f32; sh * sw * 4];
@@ -515,7 +530,7 @@ fn apply_image_watermark(
             let p = (y * sw + x) * 4;
             for c in 0..3 {
                 let v = rgb[[y, x, c]];
-                let v = if hdr { v.max(0.0) } else { v.clamp(0.0, 1.0) };
+                let v = v.max(0.0);
                 premul[p + c] = v * a;
             }
             premul[p + 3] = a;
@@ -537,33 +552,11 @@ fn apply_image_watermark(
 
     let resized = resize_premul_rgba(&premul, sw, sh, dw, dh);
     let opacity = (wm.opacity / 100.0).clamp(0.0, 1.0);
-    let (ox, oy) = anchor_origin(w, h, dw, dh, wm.anchor, inset_px);
-
-    for my in 0..dh {
-        let py = oy + my;
-        if py >= h {
-            break;
-        }
-        for mx in 0..dw {
-            let px = ox + mx;
-            if px >= w {
-                break;
-            }
-            let p = (my * dw + mx) * 4;
-            let wm_a = resized[p + 3].clamp(0.0, 1.0);
-            if wm_a <= 0.0 {
-                continue;
-            }
-            let a = (wm_a * opacity).clamp(0.0, 1.0);
-            let inv = 1.0 - a;
-            for c in 0..3 {
-                let dst = image[[py, px, c]];
-                let blended = dst * inv + resized[p + c] * opacity;
-                image[[py, px, c]] = if hdr { blended.max(0.0) } else { blended.clamp(0.0, 1.0) };
-            }
-        }
-    }
-    Ok(())
+    let origin = anchor_origin(w, h, dw, dh, wm.anchor, inset_px);
+    composite(image, origin, (dw, dh), target_profile, hdr, cms, |x, y| {
+        let p = (y * dw + x) * 4;
+        std::array::from_fn(|i| resized[p + i] * opacity)
+    })
 }
 
 /// Apply a configured text or PNG-with-alpha watermark to `image` in its exact output colour space.

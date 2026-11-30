@@ -578,6 +578,37 @@ fn overwrite_policy_replaces_earlier_export_but_always_protects_source() {
 }
 
 #[test]
+fn translucent_watermark_blends_in_linear_light_in_each_output_space() {
+    let dir = tempdir().unwrap();
+    let mark = dir.path().join("half.png");
+    write_png_rgba(&mark, 1, 1, &[255, 255, 255, 128], None);
+    let black = Image::zeros((16, 16, 3));
+    let cms = Cms::for_loading();
+    for space in ["sRGB", "Adobe RGB", "ProPhoto RGB", "Display P3"] {
+        let out = dir.path().join(format!("{space}.tif"));
+        let opts = ExportOptions {
+            format: ExportFormat::Tiff16,
+            color_space: space.into(),
+            watermark: Watermark {
+                kind: WatermarkKind::Image,
+                image_path: mark.to_string_lossy().into_owned(),
+                anchor: WatermarkAnchor::Center,
+                opacity: 100.0,
+                size: 50.0,
+                ..Watermark::default()
+            },
+            ..ExportOptions::default()
+        };
+        export_image(&black, "", &out, &opts, &cms).unwrap();
+        let loaded = load_image(&out, &LoadOptions::default(), &cms).unwrap();
+        for c in 0..3 {
+            let actual = loaded.pixels[[8, 8, c]];
+            assert!((actual - 128.0 / 255.0).abs() < 0.002, "{space}: {actual}");
+        }
+    }
+}
+
+#[test]
 fn options_off_export_matches_default_byte_for_byte() {
     let dir = tempdir().unwrap();
     let src = dir.path().join("sample.png");
