@@ -753,10 +753,10 @@ fn small_export_dialog_disclosures_can_be_opened_from_the_keyboard() {
         assert!(harness.get_by_label("Output sharpening").is_focused());
         harness.key_press(egui::Key::Enter);
         harness.run_steps(3);
-        assert!(harness.query_by_label("Sharpen for").is_some());
+        assert!(harness.query_by_role_and_label(egui::Role::ComboBox, "Sharpen for").is_some());
         harness.key_press(egui::Key::Enter);
         harness.run_steps(3);
-        assert!(harness.query_by_label("Sharpen for").is_none());
+        assert!(harness.query_by_role_and_label(egui::Role::ComboBox, "Sharpen for").is_none());
     }
     grainy_i18n::set_language(Language::Korean);
 }
