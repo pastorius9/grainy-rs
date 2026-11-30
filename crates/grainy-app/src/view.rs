@@ -155,7 +155,46 @@ impl AppContext {
                 let q_lo = |x: f32| ((x * 16.0).floor() / 16.0).clamp(0.0, 1.0);
                 let q_hi = |x: f32| ((x * 16.0).ceil() / 16.0).clamp(0.0, 1.0);
                 let roi = [q_lo(u0 - pad_u), q_lo(v0 - pad_v), q_hi(u1 + pad_u), q_hi(v1 + pad_v)];
-                ((roi[2] - roi[0]) * (roi[3] - roi[1]) < 0.75).then_some(roi)
+                ((roi[2] - roi[0]) * (roi[3] - roi[1]) < 0.75).then(|| {
+                    let s = self.settings();
+                    // At actual size, round the visible area out to 128-pixel blocks.
+                    // The worker adds its 96-pixel filter halo outside these bounds.
+                    // Preserve the original tile coordinates for position-dependent
+                    // adjustments and filters with a larger spatial footprint.
+                    if self.zoom == Zoom::Actual
+                        && !self.before
+                        && [
+                            "lens_vignette",
+                            "vignette",
+                            "grain",
+                            "masks",
+                            "shadows",
+                            "highlights",
+                            "clarity",
+                            "texture",
+                            "defringe",
+                            "ai_denoise",
+                            "noise_luma",
+                            "dehaze",
+                            "hdr",
+                            "film_look",
+                        ]
+                        .iter()
+                        .all(|k| !s.bool(k))
+                        && s.f64("sharpen_radius") <= 3.0
+                        && s.f64("noise_color") <= 50.0
+                    {
+                        let lo = |v: f32, size: f32| (v * size / 128.).floor() * 128. / size;
+                        let hi = |v: f32, size: f32| ((v * size / 128.).ceil() * 128. / size).min(1.);
+                        // A fitted frame may round its inferred original size by a pixel.
+                        // Keep a requested tile when it still covers the corrected viewport.
+                        self.tile_need
+                            .filter(|r| r[0] <= u0 && r[1] <= v0 && r[2] >= u1 && r[3] >= v1)
+                            .unwrap_or_else(|| [lo(u0, size.x), lo(v0, size.y), hi(u1, size.x), hi(v1, size.y)])
+                    } else {
+                        roi
+                    }
+                })
             } else {
                 None
             }
