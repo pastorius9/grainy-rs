@@ -117,11 +117,78 @@ pub fn validate_previous(value: &Value, hdr_feature: bool) -> Option<Map<String,
         result.insert(key.into(), v);
     }
     let naming = result["naming"].as_str()?;
-    let name = pyformat::format(naming, &[("stem", Arg::Str("photo".into())), ("n", Arg::Int(1))]).ok()?;
-    let platform = Platform::native();
-    if name.trim().is_empty() || pathx::name(platform, &name) != name || name.chars().any(|c| "<>:\"/\\|?*".contains(c))
-    {
+    let naming_valid = grainy_core::export::validate_naming_template(naming).is_ok()
+        || pyformat::format(naming, &[("stem", Arg::Str("photo".into())), ("n", Arg::Int(1))]).ok().is_some_and(
+            |name| {
+                let platform = Platform::native();
+                !name.trim().is_empty()
+                    && pathx::name(platform, &name) == name
+                    && !name.chars().any(|c| "<>:\"/\\|?*".contains(c))
+            },
+        );
+    if !naming_valid {
         return None;
+    }
+    // Optional professional export fields (v0.7+); omitted in older saves and preserved when valid.
+    if let Some(v) = object.get("tiff_compression") {
+        let comp = grainy_core::export::TiffCompression::parse(v.as_str()?)?;
+        if comp != grainy_core::export::TiffCompression::None {
+            result.insert("tiff_compression".into(), Value::String(comp.as_str().into()));
+        }
+    }
+    if let Some(v) = object.get("max_file_size_kb") {
+        if !v.is_null() {
+            let kb = u32::try_from(v.as_u64()?).ok()?;
+            if !(grainy_core::export::MIN_SIZE_LIMIT_KB..=grainy_core::export::MAX_SIZE_LIMIT_KB).contains(&kb) {
+                return None;
+            }
+            result.insert("max_file_size_kb".into(), Value::from(kb));
+        }
+    }
+    if let Some(v) = object.get("output_sharpen") {
+        if !v.is_null() {
+            let sharpen = grainy_core::export::OutputSharpen::from_json(v).ok()?;
+            if sharpen.is_enabled() {
+                result.insert("output_sharpen".into(), sharpen.to_json());
+            }
+        }
+    }
+    if let Some(v) = object.get("watermark") {
+        if !v.is_null() {
+            let wm = grainy_core::export::Watermark::from_json(v).ok()?;
+            if wm.is_enabled() {
+                result.insert("watermark".into(), wm.to_json());
+            }
+        }
+    }
+    if let Some(v) = object.get("custom_text") {
+        let text = v.as_str()?;
+        grainy_core::export::validate_custom_text(text).ok()?;
+        if !text.is_empty() {
+            result.insert("custom_text".into(), Value::String(text.to_owned()));
+        }
+    }
+    if let Some(v) = object.get("sequence_start") {
+        let start = u32::try_from(v.as_u64()?).ok()?;
+        if !(1..=grainy_core::export::MAX_SEQUENCE_START).contains(&start) {
+            return None;
+        }
+        if start != 1 {
+            result.insert("sequence_start".into(), Value::from(start));
+        }
+    }
+    if let Some(v) = object.get("collision") {
+        let policy = grainy_core::export::CollisionPolicy::parse(v.as_str()?)?;
+        if policy != grainy_core::export::CollisionPolicy::Rename {
+            result.insert("collision".into(), Value::String(policy.as_str().into()));
+        }
+    }
+    if let Some(v) = object.get("subfolder") {
+        let sub = v.as_str()?;
+        grainy_core::export::validate_subfolder(sub).ok()?;
+        if !sub.is_empty() {
+            result.insert("subfolder".into(), Value::String(sub.to_owned()));
+        }
     }
     Some(result)
 }
@@ -130,6 +197,12 @@ pub fn validate_previous(value: &Value, hdr_feature: bool) -> Option<Map<String,
 /// an error) and cleans up only its own files on failure. `record` is the catalogue row (`path`, `info`, ...).
 /// Returns `info['width']`, `info['height']` (0 when absent).
 pub fn copy_original(record: &Value, destination: &Path) -> Result<(Value, Value)> {
+    copy_original_with_overwrite(record, destination, false)
+}
+
+/// Like [`copy_original`], with explicit opt-in `overwrite` for replacing an earlier export.
+/// Never overwrites the source original file or its sidecar.
+pub fn copy_original_with_overwrite(record: &Value, destination: &Path, overwrite: bool) -> Result<(Value, Value)> {
     let platform = Platform::native();
     let destination_text = pathx::text(destination);
     let sidecar = pathx::with_suffix(platform, &destination_text, ".xmp");
@@ -137,7 +210,14 @@ pub fn copy_original(record: &Value, destination: &Path) -> Result<(Value, Value
     let outcome = (|| -> Result<()> {
         let original =
             record.get("path").and_then(Value::as_str).ok_or_else(|| Error::Type("KeyError: 'path'".into()))?;
-        if pathx::same(platform, &pathx::resolve(platform, original), &pathx::resolve(platform, &destination_text)) {
+        let orig_resolved = pathx::resolve(platform, original);
+        let dest_resolved = pathx::resolve(platform, &destination_text);
+        if pathx::same(platform, &orig_resolved, &dest_resolved) {
+            return Err(Error::value("원본과 같은 위치로 내보낼 수 없습니다."));
+        }
+        let orig_sidecar = pathx::with_suffix(platform, &orig_resolved, ".xmp");
+        let dest_sidecar = pathx::resolve(platform, &sidecar);
+        if pathx::same(platform, &orig_sidecar, &dest_sidecar) {
             return Err(Error::value("원본과 같은 위치로 내보낼 수 없습니다."));
         }
         let temporary = tempfile::Builder::new().prefix("grainy-export-").tempdir()?;
@@ -147,7 +227,7 @@ pub fn copy_original(record: &Value, destination: &Path) -> Result<(Value, Value
             [(original.to_owned(), destination_text.clone()), (pathx::text(&settings), sidecar.clone())]
         {
             let target_path = Path::new(&target);
-            if fs::symlink_metadata(target_path).is_ok() {
+            if !overwrite && fs::symlink_metadata(target_path).is_ok() {
                 return Err(Error::os(
                     &io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"),
                     target_path,
@@ -169,8 +249,12 @@ pub fn copy_original(record: &Value, destination: &Path) -> Result<(Value, Value
                 tempfile::NamedTempFile::new_in(parent_dir).map_err(|e| Error::os(&e, target_path, true))?;
             io::copy(&mut incoming, staged.as_file_mut()).map_err(|e| Error::os(&e, target_path, true))?;
             staged.as_file().sync_all().map_err(|e| Error::os(&e, target_path, true))?;
-            staged.persist_noclobber(target_path).map_err(|e| Error::os(&e.error, target_path, true))?;
-            created.push(target.clone());
+            if overwrite {
+                staged.persist(target_path).map_err(|e| Error::os(&e.error, target_path, true))?;
+            } else {
+                staged.persist_noclobber(target_path).map_err(|e| Error::os(&e.error, target_path, true))?;
+                created.push(target.clone());
+            }
         }
         Ok(())
     })();
