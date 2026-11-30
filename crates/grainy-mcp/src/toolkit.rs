@@ -1363,10 +1363,15 @@ impl GrainyTools {
 
         let own = self.service.own_folders();
         let protected_originals = protected_originals_result.unwrap_or_default();
-        for (_, spec, _) in &resolved_specs {
+        for (_, spec, _) in &mut resolved_specs {
             if spec.watermark.kind == grainy_core::export::WatermarkKind::Image {
                 let wm_path = spec.watermark.image_path.trim();
-                grainy_service::export::named_folder(&Value::String(wm_path.to_owned()), &own, "watermark.image_path")?;
+                let approved = grainy_service::export::named_folder(
+                    &Value::String(wm_path.to_owned()),
+                    &own,
+                    "watermark.image_path",
+                )?;
+                spec.watermark.image_path = approved.to_string_lossy().into_owned();
             }
         }
         let root_folder = self.destination(a, deadline, !dry_run)?;
