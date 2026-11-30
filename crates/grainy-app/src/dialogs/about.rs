@@ -79,7 +79,7 @@ pub fn about_box() -> MessageBox {
 fn paint_icon(ui: &mut egui::Ui, icon: Icon) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
     let (fill, letter) = match icon {
-        Icon::Information => (egui::Color32::from_rgb(0x3f, 0x7f, 0x86), "i"),
+        Icon::Information => (crate::theme::HANDLE, "i"),
         Icon::Warning => (egui::Color32::from_rgb(0xb8, 0x9c, 0x76), "!"),
     };
     ui.painter().circle_filled(rect.center(), 15.0, fill);

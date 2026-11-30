@@ -1262,7 +1262,7 @@ fn draw_crop(painter: &Painter, frame: &CropFrame) {
         painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], grid);
         painter.line_segment([Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)], grid);
     }
-    let accent = Color32::from_rgb(0xf7, 0xdf, 0xbc);
+    let accent = crate::theme::BRAND;
     painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.5, accent), StrokeKind::Middle);
     for (_, p) in CropFrame::handle_points(&r) {
         let square = Rect::from_center_size(Pos2::new(p[0] as f32, p[1] as f32), egui::vec2(8.0, 8.0));
@@ -1270,7 +1270,7 @@ fn draw_crop(painter: &Painter, frame: &CropFrame) {
             square,
             CornerRadius::ZERO,
             accent,
-            Stroke::new(1.0, Color32::from_rgb(0x20, 0x23, 0x27)),
+            Stroke::new(1.0, crate::theme::BUTTON),
             StrokeKind::Middle,
         );
     }
@@ -1280,7 +1280,7 @@ fn draw_crop(painter: &Painter, frame: &CropFrame) {
     let width = (galley.size().x + 28.0).max(420.0);
     let top = (rect.top() - 31.0).max(outer.top() + 8.0);
     let label = Rect::from_min_size(Pos2::new(rect.center().x - width / 2.0, top), egui::vec2(width, 24.0));
-    painter.rect_filled(label, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(20, 23, 27, 225));
+    painter.rect_filled(label, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 16, 16, 225));
     painter.galley(label.center() - galley.size() / 2.0, galley, accent);
 }
 

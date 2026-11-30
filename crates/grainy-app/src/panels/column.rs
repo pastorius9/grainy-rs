@@ -174,7 +174,7 @@ fn histogram(ui: &mut Ui, cx: &mut AppContext) {
         let galley = painter.layout_no_wrap(text, egui::FontId::monospace(10.0), t::TEXT);
         let pill =
             Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 12.0), galley.size() + Vec2::new(8.0, 2.0));
-        painter.rect_filled(pill, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 18, 21, 195));
+        painter.rect_filled(pill, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 16, 16, 195));
         painter.galley(pill.center() - galley.size() / 2.0, galley, t::TEXT);
     }
     for (index, active) in [(0, cx.clip_shadows), (1, cx.clip_highlights)] {
@@ -190,7 +190,7 @@ fn histogram(ui: &mut Ui, cx: &mut AppContext) {
             Some(c) => {
                 Color32::from_rgb(if c[0] { 255 } else { 0 }, if c[1] { 255 } else { 0 }, if c[2] { 255 } else { 0 })
             }
-            None => Color32::from_rgb(0x59, 0x63, 0x6f),
+            None => crate::theme::BUTTON_HOVER_BORDER,
         };
         let hdr_indicator = hdr.filter(|_| index == 1).map(|info| crate::hdr::indicator(&info));
         let color = hdr_indicator.as_ref().map_or(color, |(c, _)| *c);
@@ -198,7 +198,7 @@ fn histogram(ui: &mut Ui, cx: &mut AppContext) {
             painter.rect_stroke(
                 button,
                 CornerRadius::ZERO,
-                Stroke::new(1.0, Color32::from_rgb(0xf4, 0xe7, 0xd4)),
+                Stroke::new(1.0, crate::theme::BRAND),
                 StrokeKind::Inside,
             );
         }

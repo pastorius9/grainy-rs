@@ -697,7 +697,7 @@ impl DustBatch {
         match self.entries[index]["state"].as_str().unwrap_or("") {
             "ready" | "failed" => Color32::from_rgb(0xe9, 0xc4, 0x8b),
             "reviewed" | "applied" => Color32::from_rgb(0xa6, 0xd1, 0xba),
-            _ => Color32::from_rgb(0xa7, 0xb1, 0xbc),
+            _ => crate::theme::VALUE,
         }
     }
 
@@ -1684,7 +1684,7 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
     ui.label(
         egui::RichText::new(tr("사진별로 찾고, 확인한 먼지만 제거"))
             .font(t::font(20.0))
-            .color(Color32::from_rgb(0xea, 0xd4, 0xb1)),
+            .color(crate::theme::TEXT),
     );
     plain(ui, &tr("검출 → 사진별 검토 → 검토한 사진에 적용\n검출 결과와 완료한 검토는 자동 저장됩니다. 닫거나 앱을 다시 실행해도 이어갈 수 있습니다."));
     // 저장한 작업.
@@ -1822,7 +1822,7 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
                     let fill = if selected {
                         t::CHECKED
                     } else if index % 2 == 1 {
-                        Color32::from_rgb(0x1e, 0x23, 0x29)
+                        crate::theme::BUTTON
                     } else {
                         Color32::TRANSPARENT
                     };

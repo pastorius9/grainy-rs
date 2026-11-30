@@ -14,6 +14,30 @@ use eframe::egui::{
     Stroke, StrokeKind, TextFormat, Ui, Vec2, WidgetInfo,
 };
 
+/// Four open corners leave the photograph or focused control visible.
+pub fn brackets(painter: &egui::Painter, rect: Rect, arm: f32) {
+    let arm = arm.min(rect.width() * 0.35).min(rect.height() * 0.35);
+    for (corner, dx, dy) in [
+        (rect.left_top(), arm, arm), (rect.right_top(), -arm, arm),
+        (rect.left_bottom(), arm, -arm), (rect.right_bottom(), -arm, -arm),
+    ] {
+        let points = [corner + Vec2::new(dx, 0.0), corner, corner + Vec2::new(0.0, dy)];
+        for (width, color) in [(4.0, t::WINDOW), (2.0, Color32::WHITE)] {
+            painter.add(Shape::line(points.to_vec(), Stroke::new(width, color)));
+        }
+    }
+}
+
+/// Use the focused widget's own layer and visible portion, including for popups and modals.
+pub fn paint_focus(ctx: &egui::Context) {
+    if let Some(response) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)) {
+        if response.interact_rect.is_positive() && !response.is_pointer_button_down_on() {
+            let painter = ctx.layer_painter(response.layer_id).with_clip_rect(response.interact_rect);
+            brackets(&painter, response.rect.shrink(1.5), 7.0);
+        }
+    }
+}
+
 /// Lays out one line of text.
 pub fn galley(ui: &Ui, text: impl Into<String>, font: FontId, color: Color32) -> Arc<Galley> {
     ui.painter().layout_no_wrap(text.into(), font, color)
@@ -97,7 +121,7 @@ impl<'a> Button<'a> {
     }
 
     fn font(&self) -> FontId {
-        if self.kind == Kind::Primary {
+        if self.kind == Kind::Primary || self.checked {
             t::bold(t::FONT_SIZE)
         } else {
             t::font(t::FONT_SIZE)
@@ -132,13 +156,13 @@ impl<'a> Button<'a> {
         let (fill, border, text) = match self.kind {
             Kind::Primary => (if hover { t::PRIMARY_HOVER } else { t::PRIMARY }, None, t::PRIMARY_TEXT),
             Kind::Feedback if pressed => (
-                Color32::from_rgb(0x2a, 0x4f, 0x55),
+                crate::theme::CHECKED,
                 Some(t::FEEDBACK_HOVER_BORDER),
-                Color32::from_rgb(0xe2, 0xfb, 0xfb),
+                crate::theme::CHECKED_TEXT,
             ),
             Kind::Feedback if hover => (t::FEEDBACK_HOVER, Some(t::FEEDBACK_HOVER_BORDER), t::FEEDBACK_HOVER_TEXT),
             Kind::Feedback => (Color32::TRANSPARENT, Some(t::FEEDBACK_BORDER), t::FEEDBACK_TEXT),
-            _ if !self.enabled => (t::BUTTON, Some(Color32::from_rgb(0x2c, 0x32, 0x39)), t::BUTTON_DISABLED_TEXT),
+            _ if !self.enabled => (t::BUTTON, Some(crate::theme::PANEL_HEADER_LINE), t::BUTTON_DISABLED_TEXT),
             _ if pressed || self.checked => (t::CHECKED, Some(t::CHECKED_BORDER), t::CHECKED_TEXT),
             _ if hover => (t::BUTTON_HOVER, Some(t::BUTTON_HOVER_BORDER), t::TEXT),
             _ => (t::BUTTON, Some(t::BUTTON_BORDER), t::TEXT),
@@ -146,13 +170,13 @@ impl<'a> Button<'a> {
         let painter = ui.painter();
         painter.rect(
             rect,
-            CornerRadius::ZERO,
+            CornerRadius::same(5),
             fill,
             border.map_or(Stroke::NONE, |c| Stroke::new(1.0, c)),
             StrokeKind::Inside,
         );
         let pad = self.kind.padding(ui);
-        let max_width = rect.width() - 2.0 * pad.x.min(8.0);
+        let max_width = rect.width() - if self.kind == Kind::Nav { 2.0 * pad.x } else { 4.0 };
         let mut label = galley(ui, self.text, self.font(), text);
         if label.size().x > max_width {
             label = elided(ui, self.text, self.font(), text, max_width);
@@ -298,10 +322,10 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
     response.widget_info(move || WidgetInfo::selected(Role::CheckBox, enabled, checked, accessible.clone()));
     let indicator = Rect::from_center_size(Pos2::new(rect.left() + 6.5, rect.center().y), Vec2::splat(13.0));
     let border = if response.hovered() { t::BUTTON_HOVER_BORDER } else { t::INPUT_BORDER };
-    ui.painter().rect(indicator, CornerRadius::ZERO, t::INPUT_BG, Stroke::new(1.0, border), StrokeKind::Inside);
+    ui.painter().rect(indicator, 3, if checked { t::TEXT } else { t::INPUT_BG }, Stroke::new(1.0, border), StrokeKind::Inside);
     if *value {
         let c = indicator.center();
-        let stroke = Stroke::new(1.6, t::TEXT);
+        let stroke = Stroke::new(1.6, t::PRIMARY_TEXT);
         ui.painter().line_segment([c + Vec2::new(-3.5, 0.0), c + Vec2::new(-1.0, 2.8)], stroke);
         ui.painter().line_segment([c + Vec2::new(-1.0, 2.8), c + Vec2::new(3.8, -3.0)], stroke);
     }
@@ -318,13 +342,12 @@ pub fn paint_switch(ui: &Ui, rect: Rect, on: bool, hover: bool) {
         knob = lighter(knob, 1.15);
     }
     let painter = ui.painter();
-    painter.rect_stroke(rect.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.0, track), StrokeKind::Middle);
-    let x = if on { rect.right() - 9.0 } else { rect.left() + 3.0 };
-    painter.rect_filled(
-        Rect::from_min_size(Pos2::new(x, rect.top() + 3.0), Vec2::splat(6.0)),
-        CornerRadius::ZERO,
-        knob,
-    );
+    let edge = if on { Color32::from_gray(138) } else { t::INPUT_BORDER };
+    painter.rect(rect, 6, if on { track } else { t::INPUT_BG }, Stroke::new(1.0, edge), StrokeKind::Inside);
+    let radius = rect.height() * 0.5 - 2.5;
+    let inset = radius + 2.5;
+    let x = if on { rect.right() - inset } else { rect.left() + inset };
+    painter.circle_filled(Pos2::new(x, rect.center().y), radius, knob);
 }
 
 /// `EditedDot`: the panel holds values other than the defaults (grey while the panel is off).
@@ -341,6 +364,7 @@ pub fn lighter(color: Color32, factor: f32) -> Color32 {
 /// A single-line text field in the `QLineEdit` style, full width.
 pub fn line_edit(ui: &mut Ui, id: &str, text: &mut String, hint: &str) -> Response {
     let frame = egui::Frame::new()
+        .corner_radius(5)
         .fill(t::INPUT_BG)
         .stroke(Stroke::new(1.0, t::INPUT_BORDER))
         .inner_margin(egui::Margin::symmetric(7, 7));

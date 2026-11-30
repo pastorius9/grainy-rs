@@ -223,6 +223,7 @@ impl GrainyApp {
             .frame(EguiFrame::new().fill(t::BG).stroke(Stroke::NONE).corner_radius(CornerRadius::ZERO))
             .show(ui, |ui| cx.center(ui, tools));
         crate::dialogs::show_all(&ctx, cx);
+        crate::widgets::paint_focus(&ctx);
         // Shortcuts run before the photo view computes the current viewport. Submit once,
         // with this frame's slider value, fitted size and 1:1 tile bounds.
         cx.request_preview();

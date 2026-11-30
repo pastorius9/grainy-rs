@@ -799,7 +799,7 @@ fn draw_eyedropper(painter: &Painter, pointer: Pos2) {
         .iter()
         .map(|p| at(p.0, p.1))
         .collect();
-    painter.add(Shape::convex_polygon(cap, Color32::from_rgb(0x20, 0x24, 0x2a), Stroke::new(1.5, Color32::WHITE)));
+    painter.add(Shape::convex_polygon(cap, crate::theme::BUTTON, Stroke::new(1.5, Color32::WHITE)));
 }
 
 /// The frame as a texture that magnifies without smoothing, kept for the frame it was made from.
@@ -887,7 +887,7 @@ fn draw_loupe(painter: &Painter, view: &ViewTransform, cx: &AppContext, pointer:
         return;
     }
     let radius = LOUPE_RADIUS;
-    let dark = Color32::from_rgb(0x10, 0x12, 0x15);
+    let dark = crate::theme::WINDOW;
     painter.circle_filled(pointer, radius, dark);
     // Remap through `tile_uv` when the frame holds a 1:1 viewport tile rather than the full image.
     let tile_rect = match frame.tile_uv {
@@ -956,6 +956,6 @@ fn draw_loupe(painter: &Painter, view: &ViewTransform, cx: &AppContext, pointer:
     let below = pointer.y - clip.top() + radius + 30.0 < clip.height();
     let top = if below { pointer.y + radius + 8.0 } else { pointer.y - radius - 30.0 };
     let label = Rect::from_min_size(Pos2::new(pointer.x - wide / 2.0, top), Vec2::new(wide, 22.0));
-    painter.rect_filled(label, 0.0, Color32::from_rgba_unmultiplied(16, 18, 21, 220));
+    painter.rect_filled(label, 0.0, Color32::from_rgba_unmultiplied(16, 16, 16, 220));
     painter.galley(Align2::CENTER_CENTER.align_size_within_rect(galley.size(), label).min, galley, Color32::WHITE);
 }

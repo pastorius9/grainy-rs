@@ -740,12 +740,12 @@ pub(crate) fn paint_empty(painter: &eframe::egui::Painter, area: eframe::egui::R
         let rect = Align2::CENTER_CENTER.anchor_size(Pos2::new(centre.x, centre.y + offset), size);
         painter.galley(rect.min, galley, color);
     };
-    line("ROOM FOR YOUR PHOTOGRAPHS", crate::theme::font(13.0), Color32::from_rgb(0xdf, 0xc2, 0x9b), 5.0, -63.0);
-    line(&tr("사진 한 장에서 시작하세요"), crate::theme::font(27.0), Color32::from_rgb(0xf0, 0xeb, 0xe4), 0.0, -7.0);
+    line("ROOM FOR YOUR PHOTOGRAPHS", crate::theme::font(13.0), crate::theme::TEXT, 5.0, -63.0);
+    line(&tr("사진 한 장에서 시작하세요"), crate::theme::font(27.0), crate::theme::TEXT, 0.0, -7.0);
     line(
         &tr("사진이나 폴더를 끌어 놓거나, 사진 가져오기를 누르세요."),
         crate::theme::font(13.0),
-        Color32::from_rgb(0x8c, 0x93, 0x9b),
+        crate::theme::MUTED,
         0.0,
         43.0,
     );

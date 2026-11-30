@@ -77,6 +77,7 @@ pub fn show_all(ctx: &egui::Context, cx: &mut AppContext) {
 /// The frame of the oracle's dialogs.
 pub fn frame() -> egui::Frame {
     egui::Frame::new()
+        .corner_radius(12)
         .fill(crate::theme::BG)
         .stroke(egui::Stroke::new(1.0, crate::theme::MENU_BORDER))
         .inner_margin(egui::Margin::same(16))

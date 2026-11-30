@@ -27,7 +27,7 @@ impl AppContext {
     pub(crate) fn center(&mut self, ui: &mut Ui, tools: &mut [Box<dyn CanvasTool>]) {
         if self.mode == Mode::Develop && self.bars {
             Panel::bottom("filmstrip")
-                .frame(Frame::new().fill(t::BG).inner_margin(Margin::symmetric(3, 3)))
+                .frame(Frame::new().fill(t::STATUS_BG).inner_margin(Margin::symmetric(3, 3)))
                 .show_separator_line(false)
                 .resizable(false)
                 .exact_size(132.0)
@@ -236,7 +236,7 @@ impl AppContext {
                 Pos2::new(area.right() - galley.size().x - 22.0, area.top() + 10.0),
                 galley.size() + Vec2::new(12.0, 6.0),
             );
-            painter.rect_filled(badge, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 18, 21, 210));
+            painter.rect_filled(badge, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 16, 16, 210));
             painter.rect_stroke(badge, CornerRadius::ZERO, Stroke::new(1.0, t::BRAND), StrokeKind::Inside);
             painter.galley(badge.min + Vec2::new(6.0, 3.0), galley, t::BRAND);
         }
@@ -413,10 +413,10 @@ impl AppContext {
             text.push_str(&json);
         }
         let font = egui::FontId::monospace(11.0);
-        let galley = ui.painter().layout(text, font, Color32::from_rgb(0xc9, 0xf1, 0xf2), 360.0);
+        let galley = ui.painter().layout(text, font, crate::theme::TEXT, 360.0);
         let rect = Rect::from_min_size(area.min + Vec2::new(10.0, 10.0), galley.size() + Vec2::splat(12.0));
         let painter = ui.painter_at(area);
-        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 18, 21, 215));
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 16, 16, 215));
         painter.galley(rect.min + Vec2::splat(6.0), galley, Color32::WHITE);
     }
 
@@ -539,11 +539,10 @@ impl AppContext {
         let rect = Rect::from_min_max(cell.min + Vec2::new(4.0, 3.0), cell.max - Vec2::new(4.0, 3.0));
         let current = id == self.doc.current_id();
         let selected = current || self.doc.is_selected(id);
-        let multi = selected && self.doc.multiple_selected();
-        let (border, fill) = if current && multi {
-            (t::BRAND, t::LIST_SELECTED)
+        let (border, fill) = if current {
+            (t::LIST_BG, t::LIST_BG)
         } else if selected {
-            (t::LIST_SELECTED_BORDER, t::LIST_SELECTED)
+            (t::LIST_SELECTED_BORDER, t::BUTTON)
         } else if hover {
             (t::BUTTON_BORDER, t::LIST_HOVER)
         } else {
@@ -552,6 +551,9 @@ impl AppContext {
         let painter = ui.painter();
         painter.rect(rect, CornerRadius::ZERO, fill, Stroke::new(1.0, border), StrokeKind::Inside);
         let area = Rect::from_min_max(rect.min + Vec2::splat(inset.0), rect.max - Vec2::new(inset.0, inset.1));
+        if current {
+            widgets::brackets(painter, rect.shrink(1.0), 11.0);
+        }
         let thumb = self.thumbs.get(&id);
         match thumb {
             Some(thumb) if thumb.texture.is_some() && thumb.size.x > 0.0 => {
@@ -572,7 +574,7 @@ impl AppContext {
         }
         if let Some(status) = thumb.map(|t| t.status.as_str()).filter(|s| !s.is_empty()) {
             let badge = Rect::from_min_size(area.min, Vec2::new(area.width(), 18.0));
-            painter.rect_filled(badge, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(22, 27, 33, 210));
+            painter.rect_filled(badge, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 16, 16, 210));
             let galley = widgets::elided(ui, &tr(status), t::font(t::FONT_SIZE), t::BRAND, badge.width());
             painter.galley(badge.center() - galley.size() / 2.0, galley, t::BRAND);
         }
@@ -662,7 +664,7 @@ impl AppContext {
 
     fn grid(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
-        ui.painter().rect_filled(area, CornerRadius::ZERO, t::BG);
+        ui.painter().rect_filled(area, CornerRadius::ZERO, t::WINDOW);
         egui::ScrollArea::vertical().id_salt("grid").auto_shrink([false, false]).show(ui, |ui| {
             // `setGridSize(QSize(228,190))`, `setSpacing(8)`: cells left to right, wrapping.
             let width = ui.available_width();

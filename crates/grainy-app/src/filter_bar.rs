@@ -582,7 +582,7 @@ fn tab_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     };
     ui.painter().rect(
         rect,
-        CornerRadius::ZERO,
+        CornerRadius::same(3),
         fill,
         border.map_or(Stroke::NONE, |c| Stroke::new(1.0, c)),
         StrokeKind::Inside,
@@ -593,8 +593,8 @@ fn tab_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
 }
 
 fn chip_button(ui: &mut Ui, label: &str, active: bool, accessible: &str) -> egui::Response {
-    let color = if active { t::CHECKED_TEXT } else { t::TEXT };
-    let galley = widgets::galley(ui, label, t::font(11.0), color);
+    let color = if active { t::LIT } else { t::TEXT };
+    let galley = widgets::galley(ui, label, if active { t::bold(11.0) } else { t::font(11.0) }, color);
     let size = Vec2::new((galley.size().x + 12.0).max(24.0), 21.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let fill = if active {
@@ -611,7 +611,7 @@ fn chip_button(ui: &mut Ui, label: &str, active: bool, accessible: &str) -> egui
     } else {
         t::BUTTON_BORDER
     };
-    ui.painter().rect(rect, CornerRadius::ZERO, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+    ui.painter().rect(rect, CornerRadius::same(3), fill, Stroke::new(1.0, border), StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, accessible));
     response
@@ -626,14 +626,16 @@ fn swatch_button(ui: &mut Ui, color: Color32, active: bool, accessible: &str) ->
     } else {
         t::BUTTON
     };
-    let border = if active { t::CHECKED_BORDER } else { t::BUTTON_BORDER };
-    ui.painter().rect(rect, CornerRadius::ZERO, bg, Stroke::new(1.0, border), StrokeKind::Inside);
+    let border = if active { t::LIT } else { t::BUTTON_BORDER };
+    ui.painter().rect(rect, CornerRadius::same(3), bg, Stroke::new(1.0, border), StrokeKind::Inside);
     let dot = Rect::from_center_size(rect.center(), Vec2::splat(10.0));
-    ui.painter().rect_filled(dot, CornerRadius::ZERO, color);
-    if !active {
+    ui.painter().rect_filled(dot, CornerRadius::same(3), color);
+    if active {
+        ui.painter().rect_stroke(dot.expand(2.0), 2, Stroke::new(1.0, t::LIT), StrokeKind::Inside);
+    } else {
         ui.painter().rect_stroke(
             dot,
-            CornerRadius::ZERO,
+            CornerRadius::same(3),
             Stroke::new(1.0, Color32::from_black_alpha(120)),
             StrokeKind::Inside,
         );
@@ -763,7 +765,7 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                 for (flag_val, glyph, name) in
                     [(1i64, "✓", "선택 표시"), (0i64, "○", "미지정"), (-1i64, "×", "제외 표시")]
                 {
-                    let active = state.flags.contains(&flag_val);
+                    let active = state.enabled && state.flags.contains(&flag_val);
                     let tip = tr(name);
                     if chip_button(ui, glyph, active, &tip).on_hover_text(tip).clicked() {
                         if !state.flags.remove(&flag_val) {
@@ -778,7 +780,7 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                 // Rating comparator + 5 stars
                 widgets::label(ui, &tr("별점:"), t::MUTED, 11.0);
                 let op_tip = tr("별점 조건: 이상 / 이하 / 같음");
-                if chip_button(ui, state.rating_op.symbol(), state.rating.is_some(), &op_tip)
+                if chip_button(ui, state.rating_op.symbol(), state.enabled && state.rating.is_some(), &op_tip)
                     .on_hover_text(op_tip)
                     .clicked()
                 {
@@ -793,8 +795,8 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                     let glyph = if filled { "★" } else { "☆" };
                     let label = tr_with("별점 {0}개", &[&star.to_string()]);
                     let (rect, response) = ui.allocate_exact_size(Vec2::new(18.0, 21.0), Sense::click());
-                    let color = if filled {
-                        t::BRAND
+                    let color = if filled && state.enabled {
+                        t::LIT
                     } else if response.hovered() {
                         t::TEXT
                     } else {
@@ -813,7 +815,7 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                 // Colour labels
                 widgets::label(ui, &tr("라벨:"), t::MUTED, 11.0);
                 for (name, color) in LABEL_SWATCHES {
-                    let active = state.labels.contains(name);
+                    let active = state.enabled && state.labels.contains(name);
                     let tip = tr(name);
                     if swatch_button(ui, color, active, &tip).on_hover_text(tip).clicked() {
                         if !state.labels.remove(name) {
@@ -837,13 +839,13 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                     changed = true;
                 }
                 let virt_label = tr("가상 사본");
-                if chip_button(ui, &virt_label, state.virtual_only, &virt_label).clicked() {
+                if chip_button(ui, &virt_label, state.enabled && state.virtual_only, &virt_label).clicked() {
                     state.virtual_only = !state.virtual_only;
                     state.enabled = true;
                     changed = true;
                 }
                 let miss_label = tr("누락");
-                if chip_button(ui, &miss_label, state.missing_only, &miss_label).clicked() {
+                if chip_button(ui, &miss_label, state.enabled && state.missing_only, &miss_label).clicked() {
                     state.missing_only = !state.missing_only;
                     state.enabled = true;
                     changed = true;

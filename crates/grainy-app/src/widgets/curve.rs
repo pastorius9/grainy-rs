@@ -20,11 +20,11 @@ pub const DEFAULT_POINTS: [[f64; 2]; 5] = [[0.0, 0.0], [0.25, 0.25], [0.5, 0.5],
 /// A point is picked within this Manhattan distance in pixels.
 const PICK: f64 = 24.0;
 
-const BACKGROUND: Color32 = Color32::from_rgb(0x17, 0x1b, 0x20);
-const GRID: Color32 = Color32::from_rgb(0x31, 0x37, 0x3e);
-const DIAGONAL: Color32 = Color32::from_rgb(0x4e, 0x57, 0x60);
-const SDR_LINE: Color32 = Color32::from_rgb(0x81, 0x85, 0x8c);
-const CURVE: Color32 = Color32::from_rgb(0xdf, 0xc2, 0x9b);
+const BACKGROUND: Color32 = crate::theme::HISTOGRAM_BG;
+const GRID: Color32 = crate::theme::GROOVE;
+const DIAGONAL: Color32 = crate::theme::GROOVE;
+const SDR_LINE: Color32 = crate::theme::HANDLE;
+const CURVE: Color32 = crate::theme::TEXT;
 
 /// The mouse buttons the widget reacts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

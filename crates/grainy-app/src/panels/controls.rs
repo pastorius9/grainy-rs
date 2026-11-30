@@ -1,7 +1,7 @@
 //! The controls panels are made of, on the application context: slider rows bound to settings keys, list
 //! sliders, check boxes, choice boxes, and the placeholder of editors that come in a later work package.
 
-use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{self, CornerRadius, Sense, Stroke, StrokeKind, Ui, Vec2};
 use grainy_i18n::shortcuts::key_hint;
 use grainy_i18n::{tr, Platform};
 use serde_json::Value;
@@ -111,14 +111,14 @@ pub fn placeholder(ui: &mut Ui, title: &str, height: f32) {
         rect,
         CornerRadius::ZERO,
         t::HISTOGRAM_BG,
-        Stroke::new(1.0, Color32::from_rgb(0x31, 0x37, 0x3e)),
+        Stroke::new(1.0, crate::theme::GROOVE),
         StrokeKind::Inside,
     );
     for i in 1..4 {
         let x = rect.left() + rect.width() * i as f32 / 4.0;
         let y = rect.top() + rect.height() * i as f32 / 4.0;
-        painter.vline(x, rect.y_range(), Stroke::new(1.0, Color32::from_rgb(0x26, 0x2b, 0x31)));
-        painter.hline(rect.x_range(), y, Stroke::new(1.0, Color32::from_rgb(0x26, 0x2b, 0x31)));
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, crate::theme::PANEL_HEADER_LINE));
+        painter.hline(rect.x_range(), y, Stroke::new(1.0, crate::theme::PANEL_HEADER_LINE));
     }
     painter.text(rect.center(), egui::Align2::CENTER_CENTER, title, t::font(t::FONT_SIZE), t::MUTED);
 }

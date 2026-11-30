@@ -1543,7 +1543,7 @@ impl DustDialog {
         let shared = self.shared.clone();
         let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(0x10, 0x12, 0x15));
+        painter.rect_filled(rect, 0.0, crate::theme::WINDOW);
         {
             let mut d = shared.borrow_mut();
             if d.view.viewport != size {
@@ -1719,7 +1719,7 @@ impl DustDialog {
                 } else if truthy(s.get("review")) {
                     Color32::from_rgb(0xd9, 0xb1, 0x63)
                 } else {
-                    Color32::from_rgb(0x8e, 0x95, 0x9b)
+                    crate::theme::MUTED
                 };
                 let width = if i as i64 == d.view_current { 2.5 } else { 1.3 };
                 let stroke = Stroke::new(width, colour);
