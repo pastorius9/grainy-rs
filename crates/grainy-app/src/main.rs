@@ -51,6 +51,9 @@ fn main() -> eframe::Result {
     });
     let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
         wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+        // Limit queued desktop frames while retaining wgpu's supported vsync mode selection.
+        #[cfg(windows)]
+        surface: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY,
         // A window whose picture could not be set up (a size the GPU cannot draw) sets it up again.
         on_surface_status: grainy_app::window_state::on_surface_status(),
         ..Default::default()
