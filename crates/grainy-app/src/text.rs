@@ -667,6 +667,7 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("프리셋 이름을 입력해 주세요.", "Enter a preset name."),
     ("프리셋 이름은 80자 이내로 입력해 주세요.", "Use at most 80 characters for the preset name."),
     ("프리셋 이름에 제어 문자를 사용할 수 없습니다.", "Preset names cannot contain control characters."),
+    ("품질 {1} 이상에서는 JPEG 파일 크기 제한({0} KB)을 맞출 수 없습니다.", "JPEG file-size limit ({0} KB) cannot be met at quality {1} or higher"),
     ("워터마크 색상을 #RRGGBB 형식으로 입력해 주세요.", "Enter the watermark color as #RRGGBB."),
     ("대체 글꼴은 기기마다 다릅니다.", "Fallback fonts vary by device."),
     ("밝은 회색", "Light gray"),
@@ -714,6 +715,23 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("선택한 워터마크 PNG 파일을 찾을 수 없습니다.", "The selected watermark PNG file could not be found."),
     ("워터마크 이미지는 올바른 PNG 파일이어야 합니다.", "The watermark image must be a valid PNG file."),
 ];
+
+/// Localize the encoder's size-limit error while preserving the per-photo failure prefix.
+pub(crate) fn export_failure(line: &str) -> String {
+    if let Some((prefix, detail)) = line.rsplit_once("JPEG file-size limit (") {
+        if let Some((kb, quality)) =
+            detail.strip_suffix(" or higher").and_then(|s| s.split_once(" KB) cannot be met at quality "))
+        {
+            if kb.parse::<u32>().is_ok() && quality.parse::<u32>().is_ok() {
+                return format!(
+                    "{prefix}{}",
+                    tr_with("품질 {1} 이상에서는 JPEG 파일 크기 제한({0} KB)을 맞출 수 없습니다.", &[kb, quality])
+                );
+            }
+        }
+    }
+    line.to_owned()
+}
 
 pub(crate) fn preset_error(message: String) -> String {
     match message.as_str() {
@@ -909,6 +927,13 @@ mod tests {
             let out = tr_dynamic(sample);
             assert!(!contains_hangul(&out), "still contains Hangul: {sample} -> {out}");
         }
+        let failure = "photo.jpg: JPEG file-size limit (12 KB) cannot be met at quality 10 or higher";
+        assert_eq!(export_failure(failure), failure);
+        grainy_i18n::set_language(Language::Korean);
+        assert_eq!(
+            export_failure(failure),
+            "photo.jpg: 품질 10 이상에서는 JPEG 파일 크기 제한(12 KB)을 맞출 수 없습니다."
+        );
         grainy_i18n::set_language(prev);
     }
 }

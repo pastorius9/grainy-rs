@@ -1198,7 +1198,7 @@ impl Dialog for ExportFailures {
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
                 for line in &self.lines {
-                    widgets::label(ui, line, t::TEXT, t::FONT_SIZE);
+                    widgets::label(ui, &crate::text::export_failure(line), t::TEXT, t::FONT_SIZE);
                 }
             });
             ui.add_space(10.0);
