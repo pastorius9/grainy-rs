@@ -750,6 +750,7 @@ fn render(args: &[String]) -> Result<(), String> {
     } else {
         // Exact v0.6.0 defaults when neither --export-settings nor --export-preset is given.
         if ov.format_name.as_deref() == Some("Original") {
+            ov.apply_to_spec(&ExportSpec::default())?;
             let p = Path::new(source);
             let info = photo_info(p).unwrap_or_default();
             let rec = json!({

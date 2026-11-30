@@ -38,6 +38,32 @@ fn sample_fixture() -> PathBuf {
 }
 
 #[test]
+fn original_rejects_pixel_options_before_copying() {
+    let temp = TempDir::new();
+    let src = temp.path().join("source.png");
+    std::fs::copy(sample_fixture(), &src).unwrap();
+    for (flag, val, message) in [
+        ("--watermark-text", "Proof", "watermark"),
+        ("--max-size-kb", "10", "JPEG"),
+        ("--tiff-compression", "zip", "TIFF"),
+        ("--sharpen-media", "screen", "sharpening"),
+    ] {
+        let out = temp.path().join("copy.png");
+        let reply = cli()
+            .arg("render")
+            .arg(&src)
+            .arg("-o")
+            .arg(&out)
+            .args(["--format", "Original", flag, val])
+            .output()
+            .unwrap();
+        assert!(!reply.status.success());
+        assert!(String::from_utf8_lossy(&reply.stderr).contains(message));
+        assert!(!out.exists());
+    }
+}
+
+#[test]
 fn cli_presets_command_lists_builtins_and_user_presets() {
     let dir = TempDir::new();
     let presets_path = dir.path().join("presets.json");
