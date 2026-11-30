@@ -139,6 +139,9 @@ pub struct AppContext {
     wanted: Option<Wanted>,
     base_wanted: Option<Wanted>,
     requests: u64,
+    /// Oldest in-flight request from the same fitted GPU drag. A viewport, display or
+    /// document change starts a new range even if its edit version happens to match.
+    drag_start: u64,
     /// Changes even when the new catalogue reuses the old photo ids and edit versions.
     pub(crate) document_generation: u64,
     /// The newest request id answered (a frame or an error).
@@ -255,6 +258,7 @@ impl AppContext {
             wanted: None,
             base_wanted: None,
             requests: 0,
+            drag_start: 0,
             document_generation: 0,
             answered: 0,
             frame_presented: false,
@@ -979,8 +983,13 @@ impl AppContext {
         for reply in self.renderer.poll() {
             match reply {
                 Reply::Frame(frame) => {
+                    let current = frame.id == self.requests;
+                    let dragging = (self.drag_start..self.requests).contains(&frame.id)
+                        && frame.id > self.answered
+                        && self.doc.edit().dirty()
+                        && self.wanted.is_some();
                     self.answered = self.answered.max(frame.id);
-                    if frame.photo != self.doc.current_id() || frame.id != self.requests {
+                    if frame.photo != self.doc.current_id() || !(current || dragging) {
                         continue;
                     }
                     self.doc.set_original(frame.photo, frame.original);
@@ -1005,10 +1014,11 @@ impl AppContext {
                         };
                     }
                     if frame.tile_uv.is_none() {
-                        self.base_wanted = self.wanted;
+                        self.base_wanted = self.wanted.filter(|_| current);
                     }
+                    let id = frame.id;
                     self.show_frame(frame);
-                    grainy_core::timing::preview_event("bound", self.requests);
+                    grainy_core::timing::preview_event("bound", id);
                     self.frame_presented = true;
                     if crate::session_state::has_pending_save(self) {
                         self.egui.request_repaint();
@@ -1118,12 +1128,15 @@ impl AppContext {
         if self.wanted == Some(wanted) {
             return;
         }
-        // Let one drag frame reach the screen. Submitting every intermediate value would make
-        // every reply stale during continuous movement. The reply wakes us to submit the latest.
-        if self.answered < self.requests
-            && self.doc.edit().dirty()
-            && self.wanted.is_some_and(|w| Wanted { version: wanted.version, ..w } == wanted)
-        {
+        // The worker has one replaceable pending slot. On a shared device it can start
+        // the next Fit render as soon as it finishes, while the UI draws the previous one.
+        let same_drag =
+            self.doc.edit().dirty() && self.wanted.is_some_and(|w| Wanted { version: wanted.version, ..w } == wanted);
+        let pipeline = same_drag
+            && wanted.resolution == Resolution::Fit
+            && self.frame.as_ref().is_some_and(|f| f.gpu.is_some())
+            && self.wgpu_render_state.is_some();
+        if self.answered < self.requests && same_drag && !pipeline {
             return;
         }
         let path = photo.path.clone();
@@ -1136,6 +1149,9 @@ impl AppContext {
         };
         self.wanted = Some(wanted);
         self.requests += 1;
+        if !pipeline {
+            self.drag_start = self.requests;
+        }
         let job =
             PreviewJob { id: self.requests, photo: wanted.photo, path, settings, resolution: wanted.resolution, crop };
         self.renderer.set_view_size(wanted.view);
