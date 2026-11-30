@@ -6,11 +6,18 @@ mod jpeg;
 #[allow(unsafe_code)]
 mod jxl;
 mod metadata;
+mod output_sharpen;
 mod pixels;
 mod raster;
+mod watermark;
 mod writer;
 
+pub use grainy_core::export::{
+    OutputSharpen, SharpenAmount, SharpenMedia, TiffCompression, Watermark, WatermarkAnchor, WatermarkFont,
+    WatermarkKind,
+};
 pub use metadata::{append_tiff_exif, export_exif, iptc_bytes, jpeg_iptc, read_metadata, xmp_metadata};
+pub use output_sharpen::{apply_output_sharpen, sharpen_params};
 pub use pixels::{
     dither_tile, export_longest, jxl_container, jxl_distance, neutral_gray, quantize16, quantize8, quantize8_dithered,
     resize_export, resize_float, SizeLimit,
@@ -18,6 +25,7 @@ pub use pixels::{
 pub use raster::{
     decode_bitmap, load_image, load_image_with_decoder, thumbnail, DecodedBitmap, JpegDecoder, LoadOptions, LoadedImage,
 };
+pub use watermark::{anchor_origin, apply_watermark};
 pub use writer::{export_image, ExportFormat, ExportOptions};
 
 use grainy_core::Image;
@@ -114,6 +122,17 @@ pub trait ColorManager {
     fn profile_bytes(&self, profile: &Profile) -> Result<Vec<u8>>;
     /// Port boundary for `colorio.convert` / `imagecodecs.cms_transform`, relative colorimetric intent 1.
     fn convert(&self, pixels: &Image, model: ColorModel, source: &[u8], destination: &[u8]) -> Result<Image>;
+    /// Colour conversion that must always execute even when an export CMS marks developed photo pixels
+    /// as already converted (used for colour-managed watermarks).
+    fn convert_unconditional(
+        &self,
+        pixels: &Image,
+        model: ColorModel,
+        source: &[u8],
+        destination: &[u8],
+    ) -> Result<Image> {
+        self.convert(pixels, model, source, destination)
+    }
     /// Description and model from `imagecodecs.cms_info`, used by `rasterio._linear`.
     fn inspect(&self, profile: &[u8]) -> Result<(ColorModel, String)>;
 }

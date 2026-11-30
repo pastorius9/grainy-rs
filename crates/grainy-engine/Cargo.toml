@@ -36,6 +36,9 @@ thiserror.workspace = true
 tempfile = "3"
 grainy-testkit.workspace = true
 serde.workspace = true
+png = "=0.18.1"
+tiff = { version = "=0.11.3", default-features = false, features = ["deflate", "lzw", "jpeg"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [lints]
 workspace = true

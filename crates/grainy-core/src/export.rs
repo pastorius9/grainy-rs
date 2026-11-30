@@ -197,13 +197,10 @@ impl OutputSharpen {
             None => SharpenAmount::Standard,
         };
         let resolution_ppi = match obj.get("resolution_ppi") {
-            Some(v) => {
-                let n = v
-                    .as_u64()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| "output_sharpen.resolution_ppi must be an integer".to_owned())?;
-                n
-            }
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| "output_sharpen.resolution_ppi must be an integer".to_owned())?,
             None => DEFAULT_PAPER_PPI,
         };
         let sharpen = Self { media, amount, resolution_ppi };

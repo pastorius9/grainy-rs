@@ -21,7 +21,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use grainy_cms::{CmsError, Profile as CmsProfile};
-use grainy_codecs::{ColorManager, ColorModel, ExportFormat, ExportOptions, LoadOptions, Metadata, Profile, SizeLimit};
+use grainy_codecs::{
+    ColorManager, ColorModel, ExportFormat, ExportOptions, LoadOptions, Metadata, OutputSharpen, Profile, SizeLimit,
+    TiffCompression, Watermark,
+};
 use grainy_core::{normalized, Image};
 use serde_json::{Map, Value};
 
@@ -205,6 +208,27 @@ impl ColorManager for Cms {
         grainy_cms::convert(pixels, &source, &destination).map_err(|e| self.fail(e))
     }
 
+    fn convert_unconditional(
+        &self,
+        pixels: &Image,
+        model: ColorModel,
+        source: &[u8],
+        destination: &[u8],
+    ) -> grainy_codecs::Result<Image> {
+        let (source, destination) = (CmsProfile::from_bytes(source), CmsProfile::from_bytes(destination));
+        if model != ColorModel::Rgb {
+            return grainy_cms::cms_transform_image(
+                pixels,
+                &source,
+                color_space(model),
+                &destination,
+                grainy_cms::ColorSpace::Rgb,
+            )
+            .map_err(|e| self.fail(e));
+        }
+        grainy_cms::convert(pixels, &source, &destination).map_err(|e| self.fail(e))
+    }
+
     fn inspect(&self, profile: &[u8]) -> grainy_codecs::Result<(ColorModel, String)> {
         let info = CmsProfile::from_bytes(profile).info().map_err(|e| self.fail(e))?;
         let model = match info.colorspace {
@@ -250,6 +274,16 @@ pub struct ExportRequest {
     pub jxl_lossless: bool,
     /// JPEG XL sample depth (false selects 16 bits).
     pub jxl_8bit: bool,
+    /// Lossless TIFF compression for 8-bit and 16-bit TIFF files.
+    pub tiff_compression: TiffCompression,
+    /// Optional maximum JPEG file size in KiB (1 KiB = 1024 bytes).
+    pub max_file_size_kb: Option<u32>,
+    /// Post-resize output sharpening (off by default).
+    pub output_sharpen: OutputSharpen,
+    /// Colour-managed text or PNG-with-alpha watermark (off by default).
+    pub watermark: Watermark,
+    /// Allow atomically replacing an existing non-source output file.
+    pub overwrite: bool,
 }
 
 impl Default for ExportRequest {
@@ -266,7 +300,43 @@ impl Default for ExportRequest {
             dither: false,
             jxl_lossless: false,
             jxl_8bit: false,
+            tiff_compression: TiffCompression::None,
+            max_file_size_kb: None,
+            output_sharpen: OutputSharpen::default(),
+            watermark: Watermark::default(),
+            overwrite: false,
         }
+    }
+}
+
+impl ExportRequest {
+    /// Build an `ExportRequest` from a shared `ExportSpec` so App, CLI and MCP always pass identical options.
+    pub fn from_spec(
+        spec: &grainy_core::export::ExportSpec,
+        user_metadata: Metadata,
+        keywords: String,
+    ) -> Result<Self> {
+        let format = parse_format(&spec.format)
+            .ok_or_else(|| Error::Refused(format!("unsupported export format: {}", spec.format)))?;
+        let longest = (spec.longest > 0).then_some(SizeLimit::Longest(spec.longest as usize));
+        Ok(Self {
+            format,
+            quality: f64::from(spec.quality),
+            longest,
+            color_space: spec.color_space.clone(),
+            keep_metadata: spec.keep_metadata,
+            user_metadata,
+            keywords,
+            grayscale: spec.grayscale,
+            dither: spec.dither,
+            jxl_lossless: spec.jxl_lossless,
+            jxl_8bit: spec.jxl_8bit,
+            tiff_compression: spec.tiff_compression,
+            max_file_size_kb: spec.max_file_size_kb,
+            output_sharpen: spec.output_sharpen,
+            watermark: spec.watermark.clone(),
+            overwrite: spec.collision == grainy_core::export::CollisionPolicy::Overwrite,
+        })
     }
 }
 
@@ -618,7 +688,7 @@ where
     if resolve(source_path) == resolve(output_path) {
         return Err(Error::Refused("원본 파일에는 덮어쓸 수 없습니다.".into()));
     }
-    if output_path.exists() {
+    if !request.overwrite && output_path.exists() {
         return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the output file exists")));
     }
     let settings = normalized(settings).0;
@@ -663,6 +733,11 @@ where
         jxl_lossless: request.jxl_lossless,
         jxl_8bit: request.jxl_8bit,
         jxl_standard_srgb: request.jxl_lossless && !request.jxl_8bit,
+        tiff_compression: request.tiff_compression,
+        max_file_size_kb: request.max_file_size_kb,
+        output_sharpen: request.output_sharpen,
+        watermark: request.watermark.clone(),
+        overwrite: request.overwrite,
     };
     Ok(grainy_codecs::export_image(&developed, source_path, output_path, &options, &cms)?)
 }

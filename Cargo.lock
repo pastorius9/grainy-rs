@@ -1729,11 +1729,14 @@ dependencies = [
 name = "grainy-codecs"
 version = "0.6.0"
 dependencies = [
+ "ab_glyph",
  "avif-serialize",
  "cc",
+ "epaint_default_fonts",
  "flate2",
  "grainy-color",
  "grainy-core",
+ "grainy-imgproc",
  "grainy-jpeg-sys",
  "grainy-testkit",
  "image",
@@ -1840,6 +1843,7 @@ dependencies = [
 name = "grainy-engine"
 version = "0.6.0"
 dependencies = [
+ "flate2",
  "grainy-cms",
  "grainy-codecs",
  "grainy-color",
@@ -1858,12 +1862,14 @@ dependencies = [
  "grainy-testkit",
  "grainy-tone",
  "ndarray",
+ "png",
  "rayon",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "tiff",
 ]
 
 [[package]]
