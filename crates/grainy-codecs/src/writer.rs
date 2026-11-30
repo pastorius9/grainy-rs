@@ -1,15 +1,22 @@
 use crate::metadata::{get, u32_at};
 use crate::pixels::box_bytes;
 use crate::{
-    codec, invalid, validate, ColorManager, ColorModel, Metadata, OutputSharpen, Profile, Result, SizeLimit,
-    TiffCompression, Watermark,
+    codec, invalid, validate, ColorManager, ColorModel, Metadata, OutputSharpen, OverwriteGuard, OverwriteRefusal,
+    Profile, Result, SizeLimit, TiffCompression, Watermark, WatermarkKind,
 };
 use grainy_core::Image;
+use grainy_platform::export_safety::{
+    insert_protected_path, preflight_file, same_target_path, write_export_bytes, ExportWriteError,
+};
 use rayon::prelude::*;
 use std::{
     borrow::Cow,
     io::{Cursor, Write},
-    path::{Path, PathBuf},
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 /// Formats accepted by the developed-pixel port of `luma/engine.py export_image`.
@@ -74,8 +81,8 @@ pub struct ExportOptions {
     pub output_sharpen: OutputSharpen,
     /// Colour-managed text or PNG-with-alpha watermark (off by default).
     pub watermark: Watermark,
-    /// Allow atomically replacing an existing non-source output file.
-    pub overwrite: bool,
+    /// Shared overwrite authorization and receipt context. `None` forbids overwriting any existing file.
+    pub overwrite_guard: Option<Arc<OverwriteGuard>>,
 }
 impl Default for ExportOptions {
     fn default() -> Self {
@@ -98,7 +105,7 @@ impl Default for ExportOptions {
             max_file_size_kb: None,
             output_sharpen: OutputSharpen::default(),
             watermark: Watermark::default(),
-            overwrite: false,
+            overwrite_guard: None,
         }
     }
 }
@@ -219,17 +226,6 @@ where
     Ok(cursor.into_inner())
 }
 
-fn resolve_path(path: &Path) -> PathBuf {
-    if let Ok(real) = std::fs::canonicalize(path) {
-        return real;
-    }
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    match (absolute.parent().and_then(|p| std::fs::canonicalize(p).ok()), absolute.file_name()) {
-        (Some(parent), Some(name)) => parent.join(name),
-        _ => absolute,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn encode_jpeg_with_options(
     pixels: &[u8],
@@ -240,6 +236,7 @@ fn encode_jpeg_with_options(
     exif: Option<&[u8]>,
     xmp: Option<&[u8]>,
     options: &ExportOptions,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>> {
     const NS: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
     let need_meta_wrap = xmp.is_some() || options.keep_metadata;
@@ -281,6 +278,9 @@ fn encode_jpeg_with_options(
             let mut lo = lo_q + 1;
             let mut hi = hi_q - 1;
             while lo <= hi {
+                if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Err(crate::Error::Cancelled);
+                }
                 let mid = lo + (hi - lo) / 2;
                 let trial = encode_jpeg(pixels, width, height, gray, f64::from(mid), icc, exif)?;
                 if trial.len().saturating_add(extra) <= limit_bytes {
@@ -484,7 +484,23 @@ pub fn export_image(
     options: &ExportOptions,
     cms: &impl ColorManager,
 ) -> Result<(usize, usize)> {
+    export_image_with_cancel(developed, source, output, options, cms, None)
+}
+
+/// Like [`export_image`], checking `cancel` before expensive stages and immediately before committing
+/// the output file so cancellation never leaves a partial file or replaces an existing file.
+pub fn export_image_with_cancel(
+    developed: &Image,
+    source: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+    options: &ExportOptions,
+    cms: &impl ColorManager,
+    cancel: Option<&AtomicBool>,
+) -> Result<(usize, usize)> {
     let _timing = grainy_core::timing::Span::new("export.encode_write");
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(crate::Error::Cancelled);
+    }
     validate(developed)?;
     if developed.shape()[2] != 3 {
         return Err(invalid("export needs RGB pixels"));
@@ -525,17 +541,25 @@ pub fn export_image(
     }
     let source = source.as_ref();
     let output = output.as_ref();
-    if !source.as_os_str().is_empty() && source.exists() && resolve_path(source) == resolve_path(output) {
-        return Err(invalid("cannot overwrite source"));
-    }
-    if options.overwrite {
-        let ext = output.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        if grainy_core::formats::RAW_NAMES.contains(&ext.as_str()) {
-            return Err(invalid("cannot overwrite a RAW original photo"));
+    let src_opt = (!source.as_os_str().is_empty() && std::fs::symlink_metadata(source).is_ok()).then_some(source);
+    if let Some(src) = src_opt {
+        if same_target_path(src, output) {
+            return Err(invalid("cannot overwrite source"));
         }
     }
-    if !options.overwrite && output.exists() {
-        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "export destination exists").into());
+    let base_guard = options.overwrite_guard.as_deref().cloned().unwrap_or_else(|| OverwriteGuard::disallow(None));
+    let guard = if options.watermark.kind == WatermarkKind::Image && !options.watermark.image_path.trim().is_empty() {
+        let mut aux = (*base_guard.protected_auxiliary).clone();
+        insert_protected_path(&mut aux, Path::new(options.watermark.image_path.trim()));
+        OverwriteGuard { protected_auxiliary: Arc::new(aux), ..base_guard }
+    } else {
+        base_guard
+    };
+    if let Err(refusal) = preflight_file(output, src_opt, &guard, false) {
+        if refusal == OverwriteRefusal::OverwriteNotAllowed && !guard.allow_replace {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "export destination exists").into());
+        }
+        return Err(crate::Error::OverwriteRefused(refusal));
     }
     let direct_sdr = !hdr && options.working_space != "ProPhoto" && options.color_space == "sRGB";
     let mut needs_clip = direct_sdr;
@@ -659,6 +683,9 @@ pub fn export_image(
             crate::pixels::jpeg_rgb8(a)
         }
     };
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(crate::Error::Cancelled);
+    }
     use tiff::encoder::colortype as ct;
     let bytes = match options.format {
         ExportFormat::Png => {
@@ -680,6 +707,7 @@ pub fn export_image(
                 exif.as_deref(),
                 xmp.as_deref(),
                 options,
+                cancel,
             )?
         }
         ExportFormat::Tiff8 => {
@@ -714,26 +742,15 @@ pub fn export_image(
         ExportFormat::Avif => encode_avif(&eight(&result), w, h, options.quality.max(1.), &blocks)?,
         ExportFormat::JpegXl => crate::jxl::encode(&result, options, &icc, exif.as_deref(), xmp.as_deref())?,
     };
-    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
     let _timing = grainy_core::timing::Span::new("export.write");
-    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".grainy-export-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o644));
-    }
-    let mut stage = builder.tempfile_in(parent)?;
-    stage.write_all(&bytes)?;
-    stage.flush()?;
-    if options.overwrite {
-        stage.persist(output).map_err(|e| e.error)?;
-    } else {
-        stage.persist_noclobber(output).map_err(|e| e.error)?;
-    }
+    write_export_bytes(output, src_opt, &bytes, &guard, cancel).map_err(|err| match err {
+        ExportWriteError::Cancelled => crate::Error::Cancelled,
+        ExportWriteError::Refused(OverwriteRefusal::OverwriteNotAllowed) if !guard.allow_replace => {
+            std::io::Error::new(std::io::ErrorKind::AlreadyExists, "export destination exists").into()
+        }
+        ExportWriteError::Refused(refusal) => crate::Error::OverwriteRefused(refusal),
+        ExportWriteError::Io(io_err) => crate::Error::Io(io_err),
+    })?;
     Ok((w, h))
 }
 

@@ -455,15 +455,23 @@ fn apply_image_watermark(
     cms: &impl ColorManager,
 ) -> Result<()> {
     let path = Path::new(wm.image_path.trim());
-    let meta =
-        std::fs::metadata(path).map_err(|e| invalid(format!("cannot open watermark PNG {}: {e}", path.display())))?;
+    let file =
+        std::fs::File::open(path).map_err(|e| invalid(format!("cannot open watermark PNG {}: {e}", path.display())))?;
+    let meta = file.metadata().map_err(|e| invalid(format!("cannot open watermark PNG {}: {e}", path.display())))?;
     if !meta.is_file() {
         return Err(invalid(format!("watermark path is not a file: {}", path.display())));
     }
     if meta.len() > MAX_WATERMARK_PNG_BYTES {
         return Err(invalid("watermark PNG exceeds 32 MiB size limit"));
     }
-    let bytes = std::fs::read(path)?;
+    use std::io::Read as _;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_WATERMARK_PNG_BYTES as usize));
+    file.take(MAX_WATERMARK_PNG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| invalid(format!("cannot read watermark PNG {}: {e}", path.display())))?;
+    if (bytes.len() as u64) > MAX_WATERMARK_PNG_BYTES {
+        return Err(invalid("watermark PNG exceeds 32 MiB size limit"));
+    }
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(invalid("watermark image must be a valid PNG file"));
     }

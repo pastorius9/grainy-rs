@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 grainy-core.workspace = true
+grainy-platform = { path = "../grainy-platform" }
 grainy-color = { path = "../grainy-color" }
 grainy-imgproc = { path = "../grainy-imgproc" }
 grainy-jpeg-sys = { path = "../grainy-jpeg-sys" }

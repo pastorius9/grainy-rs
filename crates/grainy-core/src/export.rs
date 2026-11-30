@@ -521,12 +521,25 @@ impl CollisionPolicy {
 
 /// Returns whether `c` is forbidden in portable filenames.
 pub fn is_unsafe_filename_char(c: char) -> bool {
-    "<>:\"/\\|?*".contains(c) || (c as u32) < 32
+    "<>:\"/\\|?*".contains(c) || c.is_control()
 }
 
 /// Returns whether a filename stem (before the first dot) is a reserved Windows device name.
 pub fn is_windows_device_name(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or(name).trim().to_ascii_uppercase();
+    let base: String = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .map(|c| match c {
+            '¹' => '1',
+            '²' => '2',
+            '³' => '3',
+            other => other,
+        })
+        .collect();
     matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || (base.len() == 4
             && (base.starts_with("COM") || base.starts_with("LPT"))
@@ -605,6 +618,7 @@ pub fn validate_subfolder(subfolder: &str) -> Result<(), String> {
         || subfolder == "."
         || subfolder == ".."
         || subfolder.chars().any(is_unsafe_filename_char)
+        || subfolder.starts_with(' ')
         || subfolder.ends_with(['.', ' '])
         || is_windows_device_name(subfolder)
     {
@@ -620,6 +634,10 @@ pub fn validate_custom_text(custom_text: &str) -> Result<(), String> {
     }
     if custom_text.chars().any(is_unsafe_filename_char) {
         return Err("custom_text contains invalid filename characters".into());
+    }
+    let trimmed = custom_text.trim();
+    if trimmed == "." || trimmed == ".." || is_windows_device_name(trimmed) {
+        return Err("custom_text must not be a reserved name or relative path segment".into());
     }
     Ok(())
 }

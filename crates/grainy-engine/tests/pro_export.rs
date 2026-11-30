@@ -546,35 +546,147 @@ fn watermark_placement_and_colour_are_accurate_across_sdr_wide_gamut_and_hdr() {
 
 #[test]
 fn overwrite_policy_replaces_earlier_export_but_always_protects_source() {
+    use grainy_platform::export_safety::{InMemoryReceiptStore, OverwriteGuard};
+    use std::collections::HashSet;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
     let dir = tempdir().unwrap();
     let src = dir.path().join("original.png");
     gradient_source(&src, 64, 48);
     let original_bytes = std::fs::read(&src).unwrap();
     let settings = Map::new();
+    let receipts = Arc::new(InMemoryReceiptStore::new());
+    let replace_guard =
+        Arc::new(OverwriteGuard::new(HashSet::new(), HashSet::new(), HashSet::new(), true, Some(receipts.clone())));
+    let write_guard = Arc::new(OverwriteGuard::disallow(Some(receipts)));
 
-    // Even with overwrite=true, overwriting the source file MUST fail and leave it untouched.
+    // Even with allow_replace=true, overwriting the source file MUST fail and leave it untouched.
     let err = export_photo(
         &src,
         &src,
         &settings,
-        &ExportRequest { format: ExportFormat::Png, overwrite: true, ..ExportRequest::default() },
+        &ExportRequest {
+            format: ExportFormat::Png,
+            overwrite_guard: Some(replace_guard.clone()),
+            ..ExportRequest::default()
+        },
     )
     .unwrap_err();
     assert!(err.to_string().contains("원본"), "expected original-protection error, got: {err}");
     assert_eq!(std::fs::read(&src).unwrap(), original_bytes);
 
-    // Non-source destination: fails when overwrite=false, succeeds when overwrite=true.
+    // Unproven third-party file MUST NOT be overwritten even when allow_replace=true.
+    let foreign = dir.path().join("foreign.jpg");
+    std::fs::write(&foreign, b"NOT_GRAINY_EXPORT").unwrap();
+    let err = export_photo(
+        &src,
+        &foreign,
+        &settings,
+        &ExportRequest { quality: 95.0, overwrite_guard: Some(replace_guard.clone()), ..ExportRequest::default() },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no Grainy export record"), "got: {err}");
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"NOT_GRAINY_EXPORT");
+
+    // Non-source destination written by Grainy: fails when overwrite is disallowed, succeeds when verified.
     let out = dir.path().join("exported.jpg");
-    export_photo(&src, &out, &settings, &ExportRequest { quality: 60.0, ..ExportRequest::default() }).unwrap();
+    export_photo(
+        &src,
+        &out,
+        &settings,
+        &ExportRequest { quality: 60.0, overwrite_guard: Some(write_guard), ..ExportRequest::default() },
+    )
+    .unwrap();
     let first_bytes = std::fs::read(&out).unwrap();
 
     assert!(export_photo(&src, &out, &settings, &ExportRequest { quality: 95.0, ..ExportRequest::default() }).is_err());
     assert_eq!(std::fs::read(&out).unwrap(), first_bytes);
 
-    export_photo(&src, &out, &settings, &ExportRequest { quality: 95.0, overwrite: true, ..ExportRequest::default() })
-        .unwrap();
+    export_photo(
+        &src,
+        &out,
+        &settings,
+        &ExportRequest { quality: 95.0, overwrite_guard: Some(replace_guard.clone()), ..ExportRequest::default() },
+    )
+    .unwrap();
     let replaced_bytes = std::fs::read(&out).unwrap();
-    assert!(replaced_bytes.len() > first_bytes.len(), "overwrite=true should replace earlier export");
+    assert!(replaced_bytes.len() > first_bytes.len(), "verified overwrite should replace earlier export");
+
+    // Impossible JPEG size-limit failure MUST leave the existing verified export completely intact.
+    let err = export_photo(
+        &src,
+        &out,
+        &settings,
+        &ExportRequest {
+            quality: 95.0,
+            max_file_size_kb: Some(1),
+            overwrite_guard: Some(replace_guard.clone()),
+            ..ExportRequest::default()
+        },
+    );
+    if err.is_err() {
+        assert_eq!(std::fs::read(&out).unwrap(), replaced_bytes);
+    }
+
+    // Cancelled export MUST leave the existing verified export completely intact.
+    let cancel = AtomicBool::new(true);
+    let err = grainy_engine::files::export_photo_with_cancel(
+        &src,
+        &out,
+        &settings,
+        &ExportRequest { quality: 50.0, overwrite_guard: Some(replace_guard.clone()), ..ExportRequest::default() },
+        Some(&cancel),
+    )
+    .unwrap_err();
+    assert!(matches!(err, grainy_engine::files::Error::Cancelled), "got: {err}");
+    assert_eq!(std::fs::read(&out).unwrap(), replaced_bytes);
+
+    // Watermark PNG input MUST never be overwritten even if it somehow had a receipt.
+    let wm_png = dir.path().join("logo.png");
+    export_photo(
+        &src,
+        &wm_png,
+        &settings,
+        &ExportRequest {
+            format: ExportFormat::Png,
+            overwrite_guard: Some(replace_guard.clone()),
+            ..ExportRequest::default()
+        },
+    )
+    .unwrap();
+    let wm_bytes = std::fs::read(&wm_png).unwrap();
+    let wm = Watermark {
+        kind: grainy_codecs::WatermarkKind::Image,
+        image_path: wm_png.to_string_lossy().into_owned(),
+        ..Watermark::default()
+    };
+    let err = export_photo(
+        &src,
+        &wm_png,
+        &settings,
+        &ExportRequest {
+            format: ExportFormat::Png,
+            watermark: wm,
+            overwrite_guard: Some(replace_guard.clone()),
+            ..ExportRequest::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("input file used by this export"), "got: {err}");
+    assert_eq!(std::fs::read(&wm_png).unwrap(), wm_bytes);
+
+    // External modification of `out` MUST refuse subsequent overwrite and keep user's bytes.
+    std::fs::write(&out, b"EXTERNALLY_EDITED").unwrap();
+    let err = export_photo(
+        &src,
+        &out,
+        &settings,
+        &ExportRequest { quality: 80.0, overwrite_guard: Some(replace_guard), ..ExportRequest::default() },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("changed after Grainy exported it"), "got: {err}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"EXTERNALLY_EDITED");
 }
 
 #[test]
@@ -602,7 +714,7 @@ fn options_off_export_matches_default_byte_for_byte() {
         max_file_size_kb: None,
         output_sharpen: OutputSharpen::default(),
         watermark: Watermark::default(),
-        overwrite: false,
+        overwrite_guard: None,
         ..ExportRequest::default()
     };
     export_photo(&src, &out_a, &settings, &req_a).unwrap();

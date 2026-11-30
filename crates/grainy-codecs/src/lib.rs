@@ -16,6 +16,7 @@ pub use grainy_core::export::{
     OutputSharpen, SharpenAmount, SharpenMedia, TiffCompression, Watermark, WatermarkAnchor, WatermarkFont,
     WatermarkKind,
 };
+pub use grainy_platform::export_safety::{OverwriteGuard, OverwriteRefusal};
 pub use metadata::{append_tiff_exif, export_exif, iptc_bytes, jpeg_iptc, read_metadata, xmp_metadata};
 pub use output_sharpen::{apply_output_sharpen, sharpen_params};
 pub use pixels::{
@@ -26,7 +27,7 @@ pub use raster::{
     decode_bitmap, load_image, load_image_with_decoder, thumbnail, DecodedBitmap, JpegDecoder, LoadOptions, LoadedImage,
 };
 pub use watermark::{anchor_origin, apply_watermark};
-pub use writer::{export_image, ExportFormat, ExportOptions};
+pub use writer::{export_image, export_image_with_cancel, ExportFormat, ExportOptions};
 
 use grainy_core::Image;
 use serde_json::{Map, Value};
@@ -49,6 +50,12 @@ pub enum Error {
     /// A decoder/encoder rejected the file or pixels.
     #[error("codec failed: {0}")]
     Codec(String),
+    /// Overwriting an existing destination was refused by the export safety gate.
+    #[error("{0}")]
+    OverwriteRefused(OverwriteRefusal),
+    /// Export was cancelled before committing the output file.
+    #[error("export cancelled")]
+    Cancelled,
 }
 
 /// Result of a port of `luma/engine.py`, `rasterio.py` or `colorio.py`.

@@ -38,6 +38,9 @@ pub enum Error {
     /// A cancelled job (`catalog_maintenance.Cancelled`, `folder_recovery.SearchIncomplete`).
     #[error("cancelled")]
     Cancelled,
+    /// Overwriting an existing destination was refused by the export safety gate.
+    #[error("{0}")]
+    OverwriteRefused(grainy_platform::export_safety::OverwriteRefusal),
 }
 
 /// Result of a library operation.
@@ -68,6 +71,7 @@ impl Error {
             Error::Data(_) => "DataError",
             Error::Sql(_) => "sqlite3.Error",
             Error::Cancelled => "Cancelled",
+            Error::OverwriteRefused(_) => "ValueError",
             Error::Catalog(grainy_catalog::Error::Invalid(_)) => "ValueError",
             Error::Catalog(grainy_catalog::Error::Sql(_)) => "sqlite3.Error",
             Error::Catalog(grainy_catalog::Error::Io(_)) => "OSError",

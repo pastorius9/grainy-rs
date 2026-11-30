@@ -27,6 +27,7 @@ grainy-sky = { path = "../grainy-sky" }
 grainy-lens = { path = "../grainy-lens" }
 grainy-imgproc = { path = "../grainy-imgproc" }
 grainy-codecs = { path = "../grainy-codecs" }
+grainy-platform = { path = "../grainy-platform" }
 ndarray.workspace = true
 rayon.workspace = true
 serde_json.workspace = true
