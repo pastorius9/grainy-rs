@@ -1051,7 +1051,7 @@ fn preview_loop(shared: &Shared) {
     }
     let mut prepare_at = None;
     loop {
-        let QueuedPreview { job, view, tile_roi } = {
+        let mut queued = {
             let mut queues = lock(&shared.queues);
             loop {
                 if shared.shutdown.load(Ordering::SeqCst) {
@@ -1103,6 +1103,26 @@ fn preview_loop(shared: &Shared) {
             }
         };
         shared.renders.fetch_add(1, Ordering::SeqCst);
+        // The first RAW decode can span several layout and monitor-profile updates.
+        // Use the newest compatible Fit request before allocating any GPU stage buffers.
+        let opening = caught(|| {
+            if state.sources.is_empty()
+                && queued.job.resolution == Resolution::Fit
+                && state.gpu.as_ref().is_some_and(|gpu| gpu.has_shared_device())
+            {
+                state.source(&queued.job)?;
+                if let Some(latest) = lock(&shared.queues).preview.take_if(|p| {
+                    p.job.resolution == Resolution::Fit
+                        && p.job.photo == queued.job.photo
+                        && p.job.path == queued.job.path
+                }) {
+                    queued = latest;
+                    grainy_core::timing::preview_event("opening_fit_coalesced", queued.job.id);
+                }
+            }
+            Ok(())
+        });
+        let QueuedPreview { job, view, tile_roi } = queued;
         let monitor = lock(&shared.monitor).clone();
         let soft_proof = lock(&shared.soft_proof).clone();
         let hdr_view = *lock(&shared.hdr_view);
@@ -1117,7 +1137,9 @@ fn preview_loop(shared: &Shared) {
         }
         let mut zoom_candidate = None;
         grainy_core::timing::preview_event(if tile_roi.is_some() { "worker_tile" } else { "worker_whole" }, job.id);
-        let reply = match caught(|| state.render(&job, monitor.as_ref(), &soft_proof, hdr_view, view, tile_roi)) {
+        let reply = match opening
+            .and_then(|()| caught(|| state.render(&job, monitor.as_ref(), &soft_proof, hdr_view, view, tile_roi)))
+        {
             Ok(mut frame) => {
                 if view.is_some() && frame.gpu.is_some() {
                     zoom_candidate = Some(frame.original);
