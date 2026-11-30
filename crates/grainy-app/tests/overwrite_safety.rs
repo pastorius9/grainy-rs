@@ -270,3 +270,21 @@ fn read_only_restored_library_exports_without_writing_receipts() {
     assert_eq!(std::fs::read(occupied).unwrap(), existing);
     assert_eq!(std::fs::read(receipt).unwrap(), bytes);
 }
+
+#[test]
+fn unreadable_original_list_at_start_preserves_the_occupied_output() {
+    let _turn = common::language_lock();
+    let mut lib = setup_library("invalid-original-list", &["garden.png", "second.png"]);
+    let catalog = lib.cx.doc.metadata_catalog().unwrap();
+    catalog.connection().execute("UPDATE photos SET path = '' WHERE id = 2", []).unwrap();
+    assert!(grainy_app::export::protected_originals_of(catalog).is_err());
+    let occupied = lib.out.join("garden.jpg");
+    std::fs::write(&occupied, b"an existing photo").unwrap();
+    for policy in [CollisionPolicy::Skip, CollisionPolicy::Rename] {
+        commands::start_export(&mut lib.cx, options(&lib.out, "JPEG", policy));
+        wait_export(&mut lib.cx);
+        assert!(!lib.cx.dialog_open("export_failures"));
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"an existing photo");
+        assert_eq!(lib.out.join("garden_2.jpg").is_file(), policy == CollisionPolicy::Rename);
+    }
+}
