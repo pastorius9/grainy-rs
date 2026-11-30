@@ -85,7 +85,7 @@ fn mcp_rejects_replace_and_preserves_camera_original_and_edited_exports() {
     let dir = TempDir::new();
     let (_service, _host, tools, photo) = setup_mcp(dir.path());
     let folder = photo.parent().unwrap();
-    let camera = folder.join("DSC_1234.JPG");
+    let camera = folder.join(if cfg!(windows) { "DSC_1234.JPG" } else { "DSC_1234.jpg" });
     std::fs::write(&camera, b"camera JPEG").unwrap();
     let mut args = json!({"ids":[1], "destination":"path", "path":folder, "format":"JPEG", "naming":"{stem}"});
     for policy in ["overwrite", "skip", "rename"] {

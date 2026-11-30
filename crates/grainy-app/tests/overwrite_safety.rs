@@ -78,7 +78,7 @@ fn options(folder: &Path, format: &str, collision: CollisionPolicy) -> ExportOpt
 fn camera_jpeg_next_to_imported_raw_survives_both_policies() {
     let _turn = common::language_lock();
     let mut lib = setup_library("paired-raw", &["DSC_1234.dng"]);
-    let camera = lib.src.join("DSC_1234.JPG");
+    let camera = lib.src.join(if cfg!(windows) { "DSC_1234.JPG" } else { "DSC_1234.jpg" });
     std::fs::write(&camera, b"camera JPEG").unwrap();
     for policy in [CollisionPolicy::Skip, CollisionPolicy::Rename] {
         commands::start_export(&mut lib.cx, options(&lib.src, "JPEG", policy));
@@ -229,4 +229,44 @@ fn queued_presets_preserve_changes_when_original_list_becomes_unreadable() {
     assert_eq!(outcome.outputs.len(), 2);
     assert_eq!(std::fs::read(occupied).unwrap(), b"photo copied during export");
     assert!(lib.out.join("incoming_2.jpg").is_file());
+}
+
+#[test]
+fn read_only_restored_library_exports_without_writing_receipts() {
+    let _turn = common::language_lock();
+    let mut lib = setup_library("restored-library", &["garden.png"]);
+    let opts = options(&lib.out, "JPEG", CollisionPolicy::Rename);
+    commands::start_export(&mut lib.cx, opts.clone());
+    wait_export(&mut lib.cx);
+    let occupied = lib.out.join("garden.jpg");
+    std::fs::copy(lib.src.join("garden.png"), &occupied).unwrap();
+    let existing = std::fs::read(&occupied).unwrap();
+    let restored = lib.out.parent().unwrap().join("restored");
+    let scratch = restored.with_file_name("scratch");
+    std::fs::create_dir(&restored).unwrap();
+    std::fs::create_dir(&scratch).unwrap();
+    let database = restored.join("catalog.sqlite");
+    lib.cx
+        .doc
+        .metadata_catalog()
+        .unwrap()
+        .connection()
+        .execute("VACUUM INTO ?1", [database.to_str().unwrap()])
+        .unwrap();
+    let receipt = restored.join("export_receipts.sqlite");
+    let future = rusqlite::Connection::open(&receipt).unwrap();
+    future.execute_batch("PRAGMA user_version=999; CREATE TABLE future(data BLOB)").unwrap();
+    drop(future);
+    let bytes = std::fs::read(&receipt).unwrap();
+    let mut doc = CatalogDocument::open_read_only(&restored, &scratch).unwrap();
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.select_photo(cx.doc.index_of(1).unwrap());
+    assert!(cx.doc.read_only());
+    commands::start_export(&mut cx, opts);
+    wait_export(&mut cx);
+    assert!(!cx.dialog_open("export_failures"));
+    assert!(lib.out.join("garden_2.jpg").is_file());
+    assert_eq!(std::fs::read(occupied).unwrap(), existing);
+    assert_eq!(std::fs::read(receipt).unwrap(), bytes);
 }
