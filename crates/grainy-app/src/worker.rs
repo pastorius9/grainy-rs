@@ -280,9 +280,11 @@ impl Renderer for Worker {
         let tile_roi = *lock(&self.shared.tile_roi);
         let warm = queues.idle_tile.take().and_then(|plan| {
             if plan.matches(&job, tile_roi) {
+                grainy_core::timing::preview_event("idle_tile_join", job.id);
                 plan.work.promote();
                 Some(plan)
             } else {
+                grainy_core::timing::preview_event("idle_tile_superseded", job.id);
                 plan.work.cancel();
                 None
             }
@@ -304,6 +306,7 @@ impl Renderer for Worker {
             return;
         }
         if let Some(old) = queues.idle_tile.take() {
+            grainy_core::timing::preview_event("idle_tile_disarmed", old.fit.id);
             old.work.cancel();
         }
         if let (Some(hint), Some(fit)) = (hint, self.last_preview.as_ref()) {

@@ -1126,9 +1126,7 @@ impl AppContext {
                 && frame.id == self.requests
                 && frame.photo == self.doc.current_id()
                 && self.dialogs.is_empty()
-                && self.renderer.idle()
-                && self.jobs.jobs_idle()
-                && !self.doc.listing_pending()
+                && !self.exporting()
                 && self.wanted.is_some_and(|w| w.preset_hover == 0 && w.crop == grainy_engine::Crop::Cropped)
                 && self.egui.input(|i| i.focused && i.viewport().minimized != Some(true)))
             .then_some(crate::render::ActualHint {
@@ -1139,7 +1137,12 @@ impl AppContext {
                 clipping: [self.clip_shadows, self.clip_highlights],
             })
         });
-        self.renderer.hint_actual(hint, self.egui.input(|i| !i.pointer.any_down()));
+        let allow_start = hint.is_some()
+            && self.renderer.idle()
+            && self.jobs.jobs_idle()
+            && !self.doc.listing_pending()
+            && self.egui.input(|i| !i.pointer.any_down());
+        self.renderer.hint_actual(hint, allow_start);
     }
 
     pub(crate) fn request_preview(&mut self) {
