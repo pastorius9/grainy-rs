@@ -1001,6 +1001,7 @@ impl ExportDialog {
                                 self.options.watermark.font = WatermarkFont::ALL[i];
                                 self.active_preset = None;
                             }
+                            widgets::muted(ui, &tr("대체 글꼴은 기기마다 다릅니다."));
                         });
                         row(ui, &tr("색상"), |ui| {
                             let [r, g, b] = self.options.watermark.color;
