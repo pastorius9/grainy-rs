@@ -403,7 +403,10 @@ pub fn export_folder(root: &Path, subfolder: Option<&Value>, own: &[PathBuf], cr
             let target = resolved(&child).map_err(io)?;
             let base = resolved(root).map_err(io)?;
             let parent = target.parent().map(path_text).unwrap_or_default();
-            if platform().path_key(&parent) != platform().path_key(&path_text(&base)) {
+            let resolved_name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if platform().path_key(&parent) != platform().path_key(&path_text(&base))
+                || platform().path_key(&resolved_name) != platform().path_key(s)
+            {
                 return Err(service(message));
             }
             target

@@ -567,6 +567,17 @@ pub fn resolve_safe_subfolder(base: &Path, subfolder: &str) -> Result<PathBuf, S
     if platform_path_key(&child_parent) != platform_path_key(&strip_verbatim_prefix(&resolved_base)) {
         return Err("subfolder must stay directly inside the chosen export folder".into());
     }
+    let resolved_name = resolved_child.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name_matches = match System::current() {
+        System::Windows => resolved_name.to_lowercase() == subfolder.to_lowercase(),
+        System::MacOs => {
+            resolved_name.nfc().collect::<String>().to_lowercase() == subfolder.nfc().collect::<String>().to_lowercase()
+        }
+        System::Other => resolved_name == subfolder,
+    };
+    if !name_matches {
+        return Err("subfolder must not be a symbolic link or junction".into());
+    }
     if user_paths::is_oracle_folder(&resolved_child, &Environment::current()) {
         return Err("the Python Grainy folder is read-only".into());
     }
@@ -1479,5 +1490,33 @@ mod tests {
             assert!(resolve_safe_subfolder(dir.path(), bad).is_err(), "expected rejection for subfolder {bad:?}");
         }
         assert!(resolve_safe_subfolder(dir.path(), "web").is_ok());
+
+        // NTFS junction (Windows) or directory symlink (Unix) subfolder pointing outside OR to a sibling
+        // inside the export folder MUST be rejected.
+        let outside = tempfile::tempdir().unwrap();
+        let sibling = dir.path().join("real_sibling");
+        fs::create_dir_all(&sibling).unwrap();
+        let j_out = dir.path().join("link_out");
+        let j_sib = dir.path().join("link_sib");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&j_out)
+            .arg(outside.path())
+            .output()
+            .is_ok_and(|o| o.status.success())
+            && std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&j_sib)
+                .arg(&sibling)
+                .output()
+                .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(outside.path(), &j_out).is_ok()
+            && std::os::unix::fs::symlink(&sibling, &j_sib).is_ok();
+        if linked {
+            assert!(resolve_safe_subfolder(dir.path(), "link_out").is_err(), "escaping link subfolder must fail");
+            assert!(resolve_safe_subfolder(dir.path(), "link_sib").is_err(), "sibling link subfolder must fail");
+        }
     }
 }
