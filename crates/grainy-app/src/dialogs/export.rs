@@ -57,6 +57,35 @@ impl SamplePhoto {
     }
 
     fn preview(&self, options: &ExportOptions) -> Result<String, String> {
+        use grainy_service::export::{export_plans_with_options, PlanAction};
+        let formatted = self.formatted_name(options)?;
+        if options.folder.is_empty() {
+            return Ok(formatted);
+        }
+        let base = std::path::Path::new(&options.folder);
+        crate::paths::writable(base).map_err(|e| e.to_string())?;
+        let folder = grainy_platform::export_safety::resolve_safe_subfolder(base, &options.subfolder)
+            .map_err(|_| tr("하위 폴더는 경로 구분자 없는 한 단계 폴더 이름만 입력할 수 있습니다."))?;
+        if !folder.try_exists().map_err(|_| tr("내보내기 폴더를 읽을 수 없습니다."))? {
+            return Ok(formatted);
+        }
+        let plans = export_plans_with_options(std::slice::from_ref(&self.record), &folder, &options.service())
+            .map_err(|_| tr("내보내기 폴더를 읽을 수 없습니다."))?;
+        let plan = &plans[0];
+        let file_name = std::path::Path::new(&plan.destination).file_name().unwrap_or_default().to_string_lossy();
+        let relative = if options.subfolder.is_empty() {
+            file_name.into_owned()
+        } else {
+            format!("{}/{file_name}", options.subfolder)
+        };
+        match &plan.action {
+            PlanAction::Skip => Ok(tr_with("{0} (건너뛰기)", &[&relative])),
+            PlanAction::Refuse(reason) => Err(tr(reason.korean_message())),
+            _ => Ok(relative),
+        }
+    }
+
+    fn formatted_name(&self, options: &ExportOptions) -> Result<String, String> {
         let values =
             grainy_service::export::name_values_ext(&self.record, &options.custom_text, &options.export_preset_name);
         let name = grainy_service::export::preview_filename(
@@ -93,6 +122,9 @@ pub struct ExportDialog {
     pub count: usize,
     /// First selected photo's metadata for live filename preview.
     pub sample: SamplePhoto,
+    // Directory enumeration can block on removable or network storage. Keep at most one lookup in flight.
+    preview_pending: Option<Receiver<(ExportOptions, Result<String, String>)>>,
+    preview_result: Option<(ExportOptions, std::time::Instant, Result<String, String>)>,
     /// Currently selected preset id (None = Custom / modified).
     pub active_preset: Option<String>,
     /// Whether multi-preset export mode is expanded.
@@ -126,6 +158,8 @@ impl ExportDialog {
             message: None,
             count,
             sample,
+            preview_pending: None,
+            preview_result: None,
             active_preset: None,
             multi_preset_mode: false,
             selected_presets: HashSet::new(),
@@ -138,6 +172,40 @@ impl ExportDialog {
             watermark_hex,
             size_limit_kb_draft,
         }
+    }
+
+    fn filename_example(&mut self, ctx: &egui::Context) -> Result<String, String> {
+        if let Some(pending) = &self.preview_pending {
+            match pending.try_recv() {
+                Ok((options, result)) => {
+                    self.preview_result = Some((options, std::time::Instant::now(), result));
+                    self.preview_pending = None;
+                }
+                Err(TryRecvError::Disconnected) => self.preview_pending = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        let cached = self.preview_result.as_ref().filter(|(options, _, _)| options == &self.options);
+        let interval = std::time::Duration::from_secs(2);
+        if !self.options.folder.is_empty() && self.preview_pending.is_none()
+            && cached.is_none_or(|(_, at, _)| at.elapsed() >= interval)
+        {
+            let (tx, rx) = channel();
+            let sample = self.sample.clone();
+            let options = self.options.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let result = sample.preview(&options);
+                if tx.send((options, result)).is_ok() {
+                    ctx.request_repaint();
+                }
+            });
+            self.preview_pending = Some(rx);
+        }
+        if !self.options.folder.is_empty() {
+            ctx.request_repaint_after(interval);
+        }
+        cached.map(|(_, _, result)| result.clone()).unwrap_or_else(|| self.sample.formatted_name(&self.options))
     }
 
     fn apply_preset(&mut self, preset: &ExportPreset) {
@@ -370,7 +438,7 @@ impl Dialog for ExportDialog {
                     // Live filename example
                     ui.horizontal(|ui| {
                         ui.add_space(LABEL_WIDTH + 6.0);
-                        match self.sample.preview(&self.options) {
+                        match self.filename_example(ui.ctx()) {
                             Ok(example) => {
                                 widgets::label(ui, &tr_with("예시: {0}", &[&example]), t::ACCENT, 11.5);
                             }
@@ -1262,6 +1330,22 @@ mod tests {
     use super::*;
     use crate::context::memory_document;
     use crate::render::TestCard;
+
+    #[test]
+    fn filename_example_uses_destination_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = ExportOptions {
+            folder: dir.path().to_string_lossy().into_owned(),
+            naming: "same".into(),
+            ..ExportOptions::default()
+        };
+        std::fs::write(dir.path().join("same.jpg"), b"camera").unwrap();
+        let sample = SamplePhoto::fallback();
+        assert_eq!(sample.preview(&options).unwrap(), "same_2.jpg");
+        let skip = ExportOptions { collision: CollisionPolicy::Skip, ..options };
+        let example = sample.preview(&skip).unwrap();
+        assert!(example.contains("same.jpg") && example != "same.jpg", "{example}");
+    }
 
     #[test]
     fn invalid_displayed_ink_cannot_be_saved_in_a_preset() {

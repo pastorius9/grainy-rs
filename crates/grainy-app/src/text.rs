@@ -612,6 +612,8 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("보관용 16비트 TIFF (LZW)", "Archival 16-bit TIFF (LZW)"),
     ("저장 위치 및 파일 이름", "Destination & Naming"),
     ("파일 형식 및 크기", "Format & Sizing"),
+    ("{0} (건너뛰기)", "{0} (skipped)"),
+    ("내보내기 폴더를 읽을 수 없습니다.", "Cannot read the export folder."),
     ("예시: {0}", "Example: {0}"),
     ("파일 이름 규칙을 확인해 주세요.", "Please check the filename pattern."),
     ("번호 붙이기 (안전)", "Add number (safe)"),
