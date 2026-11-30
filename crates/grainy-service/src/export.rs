@@ -5,10 +5,15 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use grainy_catalog::folders::Platform;
-use grainy_core::export::{CollisionPolicy, ExportSpec, OutputSharpen, TiffCompression, Watermark};
+use grainy_core::export::{CollisionPolicy, ExportSpec, OutputSharpen, TiffCompression, Watermark, WatermarkKind};
+use grainy_platform::export_safety::{
+    insert_protected_path, platform_path_key, preflight_file, preflight_original_pair, resolved_path,
+    sidecar_path_key as safe_sidecar_path_key, strip_verbatim_prefix, with_xmp_extension, OverwriteGuard,
+    OverwriteRefusal, ReceiptStore, TargetDisposition,
+};
 use serde_json::{json, Map, Value};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
@@ -48,13 +53,22 @@ fn is_device(name: &str) -> bool {
             && name.as_bytes()[3] != b'0')
 }
 
-/// `name.split('.')[0].strip().upper()`.
+/// `name.split('.')[0].strip().upper()`, normalizing superscript digits (`COM¹`, `LPT²`).
 fn device_part(name: &str) -> String {
-    strip(name.split('.').next().unwrap_or("")).to_uppercase()
+    strip(name.split('.').next().unwrap_or(""))
+        .to_uppercase()
+        .chars()
+        .map(|c| match c {
+            '¹' => '1',
+            '²' => '2',
+            '³' => '3',
+            other => other,
+        })
+        .collect()
 }
 
 fn unsafe_char(c: char) -> bool {
-    "<>:\"/\\|?*".contains(c) || (c as u32) < 32
+    "<>:\"/\\|?*".contains(c) || c.is_control()
 }
 
 /// `str.translate(UNSAFE)`: path and control characters become '_'.
@@ -383,6 +397,9 @@ pub fn export_folder(root: &Path, subfolder: Option<&Value>, own: &[PathBuf], cr
             if owned_as_written(own, &child) {
                 return Err(service(format!("the export folder is inside {OWN_TEXT}")));
             }
+            if std::fs::symlink_metadata(&child).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(service(message));
+            }
             let target = resolved(&child).map_err(io)?;
             let base = resolved(root).map_err(io)?;
             let parent = target.parent().map(path_text).unwrap_or_default();
@@ -553,17 +570,74 @@ fn sidecar(name: &str) -> String {
     format!("{}.xmp", &name[..name.len().saturating_sub(suffix.len())])
 }
 
+/// Structured reason why [`export_plans_with_options`] refused to plan an export item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanRefusal {
+    /// Rejected by the shared overwrite safety gate.
+    Overwrite(OverwriteRefusal),
+    /// Two photos in the same export batch resolved to the same filename.
+    BatchCollision,
+    /// Two presets in a multi-preset export resolved to the same filename.
+    MultiPresetCollision,
+    /// Resolved output path would escape the chosen export folder.
+    PathEscape,
+}
+
+impl PlanRefusal {
+    /// Stable English message for MCP protocol, CLI and logs.
+    pub fn english_message(&self) -> &'static str {
+        match self {
+            Self::Overwrite(r) => r.english_message(),
+            Self::BatchCollision => {
+                "two exported photos resolved to the same filename; include {stem} or {n} in the naming pattern"
+            }
+            Self::MultiPresetCollision => {
+                "multiple presets resolved to the same filename; use distinct naming patterns or subfolders"
+            }
+            Self::PathEscape => "cannot export outside the chosen export folder",
+        }
+    }
+
+    /// Korean source message matching `grainy-app/src/text.rs` translation keys.
+    pub fn korean_message(&self) -> &'static str {
+        match self {
+            Self::Overwrite(r) => r.korean_message(),
+            Self::BatchCollision => {
+                "두 사진의 내보내기 파일 이름이 겹칩니다. 파일 이름 규칙에 {stem} 또는 {n}을 넣어 주세요."
+            }
+            Self::MultiPresetCollision => {
+                "여러 프리셋의 내보내기 파일 이름이 겹칩니다. 프리셋마다 다른 파일 이름 규칙이나 하위 폴더를 지정해 주세요."
+            }
+            Self::PathEscape => "선택한 내보내기 폴더 바깥으로는 저장할 수 없습니다.",
+        }
+    }
+
+    pub fn message(&self, english: bool) -> &'static str {
+        if english {
+            self.english_message()
+        } else {
+            self.korean_message()
+        }
+    }
+}
+
+impl std::fmt::Display for PlanRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.english_message())
+    }
+}
+
 /// Action decided by [`export_plans_with_options`] for one export item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanAction {
     /// Write a new file (exclusive create).
     Write,
-    /// Atomically replace an existing non-original exported file.
+    /// Atomically replace an existing verified earlier Grainy export.
     Overwrite,
     /// Skip because a file already exists at this destination and collision policy is `Skip`.
     Skip,
-    /// Refuse to export this item (e.g. destination is a protected original photo or collides in-batch).
-    Refuse(String),
+    /// Refuse to export this item (e.g. unproven file, protected original, or collision in-batch).
+    Refuse(PlanRefusal),
 }
 
 /// Planned destination and action for a single record.
@@ -578,12 +652,6 @@ pub struct ExportPlan {
 pub fn original_path_key(path: &Path) -> String {
     let real = resolved(path).unwrap_or_else(|_| path.to_path_buf());
     platform().path_key(&path_text(&real))
-}
-
-fn sidecar_path_key(path: &Path) -> String {
-    let real = resolved(path).unwrap_or_else(|_| path.to_path_buf());
-    let side = real.with_extension("xmp");
-    platform().path_key(&path_text(&side))
 }
 
 /// Port of `photo_service.export_plans`: `(record, destination)` with names reserved in memory only.
@@ -621,8 +689,19 @@ pub fn export_plans(records: &[Value], folder: &Path, format: &str, naming: &str
 }
 
 /// Full collision-aware export planner honouring sequence start, extended tokens, collision policy
-/// (`Rename` / `Skip` / `Overwrite`), and unconditional protection of original photos.
+/// (`Rename` / `Skip` / `Overwrite`), verified overwrite receipts, and unconditional protection of original photos.
 pub fn export_plans_with_options(records: &[Value], folder: &Path, options: &ExportOptions) -> Result<Vec<ExportPlan>> {
+    export_plans_with_reserved(records, folder, options, &mut HashSet::new())
+}
+
+/// Like [`export_plans_with_options`], tracking claimed output paths across multiple batches in a
+/// multi-preset export so two presets resolving to the same filename never overwrite each other.
+pub fn export_plans_with_reserved(
+    records: &[Value],
+    folder: &Path,
+    options: &ExportOptions,
+    external_reserved: &mut HashSet<String>,
+) -> Result<Vec<ExportPlan>> {
     let mut existing: HashSet<String> = HashSet::new();
     if folder.is_dir() {
         for entry in std::fs::read_dir(folder).map_err(|e| Error::Failed(Failure::io(&e)))? {
@@ -630,38 +709,39 @@ pub fn export_plans_with_options(records: &[Value], folder: &Path, options: &Exp
             existing.insert(key(&entry.file_name().to_string_lossy()));
         }
     }
-    let mut protected: HashSet<String> = options.protected_originals.clone();
-    let mut protected_sidecars: HashSet<String> = HashSet::new();
-    for orig in &options.protected_originals {
-        protected_sidecars.insert(sidecar_path_key(Path::new(orig)));
-    }
-    for record in records {
-        if let Ok(src) = crate::text_of(record, "path") {
-            let p = Path::new(src);
-            protected.insert(platform().path_key(src));
-            protected.insert(original_path_key(p));
-            protected_sidecars.insert(sidecar_path_key(p));
-        }
-    }
+    let guard = options.build_guard(records, options.collision == CollisionPolicy::Overwrite);
 
     let folder_text = path_text(folder);
+    let folder_resolved = resolved_path(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let folder_resolved_key = platform_path_key(&strip_verbatim_prefix(&folder_resolved));
     let sep = if cfg!(windows) { "\\" } else { "/" };
     let seq_start = i64::from(options.sequence_start.max(1));
     let mut batch_targets: HashSet<String> = HashSet::new();
     let mut plans = Vec::with_capacity(records.len());
 
+    let resolved_child_key = |filename: &str| -> String {
+        let joined = folder_resolved.join(filename);
+        platform_path_key(&strip_verbatim_prefix(&joined))
+    };
+
+    let stays_in_folder = |filename: &str, dest: &str| -> bool {
+        if filename.is_empty() || filename == "." || filename == ".." || filename.contains(['/', '\\', '\0']) {
+            return false;
+        }
+        Path::new(dest).parent().is_some_and(|parent| {
+            let p = resolved_path(parent).unwrap_or_else(|_| parent.to_path_buf());
+            platform_path_key(&strip_verbatim_prefix(&p)) == folder_resolved_key
+        })
+    };
+
     let is_protected = |dest: &str, side_dest: &str| -> bool {
         let dp = Path::new(dest);
-        if protected.contains(&platform().path_key(dest)) || protected.contains(&original_path_key(dp)) {
+        if guard.is_protected_original(dp) || guard.is_protected_auxiliary(dp) {
             return true;
         }
         if options.format == "Original" {
             let sp = Path::new(side_dest);
-            if protected.contains(&platform().path_key(side_dest))
-                || protected.contains(&original_path_key(sp))
-                || protected_sidecars.contains(&platform().path_key(side_dest))
-                || protected_sidecars.contains(&original_path_key(sp))
-            {
+            if guard.is_protected_original(sp) || guard.is_protected_sidecar(sp) || guard.is_protected_auxiliary(sp) {
                 return true;
             }
         }
@@ -677,22 +757,38 @@ pub fn export_plans_with_options(records: &[Value], folder: &Path, options: &Exp
         match options.collision {
             CollisionPolicy::Rename => {
                 let mut index = 1;
-                let (name, side, dest) = loop {
+                let (name, side, dest, dest_key, side_key) = loop {
                     let name = safe_filename(&stem, &suffix, index);
                     let side = sidecar(&name);
                     let dest = path_str(&format!("{folder_text}{sep}{name}"));
                     let side_dest = path_str(&format!("{folder_text}{sep}{side}"));
-                    let name_taken = existing.contains(&key(&name)) || batch_targets.contains(&key(&name));
+                    let dest_key = resolved_child_key(&name);
+                    let side_key = resolved_child_key(&side);
+                    let name_taken = existing.contains(&key(&name))
+                        || batch_targets.contains(&key(&name))
+                        || external_reserved.contains(&dest_key);
                     let side_taken = options.format == "Original"
-                        && (existing.contains(&key(&side)) || batch_targets.contains(&key(&side)));
+                        && (existing.contains(&key(&side))
+                            || batch_targets.contains(&key(&side))
+                            || external_reserved.contains(&side_key));
                     if !name_taken && !side_taken && !is_protected(&dest, &side_dest) {
-                        break (name, side, dest);
+                        break (name, side, dest, dest_key, side_key);
                     }
                     index += 1;
                 };
+                if !stays_in_folder(&name, &dest) {
+                    plans.push(ExportPlan {
+                        record: record.clone(),
+                        destination: dest,
+                        action: PlanAction::Refuse(PlanRefusal::PathEscape),
+                    });
+                    continue;
+                }
                 batch_targets.insert(key(&name));
+                external_reserved.insert(dest_key);
                 if options.format == "Original" {
                     batch_targets.insert(key(&side));
+                    external_reserved.insert(side_key);
                 }
                 plans.push(ExportPlan { record: record.clone(), destination: dest, action: PlanAction::Write });
             }
@@ -701,15 +797,31 @@ pub fn export_plans_with_options(records: &[Value], folder: &Path, options: &Exp
                 let side = sidecar(&name);
                 let dest = path_str(&format!("{folder_text}{sep}{name}"));
                 let side_dest = path_str(&format!("{folder_text}{sep}{side}"));
-                let name_taken = existing.contains(&key(&name)) || batch_targets.contains(&key(&name));
+                if !stays_in_folder(&name, &dest) {
+                    plans.push(ExportPlan {
+                        record: record.clone(),
+                        destination: dest,
+                        action: PlanAction::Refuse(PlanRefusal::PathEscape),
+                    });
+                    continue;
+                }
+                let dest_key = resolved_child_key(&name);
+                let side_key = resolved_child_key(&side);
+                let name_taken = existing.contains(&key(&name))
+                    || batch_targets.contains(&key(&name))
+                    || external_reserved.contains(&dest_key);
                 let side_taken = options.format == "Original"
-                    && (existing.contains(&key(&side)) || batch_targets.contains(&key(&side)));
+                    && (existing.contains(&key(&side))
+                        || batch_targets.contains(&key(&side))
+                        || external_reserved.contains(&side_key));
                 let action = if name_taken || side_taken || is_protected(&dest, &side_dest) {
                     PlanAction::Skip
                 } else {
                     batch_targets.insert(key(&name));
+                    external_reserved.insert(dest_key);
                     if options.format == "Original" {
                         batch_targets.insert(key(&side));
+                        external_reserved.insert(side_key);
                     }
                     PlanAction::Write
                 };
@@ -720,28 +832,41 @@ pub fn export_plans_with_options(records: &[Value], folder: &Path, options: &Exp
                 let side = sidecar(&name);
                 let dest = path_str(&format!("{folder_text}{sep}{name}"));
                 let side_dest = path_str(&format!("{folder_text}{sep}{side}"));
-                let action = if is_protected(&dest, &side_dest) {
-                    PlanAction::Refuse("cannot overwrite an original photo".into())
+                let dest_key = resolved_child_key(&name);
+                let side_key = resolved_child_key(&side);
+                let action = if !stays_in_folder(&name, &dest)
+                    || (options.format == "Original" && !stays_in_folder(&side, &side_dest))
+                {
+                    PlanAction::Refuse(PlanRefusal::PathEscape)
                 } else if batch_targets.contains(&key(&name))
                     || (options.format == "Original" && batch_targets.contains(&key(&side)))
                 {
-                    PlanAction::Refuse(
-                        "two exported photos resolved to the same filename; include {stem} or {n} in the naming pattern"
-                            .into(),
-                    )
-                } else {
-                    batch_targets.insert(key(&name));
-                    if options.format == "Original" {
-                        batch_targets.insert(key(&side));
+                    PlanAction::Refuse(PlanRefusal::BatchCollision)
+                } else if external_reserved.contains(&dest_key)
+                    || (options.format == "Original" && external_reserved.contains(&side_key))
+                {
+                    PlanAction::Refuse(PlanRefusal::MultiPresetCollision)
+                } else if options.format == "Original" {
+                    match preflight_original_pair(Path::new(&dest), Path::new(&side_dest), Path::new(path), &guard) {
+                        Ok((TargetDisposition::CreateNew, TargetDisposition::CreateNew)) => PlanAction::Write,
+                        Ok(_) => PlanAction::Overwrite,
+                        Err(refusal) => PlanAction::Refuse(PlanRefusal::Overwrite(refusal)),
                     }
-                    let replacing = existing.contains(&key(&name))
-                        || (options.format == "Original" && existing.contains(&key(&side)));
-                    if replacing {
-                        PlanAction::Overwrite
-                    } else {
-                        PlanAction::Write
+                } else {
+                    match preflight_file(Path::new(&dest), Some(Path::new(path)), &guard, false) {
+                        Ok(TargetDisposition::CreateNew) => PlanAction::Write,
+                        Ok(TargetDisposition::ReplaceVerified) => PlanAction::Overwrite,
+                        Err(refusal) => PlanAction::Refuse(PlanRefusal::Overwrite(refusal)),
                     }
                 };
+                if matches!(action, PlanAction::Write | PlanAction::Overwrite) {
+                    batch_targets.insert(key(&name));
+                    external_reserved.insert(dest_key);
+                    if options.format == "Original" {
+                        batch_targets.insert(key(&side));
+                        external_reserved.insert(side_key);
+                    }
+                }
                 plans.push(ExportPlan { record: record.clone(), destination: dest, action });
             }
         }
@@ -867,7 +992,7 @@ pub fn planned_size(record: &Value, longest: &Longest, probe: Probe<'_>) -> Resu
 }
 
 /// Port of `photo_service.export_records`'s options (the keyword arguments of the oracle).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ExportOptions {
     /// `format` (`JPEG`, `PNG`, …, or `Original`).
     pub format: String,
@@ -907,7 +1032,37 @@ pub struct ExportOptions {
     pub export_preset_name: String,
     /// Platform path keys of original photos that must never be overwritten.
     pub protected_originals: HashSet<String>,
+    /// Receipt store used to verify unchanged earlier exports and record newly written exports.
+    pub receipts: Option<Arc<dyn ReceiptStore>>,
 }
+
+impl std::fmt::Debug for ExportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportOptions")
+            .field("format", &self.format)
+            .field("quality", &self.quality)
+            .field("jxl_lossless", &self.jxl_lossless)
+            .field("jxl_8bit", &self.jxl_8bit)
+            .field("longest", &self.longest)
+            .field("color_space", &self.color_space)
+            .field("keep_metadata", &self.keep_metadata)
+            .field("naming", &self.naming)
+            .field("grayscale", &self.grayscale)
+            .field("dither", &self.dither)
+            .field("tiff_compression", &self.tiff_compression)
+            .field("max_file_size_kb", &self.max_file_size_kb)
+            .field("output_sharpen", &self.output_sharpen)
+            .field("watermark", &self.watermark)
+            .field("custom_text", &self.custom_text)
+            .field("sequence_start", &self.sequence_start)
+            .field("collision", &self.collision)
+            .field("export_preset_name", &self.export_preset_name)
+            .field("protected_originals", &self.protected_originals.len())
+            .field("has_receipts", &self.receipts.is_some())
+            .finish()
+    }
+}
+
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
@@ -930,6 +1085,7 @@ impl Default for ExportOptions {
             collision: CollisionPolicy::Rename,
             export_preset_name: String::new(),
             protected_originals: HashSet::new(),
+            receipts: None,
         }
     }
 }
@@ -961,7 +1117,36 @@ impl ExportOptions {
             collision: spec.collision,
             export_preset_name: export_preset_name.into(),
             protected_originals,
+            receipts: None,
         }
+    }
+
+    /// Build the shared [`OverwriteGuard`] protecting all catalog originals, batch sources, their
+    /// sidecars, and any active image watermark PNG.
+    pub fn build_guard(&self, records: &[Value], allow_replace: bool) -> Arc<OverwriteGuard> {
+        let mut protected_originals = self.protected_originals.clone();
+        let mut protected_sidecars = HashSet::new();
+        for orig in &self.protected_originals {
+            protected_sidecars.insert(safe_sidecar_path_key(Path::new(orig)));
+        }
+        for record in records {
+            if let Ok(src) = crate::text_of(record, "path") {
+                let p = Path::new(src);
+                insert_protected_path(&mut protected_originals, p);
+                insert_protected_path(&mut protected_sidecars, &with_xmp_extension(p));
+            }
+        }
+        let mut protected_auxiliary = HashSet::new();
+        if self.watermark.kind == WatermarkKind::Image && !self.watermark.image_path.trim().is_empty() {
+            insert_protected_path(&mut protected_auxiliary, Path::new(self.watermark.image_path.trim()));
+        }
+        Arc::new(OverwriteGuard::new(
+            protected_originals,
+            protected_sidecars,
+            protected_auxiliary,
+            allow_replace,
+            self.receipts.clone(),
+        ))
     }
 }
 
@@ -976,8 +1161,10 @@ pub struct ExportJob<'a> {
     pub options: &'a ExportOptions,
     /// `longest or None`.
     pub longest: Option<&'a Longest>,
-    /// Explicitly authorized by the planner to atomically replace an earlier non-original export.
-    pub overwrite: bool,
+    /// Shared overwrite safety guard enforced as close to the file replace as possible.
+    pub guard: Arc<OverwriteGuard>,
+    /// Optional cooperative cancel flag checked during render and immediately before file replace.
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 /// What [`export_records`] needs from the codecs: write one new file and give its `(width, height)`.
@@ -987,14 +1174,18 @@ pub trait Exporter: Sync {
     fn export_image(&self, job: &ExportJob<'_>) -> std::result::Result<Value, Failure>;
     /// `quick_export.copy_original(record, destination)` for the `Original` format.
     fn copy_original(&self, record: &Value, destination: &Path) -> std::result::Result<Value, Failure>;
-    /// Copy original file + `.xmp` sidecar when planner explicitly authorizes replacing an earlier export.
-    fn copy_original_with_overwrite(
+    /// Copy original file + `.xmp` sidecar enforcing [`OverwriteGuard`] and cooperative `cancel`.
+    fn copy_original_with_guard(
         &self,
         record: &Value,
         destination: &Path,
-        overwrite: bool,
+        guard: &OverwriteGuard,
+        cancel: Option<&AtomicBool>,
     ) -> std::result::Result<Value, Failure> {
-        let _ = overwrite;
+        if guard.allow_replace {
+            return Err(Failure::new("OverwriteRefused", OverwriteRefusal::OverwriteNotAllowed.english_message()));
+        }
+        let _ = cancel;
         self.copy_original(record, destination)
     }
     /// Optional per-worker wrapper used by parallel batch exports to scope thread pools and reusable
@@ -1035,7 +1226,34 @@ pub fn export_records(
     english: bool,
     workers: usize,
 ) -> Result<Value> {
-    let plans = export_plans_with_options(records, folder, options)?;
+    export_records_with_reserved(
+        records,
+        folder,
+        options,
+        cancel,
+        progress,
+        exporter,
+        english,
+        workers,
+        &mut HashSet::new(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_records_with_reserved(
+    records: &[Value],
+    folder: &Path,
+    options: &ExportOptions,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(usize) + Sync)>,
+    exporter: &dyn Exporter,
+    english: bool,
+    workers: usize,
+    external_reserved: &mut HashSet<String>,
+) -> Result<Value> {
+    let plans = export_plans_with_reserved(records, folder, options, external_reserved)?;
+    let write_guard = options.build_guard(records, false);
+    let replace_guard = options.build_guard(records, true);
     let state = Mutex::new((0usize, 0usize)); // done, skipped
     let one = |plan: &ExportPlan| -> Outcome {
         let record = &plan.record;
@@ -1052,33 +1270,30 @@ pub fn export_records(
             finish();
             return (None, None);
         }
-        let overwrite = match &plan.action {
+        let guard = match &plan.action {
             PlanAction::Skip => {
                 state.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
                 finish();
                 return (None, None);
             }
-            PlanAction::Refuse(reason) => {
+            PlanAction::Refuse(refusal) => {
                 finish();
-                return (None, Some(format!("{}: {reason}", text(get(record, "name")))));
+                return (None, Some(format!("{}: {}", text(get(record, "name")), refusal.message(english))));
             }
-            PlanAction::Write => false,
-            PlanAction::Overwrite => true,
+            PlanAction::Write => write_guard.clone(),
+            PlanAction::Overwrite => replace_guard.clone(),
         };
         let path = Path::new(destination);
         let result = if options.format == "Original" {
-            if overwrite {
-                exporter.copy_original_with_overwrite(record, path, true)
-            } else {
-                exporter.copy_original(record, path)
-            }
+            exporter.copy_original_with_guard(record, path, &guard, cancel)
         } else {
             let job = ExportJob {
                 record,
                 destination: path,
                 options,
                 longest: options.longest.truthy().then_some(&options.longest),
-                overwrite,
+                guard,
+                cancel,
             };
             exporter.export_image(&job)
         };
@@ -1098,6 +1313,10 @@ pub fn export_records(
                         (None, Some(failure_text(record, &failure, english)))
                     }
                 }
+            }
+            Err(failure) if failure.kind == "Cancelled" => {
+                state.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                (None, None)
             }
             Err(failure) => (None, Some(failure_text(record, &failure, english))),
         };
@@ -1137,7 +1356,8 @@ pub fn export_records(
 }
 
 /// Run one or more `(folder, ExportOptions)` batches over `records` in a single export run
-/// (multi-preset export), reporting cumulative progress across all batches.
+/// (multi-preset export), reporting cumulative progress across all batches and preventing two
+/// presets from overwriting each other's output within the same run.
 #[allow(clippy::too_many_arguments)]
 pub fn export_batches(
     records: &[Value],
@@ -1158,6 +1378,7 @@ pub fn export_batches(
     let mut all_outputs: Vec<Value> = Vec::new();
     let mut all_failures: Vec<Value> = Vec::new();
     let mut total_skipped = 0usize;
+    let mut external_reserved: HashSet<String> = HashSet::new();
     for (idx, (folder, options)) in batches.iter().enumerate() {
         let base = idx * records.len();
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
@@ -1173,7 +1394,7 @@ pub fn export_batches(
                 p(base + done);
             }
         };
-        let sub = export_records(
+        let sub = export_records_with_reserved(
             records,
             folder,
             options,
@@ -1182,6 +1403,7 @@ pub fn export_batches(
             exporter,
             english,
             workers,
+            &mut external_reserved,
         )?;
         if let Some(arr) = sub.get("outputs").and_then(Value::as_array) {
             all_outputs.extend(arr.iter().cloned());
@@ -1196,7 +1418,8 @@ pub fn export_batches(
 
 fn failure_text(record: &Value, failure: &Failure, english: bool) -> String {
     let detail = if english {
-        if failure.message.starts_with("JPEG file-size limit")
+        if failure.kind == "OverwriteRefused"
+            || failure.message.starts_with("JPEG file-size limit")
             || failure.message.starts_with("cannot overwrite")
             || failure.message.starts_with("watermark ")
         {
