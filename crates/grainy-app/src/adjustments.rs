@@ -150,6 +150,11 @@ pub static ADJUSTMENTS: [Spec; 58] = [
     s("straighten", "수평 맞추기", -45.0, 45.0, 10.0, Z, Crop),
 ];
 
+pub const PRESET_AMOUNT: Spec = s("preset_amount", "프리셋 강도", 0.0, 200.0, 10.0, V(100.0), Panel("presets"));
+pub const PROFILE_AMOUNT: Spec = s("profile_amount", "프로파일 강도", 0.0, 200.0, 10.0, V(100.0), Panel("calibration"));
+pub const DCP_AMOUNT: Spec = s("dcp_amount", "프로파일 강도", 0.0, 200.0, 10.0, V(100.0), Panel("basic"));
+pub const SHADOWS_TINT: Spec = s("shadows_tint", "그림자 색조", -100.0, 100.0, 10.0, Z, Panel("calibration"));
+
 /// The slider of `key`.
 pub fn spec(key: &str) -> Option<&'static Spec> {
     ADJUSTMENTS.iter().find(|a| a.key == key)

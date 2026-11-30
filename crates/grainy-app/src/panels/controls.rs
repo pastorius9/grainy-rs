@@ -32,13 +32,14 @@ impl AppContext {
     /// One slider row on its settings key: live values while dragging, one undo step when released.
     pub fn slider(&mut self, ui: &mut Ui, spec: &Spec, enabled: bool) {
         let value = self.settings().f64(spec.key);
-        let event = widgets::adjustment(ui, spec, value, enabled);
+        let origin = self.edit_state().origin().f64(spec.key);
+        let event = widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, enabled);
         self.apply_row(spec.key, event);
     }
 
     /// A slider on `key[index]` or `key[index][column]`.
     pub fn list_slider(&mut self, ui: &mut Ui, spec: &Spec, label: &str, index: usize, column: Option<usize>) {
-        let list = self.settings().value(spec.key).clone();
+        let list = self.settings().value(spec.key);
         let entry = match column {
             Some(c) => &list[index][c],
             None => &list[index],
@@ -48,9 +49,11 @@ impl AppContext {
             Some(c) => format!("{}.{index}.{c}", spec.key),
             None => format!("{}.{index}", spec.key),
         };
-        let event = widgets::adjustment_row(ui, &id, &tr(label), spec, value, true);
+        let base = &self.edit_state().origin().value(spec.key)[index];
+        let origin = column.map_or(base, |c| &base[c]).as_f64().unwrap_or_default();
+        let event = widgets::meter(ui, &id, &tr(label), spec, value, origin, true);
         if let Some(new) = event.set {
-            let mut list = list;
+            let mut list = list.clone();
             let slot = match column {
                 Some(c) => list.get_mut(index).and_then(|row| row.get_mut(c)),
                 None => list.get_mut(index),
@@ -107,13 +110,7 @@ pub fn placeholder(ui: &mut Ui, title: &str, height: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
-    painter.rect(
-        rect,
-        CornerRadius::ZERO,
-        t::HISTOGRAM_BG,
-        Stroke::new(1.0, crate::theme::GROOVE),
-        StrokeKind::Inside,
-    );
+    painter.rect(rect, CornerRadius::ZERO, t::HISTOGRAM_BG, Stroke::new(1.0, crate::theme::GROOVE), StrokeKind::Inside);
     for i in 1..4 {
         let x = rect.left() + rect.width() * i as f32 / 4.0;
         let y = rect.top() + rect.height() * i as f32 / 4.0;

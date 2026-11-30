@@ -160,10 +160,10 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
         Some(Click::Preset(name)) => presets::apply(cx, &name),
         None => {}
     }
-    if let Some(mut amount) = presets::amount(cx) {
-        let slider = ui.add(egui::Slider::new(&mut amount, 0.0..=200.0).suffix("%").text(tr("프리셋 강도")));
-        if slider.changed() || slider.drag_stopped() {
-            presets::change_amount(cx, amount, !slider.dragged());
+    if let Some(amount) = presets::amount(cx) {
+        let event = widgets::adjustment(ui, &crate::adjustments::PRESET_AMOUNT, amount, true);
+        if event.set.is_some() || event.commit {
+            presets::change_amount(cx, event.set.unwrap_or(amount), event.commit);
         }
     }
     if Button::new(&tr("현재 보정을 프리셋으로 저장")).width(width).show(ui).clicked() {

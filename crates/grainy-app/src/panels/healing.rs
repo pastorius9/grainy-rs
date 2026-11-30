@@ -19,7 +19,7 @@ pub const RADIUS: Spec = Spec {
     low: 0.002,
     high: 0.12,
     scale: 1000.0,
-    reset: Reset::Zero,
+    reset: Reset::Value(0.015),
     place: Place::Panel("healing"),
 };
 
@@ -30,7 +30,7 @@ pub const FEATHER: Spec = Spec {
     low: 0.0,
     high: 100.0,
     scale: 1.0,
-    reset: Reset::Zero,
+    reset: Reset::Value(60.0),
     place: Place::Panel("healing"),
 };
 

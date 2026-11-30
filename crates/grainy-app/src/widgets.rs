@@ -18,8 +18,10 @@ use eframe::egui::{
 pub fn brackets(painter: &egui::Painter, rect: Rect, arm: f32) {
     let arm = arm.min(rect.width() * 0.35).min(rect.height() * 0.35);
     for (corner, dx, dy) in [
-        (rect.left_top(), arm, arm), (rect.right_top(), -arm, arm),
-        (rect.left_bottom(), arm, -arm), (rect.right_bottom(), -arm, -arm),
+        (rect.left_top(), arm, arm),
+        (rect.right_top(), -arm, arm),
+        (rect.left_bottom(), arm, -arm),
+        (rect.right_bottom(), -arm, -arm),
     ] {
         let points = [corner + Vec2::new(dx, 0.0), corner, corner + Vec2::new(0.0, dy)];
         for (width, color) in [(4.0, t::WINDOW), (2.0, Color32::WHITE)] {
@@ -155,11 +157,9 @@ impl<'a> Button<'a> {
         let pressed = self.enabled && response.is_pointer_button_down_on();
         let (fill, border, text) = match self.kind {
             Kind::Primary => (if hover { t::PRIMARY_HOVER } else { t::PRIMARY }, None, t::PRIMARY_TEXT),
-            Kind::Feedback if pressed => (
-                crate::theme::CHECKED,
-                Some(t::FEEDBACK_HOVER_BORDER),
-                crate::theme::CHECKED_TEXT,
-            ),
+            Kind::Feedback if pressed => {
+                (crate::theme::CHECKED, Some(t::FEEDBACK_HOVER_BORDER), crate::theme::CHECKED_TEXT)
+            }
             Kind::Feedback if hover => (t::FEEDBACK_HOVER, Some(t::FEEDBACK_HOVER_BORDER), t::FEEDBACK_HOVER_TEXT),
             Kind::Feedback => (Color32::TRANSPARENT, Some(t::FEEDBACK_BORDER), t::FEEDBACK_TEXT),
             _ if !self.enabled => (t::BUTTON, Some(crate::theme::PANEL_HEADER_LINE), t::BUTTON_DISABLED_TEXT),
@@ -322,7 +322,13 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
     response.widget_info(move || WidgetInfo::selected(Role::CheckBox, enabled, checked, accessible.clone()));
     let indicator = Rect::from_center_size(Pos2::new(rect.left() + 6.5, rect.center().y), Vec2::splat(13.0));
     let border = if response.hovered() { t::BUTTON_HOVER_BORDER } else { t::INPUT_BORDER };
-    ui.painter().rect(indicator, 3, if checked { t::TEXT } else { t::INPUT_BG }, Stroke::new(1.0, border), StrokeKind::Inside);
+    ui.painter().rect(
+        indicator,
+        3,
+        if checked { t::TEXT } else { t::INPUT_BG },
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
     if *value {
         let c = indicator.center();
         let stroke = Stroke::new(1.6, t::PRIMARY_TEXT);
@@ -394,8 +400,6 @@ struct Grab {
     offset: f32,
 }
 
-/// Width of the label column in a compact row (`Adjustment.compact`).
-pub const LABEL_WIDTH: f32 = 88.0;
 /// Width of the number field in a compact row.
 pub const VALUE_WIDTH: f32 = 55.0;
 
@@ -408,41 +412,39 @@ pub fn adjustment(ui: &mut Ui, spec: &Spec, value: f64, enabled: bool) -> RowEve
 
 /// [`adjustment`] for a row whose label and id are given (rows bound to list entries).
 pub fn adjustment_row(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, enabled: bool) -> RowEvent {
+    meter(ui, id, label, spec, value, spec.reset_value(), enabled)
+}
+
+/// The origin is a displayed value, in the same units as the needle. It may come from
+/// a RAW import rule, the camera's as-shot white, or a selected entry of a compound setting.
+pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin: f64, enabled: bool) -> RowEvent {
     let mut event = RowEvent::default();
     let width = ui.available_width();
-    let text_color = if enabled { t::TEXT } else { t::BUTTON_DISABLED_TEXT };
-    let label_galley = wrapped(ui, label, t::font(t::FONT_SIZE), text_color, LABEL_WIDTH);
     let compact = t::in_develop_column(ui);
-    let field_height = if compact { 18.0 } else { 21.0 };
-    let height = label_galley.size().y.max(if compact { 18.0 } else { 23.0 }) + 2.0;
-    let (rect, label_response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let inner = rect.shrink2(Vec2::new(0.0, 1.0));
+    let short = ui.ctx().content_rect().height() <= 860.0;
+    let height = if short { 20.0 } else { 23.0 };
+    let field_height = height - 2.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+    let inner = rect.shrink2(Vec2::new(2.0, 0.0));
     let base = Id::unique(("adjustment", id));
-    ui.painter().galley(
-        Pos2::new(inner.left(), inner.center().y - label_galley.size().y / 2.0),
-        label_galley,
-        text_color,
-    );
-    label_response.on_hover_text(label);
-
     let value_rect = Rect::from_min_max(Pos2::new(inner.right() - VALUE_WIDTH, inner.top()), inner.max);
-    let slider_rect = Rect::from_min_max(
-        Pos2::new(inner.left() + LABEL_WIDTH + 5.0, inner.top()),
-        Pos2::new(value_rect.left() - 5.0, inner.bottom()),
-    );
+    let slider_rect = Rect::from_min_max(inner.min, Pos2::new(value_rect.left() - 4.0, inner.bottom()));
+    let rail_y = inner.bottom() - 4.0;
+    let panel_off = ui.stack().iter().any(|node| node.tags().contains("panel_off"));
+    let illuminated = enabled && ui.is_enabled() && !panel_off;
 
     // Slider
     let (low, high) = spec.steps();
     let position = spec.position(value);
     let span = (high - low).max(1) as f32;
-    let handle_size = if compact { Vec2::new(8.0, 9.0) } else { Vec2::new(10.0, 11.0) };
+    let handle_size = Vec2::new(3.0, 8.0);
     let track = slider_rect.shrink2(Vec2::new(handle_size.x / 2.0, 0.0));
     let x_of = |p: i64| track.left() + (p - low) as f32 / span * track.width();
     let p_of = |x: f32| low + (((x - track.left()) / track.width()).clamp(0.0, 1.0) * span).round() as i64;
     let slider_id = base.with("slider");
     let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let response = ui.interact(slider_rect, slider_id, sense);
-    let handle_rect = Rect::from_center_size(Pos2::new(x_of(position), slider_rect.center().y), handle_size);
+    let handle_rect = Rect::from_center_size(Pos2::new(x_of(position), rail_y), handle_size);
     if enabled {
         let (pressed, released, down, pointer) = ui.input(|i| {
             (
@@ -476,7 +478,7 @@ pub fn adjustment_row(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f6
             None => d.remove::<Grab>(slider_id),
         });
         if response.double_clicked() {
-            event.set = Some(spec.reset_value());
+            event.set = Some(spec.value_at(spec.position(origin)));
             event.commit = true;
         }
     }
@@ -484,19 +486,46 @@ pub fn adjustment_row(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f6
         basic_keys::on_row(&response, spec, value, &mut event);
     }
     let painter = ui.painter();
-    let groove =
-        Rect::from_center_size(slider_rect.center(), Vec2::new(slider_rect.width(), if compact { 2.0 } else { 3.0 }));
-    painter.rect_filled(groove, CornerRadius::ZERO, t::GROOVE);
     let shown = event.set.map_or(position, |v| spec.position(v));
-    let handle = Rect::from_center_size(Pos2::new(x_of(shown), slider_rect.center().y), handle_size);
-    let handle_color = if !enabled {
-        t::GROOVE
-    } else if response.has_focus() {
+    let zero = spec.position(origin);
+    let changed = shown != zero;
+    let dragging = response.is_pointer_button_down_on();
+    let hover = response.hovered() && illuminated;
+    let color = if !illuminated {
+        t::PANEL_OFF_TEXT
+    } else if changed {
         t::BRAND
+    } else {
+        t::SECTION
+    };
+    if hover || dragging {
+        painter.rect_filled(rect, 3, t::BUTTON);
+    }
+    let label_font = if changed && illuminated { t::bold(12.0) } else { t::font(12.0) };
+    painter.text(inner.left_top() + Vec2::new(3.0, 0.0), Align2::LEFT_TOP, label, label_font, color);
+    let rail = Rect::from_min_max(Pos2::new(track.left(), rail_y - 0.5), Pos2::new(track.right(), rail_y + 0.5));
+    paint_rail(painter, rail, spec.key, illuminated);
+    if hover || dragging {
+        for i in 0..=10 {
+            let x = egui::lerp(track.x_range(), i as f32 / 10.0);
+            painter.vline(x, rail_y - 2.0..=rail_y + 2.0, Stroke::new(1.0, t::INPUT_BORDER));
+        }
+    }
+    painter.vline(x_of(zero), rail_y - 2.5..=rail_y + 2.5, Stroke::new(1.0, t::HANDLE));
+    let ink = if !illuminated {
+        t::DOT_OFF
+    } else if changed {
+        t::LIT
     } else {
         t::HANDLE
     };
-    painter.rect_filled(handle, CornerRadius::ZERO, handle_color);
+    let center = Pos2::new(x_of(shown), rail_y);
+    if changed {
+        painter.hline(x_of(zero).min(center.x)..=x_of(zero).max(center.x), rail_y, Stroke::new(2.5, ink));
+    }
+    let needle =
+        Rect::from_center_size(center, Vec2::new(if dragging { 4.0 } else { 3.0 }, if changed { 8.0 } else { 6.0 }));
+    painter.rect_filled(needle, 1, ink);
     let slider_value = spec.value_at(shown);
     let slider_label = label.to_owned();
     let slider_enabled = enabled && ui.is_enabled();
@@ -574,12 +603,14 @@ pub fn adjustment_row(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f6
                 .min_size(field_rect.size())
                 .text_color(if focused {
                     t::BRAND
-                } else if enabled {
+                } else if illuminated && changed {
+                    t::LIT
+                } else if illuminated {
                     t::VALUE
                 } else {
                     t::BUTTON_DISABLED_TEXT
                 })
-                .font(t::font(t::FONT_SIZE))
+                .font(if changed && illuminated { t::bold(t::FONT_SIZE) } else { t::font(t::FONT_SIZE) })
                 .interactive(enabled)
                 .show(ui)
         })
@@ -641,6 +672,27 @@ pub fn adjustment_row(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f6
         "숫자를 입력하거나 ↑/↓(Shift: 10배) 키로 미세 조정한 뒤 Enter 또는 다른 곳을 클릭해 적용합니다.",
     ));
     event
+}
+
+fn paint_rail(painter: &egui::Painter, rail: Rect, key: &str, enabled: bool) {
+    let ends = match key {
+        "temperature" | "raw_kelvin" | "kelvin" | "wb_reference" => Some(([92, 134, 201], [207, 174, 78])),
+        "tint" | "raw_tint" => Some(([95, 165, 107], [190, 108, 180])),
+        _ => None,
+    };
+    if let Some((left, right)) = ends.filter(|_| enabled) {
+        let mut mesh = egui::Mesh::default();
+        for (x, rgb) in [(rail.left(), left), (rail.center().x, [139; 3]), (rail.right(), right)] {
+            let [r, g, b] = rgb;
+            for y in [rail.top(), rail.bottom()] {
+                mesh.colored_vertex(Pos2::new(x, y), Color32::from_rgb(r, g, b));
+            }
+        }
+        mesh.indices.extend([0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5]);
+        painter.add(mesh);
+    } else {
+        painter.rect_filled(rail, 0, t::GROOVE);
+    }
 }
 
 /// The horizontal alignment helper: a rect of `width` at the left of the remaining row.

@@ -6,6 +6,13 @@ use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
 pub const ENGLISH: &[(&str, &str)] = &[
+    ("패널 꺼짐", "Panel off"),
+    ("{0} 켜짐", "{0} on"),
+    ("{0} 꺼짐", "{0} off"),
+    ("+{0}", "+{0}"),
+    ("흑백 혼합", "B&W mix"),
+    ("채널 곡선", "Channel curves"),
+    ("파라메트릭 곡선", "Parametric curve"),
     ("화면 글꼴: Archivo · Noto Sans KR (SIL OFL 1.1)", "Interface fonts: Archivo · Noto Sans KR (SIL OFL 1.1)"),
     ("커브 점의 수가 올바르지 않습니다.", "Invalid number of curve points."),
     ("XMP 문서의 중첩이 지원 범위를 넘었습니다.", "The XMP document is nested too deeply."),

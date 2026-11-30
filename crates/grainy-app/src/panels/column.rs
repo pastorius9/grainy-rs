@@ -58,7 +58,8 @@ pub fn develop_column(ui: &mut Ui, cx: &mut AppContext, panels: &mut [Box<dyn Pa
             response.on_hover_text(&info);
         });
         histogram(ui, cx);
-        tool_strip(ui, cx);
+        let summaries = super::summary::for_photo(cx);
+        tool_strip(ui, cx, &summaries);
         egui::ScrollArea::vertical().id_salt("develop_panels").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             // Room for the scroll bar (`column.setContentsMargins(0,0,5,0)`).
@@ -68,7 +69,7 @@ pub fn develop_column(ui: &mut Ui, cx: &mut AppContext, panels: &mut [Box<dyn Pa
                 if TOOLS.contains(&key) && cx.tool.panel() != Some(key) {
                     continue;
                 }
-                panel(ui, cx, key, title, panels);
+                panel(ui, cx, key, title, panels, summaries.get(key).map(Vec::as_slice).unwrap_or_default());
             }
         });
     });
@@ -195,12 +196,7 @@ fn histogram(ui: &mut Ui, cx: &mut AppContext) {
         let hdr_indicator = hdr.filter(|_| index == 1).map(|info| crate::hdr::indicator(&info));
         let color = hdr_indicator.as_ref().map_or(color, |(c, _)| *c);
         if active {
-            painter.rect_stroke(
-                button,
-                CornerRadius::ZERO,
-                Stroke::new(1.0, crate::theme::BRAND),
-                StrokeKind::Inside,
-            );
+            painter.rect_stroke(button, CornerRadius::ZERO, Stroke::new(1.0, crate::theme::BRAND), StrokeKind::Inside);
         }
         let c = button.center();
         painter.add(egui::Shape::convex_polygon(
@@ -226,7 +222,7 @@ fn histogram(ui: &mut Ui, cx: &mut AppContext) {
 }
 
 /// The tool strip: 보정 / 크롭 / 복구 / 마스크 (`developTool` buttons, equal widths).
-fn tool_strip(ui: &mut Ui, cx: &mut AppContext) {
+fn tool_strip(ui: &mut Ui, cx: &mut AppContext, summaries: &std::collections::HashMap<&str, Vec<String>>) {
     let width = ui.available_width();
     let gap = 3.0;
     let each = (width - gap * 3.0) / 4.0;
@@ -251,7 +247,7 @@ fn tool_strip(ui: &mut Ui, cx: &mut AppContext) {
         response.widget_info(move || WidgetInfo::selected(Role::Tab, true, checked, accessible.clone()));
         // Healing and masks: their dot in the strip, since their panel shows only while the tool is open.
         if let Some(panel) = tool.panel().filter(|p| super::has_switch(p)) {
-            if super::edited(cx.settings(), panel) {
+            if summaries.contains_key(panel) {
                 let off = !super::is_on(cx.settings(), panel);
                 widgets::paint_dot(ui, Pos2::new(rect.right() - 8.0, rect.top() + 8.0), off);
             }
@@ -271,12 +267,19 @@ fn tool_strip(ui: &mut Ui, cx: &mut AppContext) {
 }
 
 /// One panel: the header (arrow, title, switch, edited dot, context menu) and, when expanded, its body.
-fn panel(ui: &mut Ui, cx: &mut AppContext, key: &'static str, title: &str, panels: &mut [Box<dyn Panel>]) {
+fn panel(
+    ui: &mut Ui,
+    cx: &mut AppContext,
+    key: &'static str,
+    title: &str,
+    panels: &mut [Box<dyn Panel>],
+    summary: &[String],
+) {
     let expanded = if TOOLS.contains(&key) { true } else { cx.expanded.contains(&key) };
     let settings = cx.settings();
     let switch = super::has_switch(key);
     let on = !switch || super::is_on(settings, key);
-    let edited = switch && super::edited(settings, key);
+    let edited = !summary.is_empty();
     let width = ui.available_width();
     let title_text = tr(title);
     let galley = widgets::galley(ui, title_text.clone(), t::bold(t::FONT_SIZE), t::PANEL_HEADER_TEXT);
@@ -310,9 +313,42 @@ fn panel(ui: &mut Ui, cx: &mut AppContext, key: &'static str, title: &str, panel
         text_galley,
         text_color,
     );
+    let summary_left = rect.left() + 36.0 + galley.size().x;
+    let summary_right = switch_rect.left() - 7.0;
+    let room = summary_right - summary_left;
+    if !on || (!expanded && edited) {
+        let color = if on { t::LIT } else { t::PANEL_OFF_TEXT };
+        let mut parts = Vec::new();
+        if !on {
+            parts.push(tr("패널 꺼짐"));
+        }
+        let mut shown = if expanded { 0 } else { summary.len().min(3) };
+        let detail = loop {
+            let mut pieces = parts.clone();
+            pieces.extend_from_slice(&summary[..shown]);
+            let remaining = summary.len() - shown;
+            if remaining > 0 && !expanded {
+                pieces.push(tr_with("+{0}", &[&remaining.to_string()]));
+            }
+            let text = pieces.join(" · ");
+            let g = widgets::galley(ui, &text, t::font(11.0), color);
+            if g.size().x <= room || shown == 0 {
+                break g;
+            }
+            shown -= 1;
+        };
+        if room > 0.0 {
+            let area = Rect::from_min_max(Pos2::new(summary_left, rect.top()), Pos2::new(summary_right, rect.bottom()));
+            ui.painter_at(area).galley(
+                Pos2::new(summary_right - detail.size().x, rect.center().y - detail.size().y / 2.0),
+                detail,
+                color,
+            );
+        }
+    }
     if switch {
         widgets::paint_switch(ui, switch_rect, on, switch_hover);
-        if edited {
+        if edited && expanded && on {
             let dot = Pos2::new(switch_rect.left() - 9.0 - 3.0, rect.center().y);
             widgets::paint_dot(ui, dot, !on);
             let dot_rect = Rect::from_center_size(dot, Vec2::splat(8.0));
@@ -348,9 +384,15 @@ fn panel(ui: &mut Ui, cx: &mut AppContext, key: &'static str, title: &str, panel
         Frame::new().fill(t::PANEL_BODY).inner_margin(Margin { left: 6, right: 6, top: 3, bottom: 4 }).show(ui, |ui| {
             ui.set_width(width - 12.0);
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 1.0);
-            match panels.iter_mut().find(|p| p.key() == key) {
+            let mut body = |ui: &mut Ui| match panels.iter_mut().find(|p| p.key() == key) {
                 Some(panel) => panel.ui(ui, cx),
                 None => cx.sliders(ui, crate::adjustments::Place::Panel(key)),
+            };
+            if on {
+                body(ui);
+            } else {
+                let tag = egui::UiStackInfo::default().with_tag("panel_off");
+                ui.scope_builder(egui::UiBuilder::new().ui_stack_info(tag), body);
             }
         });
     }
