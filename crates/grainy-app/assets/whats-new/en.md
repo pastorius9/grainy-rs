@@ -2,6 +2,14 @@
 
 The notes Grainy RS shows the first time it opens after an update (Korean: ko.md). Each new version adds a `## version — title` section to this file and to ko.md. The GitHub release notes are in docs/releases.
 
+## 0.7.0 — Export presets and watermarks, faster 1:1 zoom
+
+- **Save the export settings you use often as presets.** Six are built in, including ones for the web and for print. Check several to export with all of them at once.
+- Sharpen exports for screen, matte paper or glossy paper at three strengths. Add a text or PNG watermark.
+- Limit the size of JPEG files, and Grainy finds the best quality that fits. If nothing fits, it tells you and doesn't write the file. TIFFs can use lossless LZW or ZIP compression.
+- Add your own text to filenames, and choose a start number and a subfolder. If a name is already taken, Grainy adds a number or skips the photo. It never overwrites existing files, and the example shows the name that will be used.
+- **Photos become sharp much sooner when you press Z to zoom to 1:1.** In tests inside the app, the first zoom took 0.27 seconds instead of 0.72 on a 24-megapixel RAW, and 0.29 seconds instead of 3.98 on a 36-megapixel RAW.
+
 ## 0.6.0 — Faster RAW export and photo selection
 
 - **Exporting ten RAWs to JPEG took 14.2 seconds, down from 51.1 seconds in 0.5.4.** That is about 3.6× faster. Measured in the open app with the same ten RAWs freshly imported, Grainy RS took 16.4 seconds and Lightroom Classic took 19.7 seconds.
