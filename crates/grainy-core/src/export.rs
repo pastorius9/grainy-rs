@@ -1083,7 +1083,7 @@ pub fn load_user_presets(stored: &Value, hdr_feature: bool) -> Vec<ExportPreset>
 /// Read one recognized entry without changing the stored representation.
 pub fn parse_user_preset(item: &Value, hdr_feature: bool) -> Option<ExportPreset> {
     let name = validate_preset_name(item.get("name")?.as_str()?).ok()?;
-    let spec = ExportSpec::from_json_map(item.get("settings")?.as_object()?, hdr_feature, true, false).ok()?;
+    let spec = ExportSpec::from_json_map(item.get("settings")?.as_object()?, hdr_feature, true, true).ok()?;
     let id = item
         .get("id")
         .and_then(Value::as_str)
@@ -1131,7 +1131,7 @@ pub fn upsert_user_preset(
     hdr_feature: bool,
 ) -> Result<ExportPreset, String> {
     let clean = validate_preset_name(name)?;
-    spec.validate(hdr_feature, false)?;
+    spec.validate(hdr_feature, true)?;
     let key = preset_key(&clean);
     if let Some(existing) = presets.iter_mut().find(|p| !p.builtin && preset_key(&p.name) == key) {
         existing.name = clean;
@@ -1180,6 +1180,14 @@ pub fn delete_user_preset(presets: &mut Vec<ExportPreset>, name: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incompatible_user_preset_cannot_be_saved_or_executed() {
+        let spec = ExportSpec { format: "TIFF 16-bit".into(), max_file_size_kb: Some(8), ..Default::default() };
+        assert!(upsert_user_preset(&mut Vec::new(), "Print", spec.clone(), true).is_err());
+        let entry = json!({"name": "Print", "settings": spec.to_json_map(None)});
+        assert!(parse_user_preset(&entry, true).is_none());
+    }
 
     #[test]
     fn jxl_preset_preserves_its_mode_until_quality_or_lossless_is_overridden() {
