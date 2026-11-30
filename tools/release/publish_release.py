@@ -19,12 +19,39 @@ SIGNING_POLICY_FOOTER = (
     'for team roles, signed binaries and privacy details.\n'
 )
 
+UNSIGNED_SIGNING_POLICY_FOOTER = (
+    '### Code signing policy\n\n'
+    'Free code signing provided by [SignPath.io](https://about.signpath.io), '
+    'certificate by [SignPath Foundation](https://signpath.org).\n\n'
+    '**Status:** This release is not signed. Windows code signing is not active yet; '
+    'the statement above applies from the first signed release.\n\n'
+    'See [CODE_SIGNING_POLICY.md](https://github.com/{repo}/blob/main/CODE_SIGNING_POLICY.md) '
+    'for team roles, signed binaries and privacy details.\n'
+)
 
-def append_signing_policy(text: str, repo: str) -> str:
+
+def signing_policy_footer(repo: str, signed: bool) -> str:
+    template = SIGNING_POLICY_FOOTER if signed else UNSIGNED_SIGNING_POLICY_FOOTER
+    return template.format(repo=repo)
+
+
+def append_signing_policy(text: str, repo: str, *, signed: bool = True) -> str:
     if 'CODE_SIGNING_POLICY.md' in text:
         return text
-    footer = SIGNING_POLICY_FOOTER.format(repo=repo)
+    footer = signing_policy_footer(repo, signed)
     return (text.rstrip() + '\n\n' + footer) if text.strip() else footer
+
+
+def release_notes_args(note_file: Path, repo: str, signed: bool, tmp: Path) -> list[str]:
+    if note_file.is_file():
+        body = tmp / 'notes.md'
+        body.write_text(
+            append_signing_policy(note_file.read_text(encoding='utf-8'), repo, signed=signed),
+            encoding='utf-8',
+            newline='\n',
+        )
+        return ['--notes-file', str(body)]
+    return ['--generate-notes', '--notes', signing_policy_footer(repo, signed)]
 
 
 def gh(*args):
@@ -84,16 +111,9 @@ def publish(folder):
 
     if not release:
         note_file = Path(__file__).resolve().parents[2] / 'docs' / 'releases' / f'{version}.md'
-        notes = ['--notes-file', str(note_file)] if note_file.is_file() else ['--generate-notes']
+        signed = os.environ.get('WINDOWS_SIGNED') == 'true'
         with tempfile.TemporaryDirectory() as tmp:
-            if os.environ.get('WINDOWS_SIGNED') == 'true':
-                if note_file.is_file():
-                    body = Path(tmp) / 'notes.md'
-                    body.write_text(append_signing_policy(note_file.read_text(encoding='utf-8'), repo),
-                                    encoding='utf-8', newline='\n')
-                    notes = ['--notes-file', str(body)]
-                else:
-                    notes += ['--notes', SIGNING_POLICY_FOOTER.format(repo=repo)]
+            notes = release_notes_args(note_file, repo, signed, Path(tmp))
             gh('release', 'create', tag, '--repo', repo, '--draft', '--verify-tag',
                '--title', f'Grainy RS {version}', *notes)
         release_id = gh('release', 'view', tag, '--repo', repo, '--json', 'databaseId',

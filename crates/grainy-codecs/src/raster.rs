@@ -131,7 +131,7 @@ fn unzlib(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn decode_png(data: &[u8]) -> Result<DecodedBitmap> {
+pub(crate) fn decode_png(data: &[u8]) -> Result<DecodedBitmap> {
     let mut decoder = png::Decoder::new(Cursor::new(data));
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info().map_err(codec)?;

@@ -54,6 +54,8 @@ pub struct ExportStart {
     pub folder: std::path::PathBuf,
     /// Format, quality, size, colour space, metadata and naming.
     pub options: grainy_service::export::ExportOptions,
+    /// Additional `(folder, options)` batches for multi-preset export runs (empty for single export).
+    pub extra_batches: Vec<(std::path::PathBuf, grainy_service::export::ExportOptions)>,
     /// The job's cancel flag (the stop button, or the connection going off).
     pub cancel: Arc<AtomicBool>,
     /// Called with the number of photos done so far (any thread).

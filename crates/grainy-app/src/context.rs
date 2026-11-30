@@ -175,6 +175,10 @@ pub struct AppContext {
     /// Open dialogs, the last on top.
     pub dialogs: Vec<Box<dyn Dialog>>,
     pub(crate) export_options: ExportOptions,
+    /// User-saved export presets in session mode (catalog mode persists them in preferences).
+    pub(crate) export_presets: Vec<grainy_core::export::ExportPreset>,
+    /// In-memory export receipts for session mode (`--memory`), never written to disk.
+    pub(crate) export_receipts: Arc<grainy_platform::export_safety::InMemoryReceiptStore>,
     pub(crate) mode: Mode,
     pub(crate) tool: Tool,
     /// Expanded panels (the oracle starts with Basic open, solo mode on).
@@ -279,6 +283,8 @@ impl AppContext {
             chosen_rx,
             dialogs: Vec::new(),
             export_options: ExportOptions::default(),
+            export_presets: Vec::new(),
+            export_receipts: Arc::new(grainy_platform::export_safety::InMemoryReceiptStore::new()),
             mode: Mode::Develop,
             tool: Tool::Edit,
             expanded: vec!["basic"],
@@ -624,10 +630,18 @@ impl AppContext {
             Purpose::ImportFiles => tr("사진 가져오기"),
             Purpose::ImportFolder => tr("사진 폴더 가져오기 (하위 폴더 포함)"),
             Purpose::ExportFolder => tr("내보낼 폴더 선택"),
+            Purpose::WatermarkImage => tr("워터마크 PNG 파일 선택"),
             Purpose::OpenLibrary => tr("라이브러리 폴더 열기"),
         };
         let start = match purpose {
             Purpose::ExportFolder => Some(PathBuf::from(self.export_options.folder.trim())),
+            Purpose::WatermarkImage => {
+                let p = PathBuf::from(self.export_options.watermark.image_path.trim());
+                p.parent()
+                    .filter(|d| d.is_dir())
+                    .map(PathBuf::from)
+                    .or_else(|| self.doc.current().and_then(|c| c.path.parent().map(PathBuf::from)))
+            }
             _ => self.doc.current().and_then(|p| p.path.parent().map(PathBuf::from)),
         };
         native::open(purpose, title, start, self.chosen_tx.clone(), self.waker.clone());
@@ -865,6 +879,11 @@ impl AppContext {
         crate::commands::export::start_export(self, options);
     }
 
+    /// Export the selected photos across multiple presets in one background job.
+    pub fn start_multi_export(&mut self, folder: String, presets: Vec<grainy_core::export::ExportPreset>) {
+        crate::commands::export::start_multi_export(self, folder, presets);
+    }
+
     /// Whether an export is running.
     pub fn exporting(&self) -> bool {
         self.jobs.running("export")
@@ -924,7 +943,7 @@ impl AppContext {
                         crate::commands::file::open_library(self, &folder);
                     }
                 }
-                Purpose::ExportFolder => {
+                Purpose::ExportFolder | Purpose::WatermarkImage => {
                     for dialog in &mut self.dialogs {
                         dialog.receive(&chosen);
                     }

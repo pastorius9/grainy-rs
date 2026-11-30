@@ -37,6 +37,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -257,6 +258,40 @@ def smoke_run(app: Path):
         raise SystemExit(f'smoke run failed: {", ".join(c.failed)}')
 
 
+def hdiutil_create(
+    volume: str,
+    stage: Path,
+    image: Path,
+    *,
+    runner=subprocess.run,
+    sleep=time.sleep,
+    attempts: int = 5,
+    base_delay: float = 2.0,
+):
+    cmd = ['hdiutil', 'create', '-volname', volume, '-srcfolder', str(stage), '-ov', '-format', 'UDZO', str(image)]
+    for attempt in range(1, attempts + 1):
+        print('+', ' '.join(cmd), flush=True)
+        result = runner(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace')
+        if result.stdout:
+            print(result.stdout, end='' if result.stdout.endswith('\n') else '\n', flush=True)
+        if result.returncode == 0:
+            return
+        detail = f'{result.stdout or ""}\n{result.stderr or ""}'
+        if 'resource busy' in detail.lower() and attempt < attempts:
+            delay = base_delay * (2 ** (attempt - 1))
+            print(
+                f'hdiutil create failed with Resource busy (attempt {attempt}/{attempts}); '
+                f'retrying in {delay:g}s...',
+                flush=True,
+            )
+            image.unlink(missing_ok=True)
+            sleep(delay)
+            continue
+        if result.stderr:
+            print(result.stderr, end='' if result.stderr.endswith('\n') else '\n', file=sys.stderr, flush=True)
+        raise subprocess.CalledProcessError(result.returncode, cmd, output=result.stdout, stderr=result.stderr)
+
+
 def make_dmg(app: Path, dist: Path, version: str) -> Path:
     dist.mkdir(parents=True, exist_ok=True)
     image = dist / layout.dmg_name(version)
@@ -266,7 +301,7 @@ def make_dmg(app: Path, dist: Path, version: str) -> Path:
         stage.mkdir()
         run('ditto', app, stage / APP_NAME)
         os.symlink('/Applications', stage / 'Applications')
-        run('hdiutil', 'create', '-volname', VOLUME, '-srcfolder', stage, '-ov', '-format', 'UDZO', image)
+        hdiutil_create(VOLUME, stage, image)
     digest = sha256(image)
     (dist / (image.name + '.sha256')).write_text(f'{digest} *{image.name}\n', encoding='ascii', newline='\n')
     return image

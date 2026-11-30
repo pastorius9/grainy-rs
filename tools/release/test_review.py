@@ -1,9 +1,13 @@
 """Offline regression checks for publication gates."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
 import layout
+import make_macos
 import make_public
 import notices
 import publish_release
@@ -44,15 +48,53 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn('GrainyRS-${{ steps.version.outputs.version }}-windows-x64-unsigned', workflow)
 
     def test_release_notes_append_signing_policy_once(self):
-        body = publish_release.append_signing_policy('## Grainy RS 0.5.4\n\nFixes.', 'pastorius9/grainy-rs')
-        self.assertIn('### Code signing policy', body)
+        signed = publish_release.append_signing_policy('## Grainy RS 0.6.0\n\nFixes.', 'pastorius9/grainy-rs', signed=True)
+        self.assertIn('### Code signing policy', signed)
         self.assertIn(
             'Free code signing provided by [SignPath.io](https://about.signpath.io), '
             'certificate by [SignPath Foundation](https://signpath.org)',
-            body,
+            signed,
         )
-        self.assertIn('https://github.com/pastorius9/grainy-rs/blob/main/CODE_SIGNING_POLICY.md', body)
-        self.assertEqual(publish_release.append_signing_policy(body, 'pastorius9/grainy-rs'), body)
+        self.assertNotIn('not signed', signed.lower())
+        self.assertIn('https://github.com/pastorius9/grainy-rs/blob/main/CODE_SIGNING_POLICY.md', signed)
+        self.assertEqual(publish_release.append_signing_policy(signed, 'pastorius9/grainy-rs', signed=True), signed)
+
+        unsigned = publish_release.append_signing_policy(
+            '## Grainy RS 0.6.0\n\nFixes.', 'pastorius9/grainy-rs', signed=False
+        )
+        self.assertIn('### Code signing policy', unsigned)
+        self.assertIn(
+            'Free code signing provided by [SignPath.io](https://about.signpath.io), '
+            'certificate by [SignPath Foundation](https://signpath.org)',
+            unsigned,
+        )
+        self.assertIn('**Status:** This release is not signed.', unsigned)
+        self.assertIn('https://github.com/pastorius9/grainy-rs/blob/main/CODE_SIGNING_POLICY.md', unsigned)
+        self.assertEqual(
+            publish_release.append_signing_policy(unsigned, 'pastorius9/grainy-rs', signed=False), unsigned
+        )
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            note = root / '0.6.0.md'
+            note.write_text('## Grainy RS 0.6.0\n\nNotes.\n', encoding='utf-8')
+            (root / 'u').mkdir()
+            (root / 's').mkdir()
+            args_unsigned = publish_release.release_notes_args(note, 'pastorius9/grainy-rs', False, root / 'u')
+            self.assertEqual(args_unsigned[0], '--notes-file')
+            self.assertIn('**Status:** This release is not signed.', Path(args_unsigned[1]).read_text(encoding='utf-8'))
+
+            args_signed = publish_release.release_notes_args(note, 'pastorius9/grainy-rs', True, root / 's')
+            self.assertEqual(args_signed[0], '--notes-file')
+            signed_text = Path(args_signed[1]).read_text(encoding='utf-8')
+            self.assertIn('SignPath Foundation', signed_text)
+            self.assertNotIn('not signed', signed_text.lower())
+
+            missing = root / 'missing.md'
+            gen_unsigned = publish_release.release_notes_args(missing, 'pastorius9/grainy-rs', False, root / 'g')
+            self.assertEqual(gen_unsigned[:2], ['--generate-notes', '--notes'])
+            self.assertIn('**Status:** This release is not signed.', gen_unsigned[2])
+            self.assertIn('CODE_SIGNING_POLICY.md', gen_unsigned[2])
 
     def test_binary_path_check_handles_foreign_slashes_case_and_utf16(self):
         with TemporaryDirectory() as tmp:
@@ -68,3 +110,74 @@ class PublicationTests(unittest.TestCase):
         flags = layout.release_env(True)['CARGO_ENCODED_RUSTFLAGS'].split('\x1f')
         self.assertIn('target-feature=+crt-static', flags)
         self.assertIn(f'--remap-path-prefix={layout.REPO}=/build/grainy', flags)
+
+    def test_hdiutil_retries_only_resource_busy_with_growing_delay(self):
+        with TemporaryDirectory() as tmp:
+            stage = Path(tmp) / 'stage'
+            stage.mkdir()
+            image = Path(tmp) / 'out.dmg'
+
+            # Succeeds after two transient Resource busy failures.
+            outcomes = iter([
+                subprocess.CompletedProcess([], 1, stdout='', stderr='hdiutil: create failed - Resource busy\n'),
+                subprocess.CompletedProcess([], 1, stdout='', stderr='hdiutil: create failed - Resource busy\n'),
+                subprocess.CompletedProcess([], 0, stdout='created: out.dmg\n', stderr=''),
+            ])
+            sleeps = []
+            calls = []
+
+            def fake_runner(cmd, **_kwargs):
+                calls.append(cmd)
+                image.write_bytes(b'partial')
+                return next(outcomes)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                make_macos.hdiutil_create(
+                    'Grainy RS', stage, image, runner=fake_runner, sleep=sleeps.append, attempts=5, base_delay=2.0
+                )
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(sleeps, [2.0, 4.0])
+            output = buf.getvalue()
+            self.assertIn('attempt 1/5', output)
+            self.assertIn('attempt 2/5', output)
+            self.assertIn('retrying in 2s', output)
+            self.assertIn('retrying in 4s', output)
+
+            # Non-busy failure fails immediately without retrying.
+            sleeps.clear()
+            calls.clear()
+
+            def non_busy_runner(cmd, **_kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess([], 1, stdout='', stderr='hdiutil: create failed - No space left\n')
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    make_macos.hdiutil_create(
+                        'Grainy RS', stage, image, runner=non_busy_runner, sleep=sleeps.append, attempts=5
+                    )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(sleeps, [])
+
+            # Persistent Resource busy retries and still fails at the end.
+            sleeps.clear()
+            calls.clear()
+
+            def always_busy_runner(cmd, **_kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess([], 1, stdout='', stderr='hdiutil: create failed - Resource busy\n')
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    make_macos.hdiutil_create(
+                        'Grainy RS',
+                        stage,
+                        image,
+                        runner=always_busy_runner,
+                        sleep=sleeps.append,
+                        attempts=4,
+                        base_delay=1.5,
+                    )
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(sleeps, [1.5, 3.0, 6.0])

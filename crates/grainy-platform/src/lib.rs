@@ -5,6 +5,7 @@
 //! can move from one to the other without losing settings. Ports of `luma/user_paths.py`, `preferences.py`,
 //! `safe_start.py`, `whats_new.py`, `updater.py` and `feedback.py`.
 
+pub mod export_safety;
 pub mod feedback;
 pub mod json;
 pub mod monitor;

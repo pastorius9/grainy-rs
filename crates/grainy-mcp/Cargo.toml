@@ -9,6 +9,7 @@ license.workspace = true
 [dependencies]
 tempfile = "3"
 grainy-core.workspace = true
+grainy-platform = { path = "../grainy-platform" }
 grainy-catalog = { path = "../grainy-catalog" }
 grainy-service = { path = "../grainy-service" }
 grainy-engine = { path = "../grainy-engine" }

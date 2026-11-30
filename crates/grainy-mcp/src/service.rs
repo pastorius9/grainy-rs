@@ -617,8 +617,22 @@ impl McpService {
         options: grainy_service::export::ExportOptions,
         extra_errors: Vec<Value>,
     ) -> grainy_service::Result<Arc<Job>> {
-        let job = self.new_job("export_photos", records.len());
-        let (service, done_job, folder_text) = (self.clone(), job.clone(), crate::util::path_text(&folder));
+        self.start_export_batches(host, records, folder.clone(), vec![(folder, options)], extra_errors)
+    }
+
+    /// Start an export job across one or more `(folder, ExportOptions)` preset batches.
+    pub fn start_export_batches(
+        self: &Arc<Self>,
+        host: &mut dyn Host,
+        records: Vec<Value>,
+        root_folder: PathBuf,
+        mut batches: Vec<(PathBuf, grainy_service::export::ExportOptions)>,
+        extra_errors: Vec<Value>,
+    ) -> grainy_service::Result<Arc<Job>> {
+        let (first_folder, first_options) = batches.remove(0);
+        let batch_count = 1 + batches.len();
+        let job = self.new_job("export_photos", records.len() * batch_count);
+        let (service, done_job, folder_text) = (self.clone(), job.clone(), crate::util::path_text(&root_folder));
         let on_done = Box::new(move |_host: &mut dyn Host, result: Value| {
             let outputs = result.get("outputs").and_then(Value::as_array).cloned().unwrap_or_default();
             let failures = result.get("failures").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -656,8 +670,9 @@ impl McpService {
         let progress_job = job.clone();
         let export = ExportStart {
             records,
-            folder,
-            options,
+            folder: first_folder,
+            options: first_options,
+            extra_batches: batches,
             cancel: job.cancel.clone(),
             progress: Arc::new(move |n| progress_job.set_done(n as i64)),
             on_done,

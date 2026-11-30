@@ -5,10 +5,15 @@ use crate::xmp::write_sidecar;
 use crate::{pathx, Error, Result};
 use grainy_catalog::folders::Platform;
 use grainy_catalog::Catalog;
+use grainy_platform::export_safety::{
+    preflight_original_pair, same_target_path, with_xmp_extension, write_original_and_sidecar, ExportWriteError,
+    OverwriteGuard, OverwriteRefusal,
+};
 use serde_json::{json, Map, Value};
 use std::fs::{self, File};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Catalogue preference holding the previous export settings.
 pub const PREFERENCE: &str = "previous_photo_export";
@@ -117,11 +122,78 @@ pub fn validate_previous(value: &Value, hdr_feature: bool) -> Option<Map<String,
         result.insert(key.into(), v);
     }
     let naming = result["naming"].as_str()?;
-    let name = pyformat::format(naming, &[("stem", Arg::Str("photo".into())), ("n", Arg::Int(1))]).ok()?;
-    let platform = Platform::native();
-    if name.trim().is_empty() || pathx::name(platform, &name) != name || name.chars().any(|c| "<>:\"/\\|?*".contains(c))
-    {
+    let naming_valid = grainy_core::export::validate_naming_template(naming).is_ok()
+        || pyformat::format(naming, &[("stem", Arg::Str("photo".into())), ("n", Arg::Int(1))]).ok().is_some_and(
+            |name| {
+                let platform = Platform::native();
+                !name.trim().is_empty()
+                    && pathx::name(platform, &name) == name
+                    && !name.chars().any(|c| "<>:\"/\\|?*".contains(c))
+            },
+        );
+    if !naming_valid {
         return None;
+    }
+    // Optional professional export fields (v0.7+); omitted in older saves and preserved when valid.
+    if let Some(v) = object.get("tiff_compression") {
+        let comp = grainy_core::export::TiffCompression::parse(v.as_str()?)?;
+        if comp != grainy_core::export::TiffCompression::None {
+            result.insert("tiff_compression".into(), Value::String(comp.as_str().into()));
+        }
+    }
+    if let Some(v) = object.get("max_file_size_kb") {
+        if !v.is_null() {
+            let kb = u32::try_from(v.as_u64()?).ok()?;
+            if !(grainy_core::export::MIN_SIZE_LIMIT_KB..=grainy_core::export::MAX_SIZE_LIMIT_KB).contains(&kb) {
+                return None;
+            }
+            result.insert("max_file_size_kb".into(), Value::from(kb));
+        }
+    }
+    if let Some(v) = object.get("output_sharpen") {
+        if !v.is_null() {
+            let sharpen = grainy_core::export::OutputSharpen::from_json(v).ok()?;
+            if sharpen.is_enabled() {
+                result.insert("output_sharpen".into(), sharpen.to_json());
+            }
+        }
+    }
+    if let Some(v) = object.get("watermark") {
+        if !v.is_null() {
+            let wm = grainy_core::export::Watermark::from_json(v).ok()?;
+            if wm.is_enabled() {
+                result.insert("watermark".into(), wm.to_json());
+            }
+        }
+    }
+    if let Some(v) = object.get("custom_text") {
+        let text = v.as_str()?;
+        grainy_core::export::validate_custom_text(text).ok()?;
+        if !text.is_empty() {
+            result.insert("custom_text".into(), Value::String(text.to_owned()));
+        }
+    }
+    if let Some(v) = object.get("sequence_start") {
+        let start = u32::try_from(v.as_u64()?).ok()?;
+        if !(1..=grainy_core::export::MAX_SEQUENCE_START).contains(&start) {
+            return None;
+        }
+        if start != 1 {
+            result.insert("sequence_start".into(), Value::from(start));
+        }
+    }
+    if let Some(v) = object.get("collision") {
+        let policy = grainy_core::export::CollisionPolicy::parse(v.as_str()?)?;
+        if policy != grainy_core::export::CollisionPolicy::Rename {
+            result.insert("collision".into(), Value::String(policy.as_str().into()));
+        }
+    }
+    if let Some(v) = object.get("subfolder") {
+        let sub = v.as_str()?;
+        grainy_core::export::validate_subfolder(sub).ok()?;
+        if !sub.is_empty() {
+            result.insert("subfolder".into(), Value::String(sub.to_owned()));
+        }
     }
     Some(result)
 }
@@ -130,57 +202,76 @@ pub fn validate_previous(value: &Value, hdr_feature: bool) -> Option<Map<String,
 /// an error) and cleans up only its own files on failure. `record` is the catalogue row (`path`, `info`, ...).
 /// Returns `info['width']`, `info['height']` (0 when absent).
 pub fn copy_original(record: &Value, destination: &Path) -> Result<(Value, Value)> {
+    copy_original_with_guard(record, destination, &OverwriteGuard::disallow(None), None)
+}
+
+/// Like [`copy_original`], enforcing [`OverwriteGuard`] for both the copied original and its `.xmp` sidecar,
+/// supporting mid-copy cancellation, rolling back halfway failures so a mixed pair is never left behind, and
+/// recording receipts for both files when `guard.receipts` is set.
+pub fn copy_original_with_guard(
+    record: &Value,
+    destination: &Path,
+    guard: &OverwriteGuard,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Value, Value)> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(Error::Cancelled);
+    }
     let platform = Platform::native();
     let destination_text = pathx::text(destination);
-    let sidecar = pathx::with_suffix(platform, &destination_text, ".xmp");
-    let mut created: Vec<String> = Vec::new();
-    let outcome = (|| -> Result<()> {
-        let original =
-            record.get("path").and_then(Value::as_str).ok_or_else(|| Error::Type("KeyError: 'path'".into()))?;
-        if pathx::same(platform, &pathx::resolve(platform, original), &pathx::resolve(platform, &destination_text)) {
-            return Err(Error::value("원본과 같은 위치로 내보낼 수 없습니다."));
-        }
-        let temporary = tempfile::Builder::new().prefix("grainy-export-").tempdir()?;
-        let settings = temporary.path().join("settings.xmp");
-        write_sidecar(record, &settings)?;
-        for (source, target) in
-            [(original.to_owned(), destination_text.clone()), (pathx::text(&settings), sidecar.clone())]
-        {
-            let target_path = Path::new(&target);
-            if fs::symlink_metadata(target_path).is_ok() {
-                return Err(Error::os(
-                    &io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"),
-                    target_path,
-                    true,
-                ));
-            }
-            let source_path = Path::new(&source);
-            let mut incoming = File::open(source_path).map_err(|e| Error::os(&e, source_path, true))?;
-            if !incoming.metadata().map_err(|e| Error::os(&e, source_path, true))?.is_file() {
-                return Err(Error::os(
-                    &io::Error::new(io::ErrorKind::InvalidInput, "source is not a regular file"),
-                    source_path,
-                    true,
-                ));
-            }
-            let parent_dir =
-                target_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-            let mut staged =
-                tempfile::NamedTempFile::new_in(parent_dir).map_err(|e| Error::os(&e, target_path, true))?;
-            io::copy(&mut incoming, staged.as_file_mut()).map_err(|e| Error::os(&e, target_path, true))?;
-            staged.as_file().sync_all().map_err(|e| Error::os(&e, target_path, true))?;
-            staged.persist_noclobber(target_path).map_err(|e| Error::os(&e.error, target_path, true))?;
-            created.push(target.clone());
-        }
-        Ok(())
-    })();
-    if let Err(error) = outcome {
-        for path in created.iter().rev() {
-            let _ = fs::remove_file(path);
-        }
-        return Err(error);
+    let sidecar_text = pathx::with_suffix(platform, &destination_text, ".xmp");
+    let sidecar_path = PathBuf::from(&sidecar_text);
+
+    let original = record.get("path").and_then(Value::as_str).ok_or_else(|| Error::Type("KeyError: 'path'".into()))?;
+    let original_path = Path::new(original);
+    if same_target_path(original_path, destination)
+        || same_target_path(&with_xmp_extension(original_path), &sidecar_path)
+    {
+        return Err(Error::value("원본과 같은 위치로 내보낼 수 없습니다."));
     }
+
+    if let Err(refusal) = preflight_original_pair(destination, &sidecar_path, original_path, guard) {
+        if refusal == OverwriteRefusal::OverwriteNotAllowed && !guard.allow_replace {
+            let existing = if fs::symlink_metadata(destination).is_ok() { destination } else { &sidecar_path };
+            return Err(Error::os(
+                &io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"),
+                existing,
+                true,
+            ));
+        }
+        return Err(Error::OverwriteRefused(refusal));
+    }
+
+    let temporary = tempfile::Builder::new().prefix("grainy-export-").tempdir()?;
+    let settings = temporary.path().join("settings.xmp");
+    write_sidecar(record, &settings)?;
+    let xmp_bytes = fs::read(&settings)?;
+
+    // Validate source readability up front so missing/non-regular sources keep the exact source path in OSError.
+    let incoming = File::open(original_path).map_err(|e| Error::os(&e, original_path, true))?;
+    if !incoming.metadata().map_err(|e| Error::os(&e, original_path, true))?.is_file() {
+        return Err(Error::os(
+            &io::Error::new(io::ErrorKind::InvalidInput, "source is not a regular file"),
+            original_path,
+            true,
+        ));
+    }
+    drop(incoming);
+
+    write_original_and_sidecar(original_path, destination, &sidecar_path, &xmp_bytes, guard, cancel).map_err(
+        |err| match err {
+            ExportWriteError::Cancelled => Error::Cancelled,
+            ExportWriteError::Refused(OverwriteRefusal::OverwriteNotAllowed) if !guard.allow_replace => {
+                let existing = if fs::symlink_metadata(destination).is_ok() { destination } else { &sidecar_path };
+                Error::os(&io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"), existing, true)
+            }
+            ExportWriteError::Refused(refusal) => Error::OverwriteRefused(refusal),
+            ExportWriteError::Io(io_err) => Error::os(&io_err, destination, true),
+        },
+    )?;
+
     crate::folder_sync::note_output(platform, &destination_text);
+    crate::folder_sync::note_output(platform, &sidecar_text);
     let info = record.get("info").cloned().unwrap_or(json!({}));
     Ok((info.get("width").cloned().unwrap_or(json!(0)), info.get("height").cloned().unwrap_or(json!(0))))
 }

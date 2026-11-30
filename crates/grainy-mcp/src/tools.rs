@@ -355,7 +355,35 @@ fn raw_definitions() -> Vec<Value> {
             "color_space": {"type": "string", "enum": COLOR_SPACES},
             "keep_metadata": {"type": "boolean"},
             "naming": {"type": "string", "minLength": 1, "maxLength": 80},
-            "dry_run": {"type": "boolean"}})),
+            "dry_run": {"type": "boolean"},
+            "preset": {"type": "string", "minLength": 1, "maxLength": 60},
+            "presets": {"type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": true,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 60}},
+            "tiff_compression": {"type": "string", "enum": ["none", "lzw", "zip"]},
+            "max_file_size_kb": {"type": "integer", "minimum": 1, "maximum": 1000000},
+            "output_sharpen": {"type": "object", "additionalProperties": false,
+                "properties": {
+                    "media": {"type": "string", "enum": ["none", "screen", "matte_paper", "glossy_paper"]},
+                    "amount": {"type": "string", "enum": ["low", "standard", "high"]},
+                    "resolution_ppi": {"type": "integer", "minimum": 72, "maximum": 1200}
+                }},
+            "watermark": {"type": "object", "additionalProperties": false,
+                "properties": {
+                    "kind": {"type": "string", "enum": ["none", "text", "image"]},
+                    "text": {"type": "string", "maxLength": 200},
+                    "image_path": {"type": "string", "maxLength": 1024},
+                    "anchor": {"type": "string", "enum": ["top_left", "top_center", "top_right", "middle_left", "center", "middle_right", "bottom_left", "bottom_center", "bottom_right"]},
+                    "inset": {"type": "number", "minimum": 0, "maximum": 25},
+                    "size": {"type": "number", "minimum": 1, "maximum": 50},
+                    "opacity": {"type": "number", "minimum": 1, "maximum": 100},
+                    "color": {"type": "string", "pattern": "^#[0-9a-fA-F]{6}$"},
+                    "font": {"type": "string", "enum": ["sans", "clean", "mono"]}
+                }},
+            "custom_text": {"type": "string", "maxLength": 80},
+            "sequence_start": {"type": "integer", "minimum": 1, "maximum": 999999},
+            "on_collision": {"type": "string", "enum": ["rename", "skip", "overwrite"]},
+            "grayscale": {"type": "boolean"},
+            "dither": {"type": "boolean"}})),
         &destination(),
     ]);
     let set_labels_properties = merge(&[
@@ -490,7 +518,7 @@ photos changed again. Includes edits and set_labels.",
             "export_photos",
             "Export photos",
             &format!(
-                "Export new files; never overwrite (collision numbers added). Returns files with name/path, w/h and bytes \
+                "Export files; on_collision default 'rename' adds collision numbers, 'skip' skips existing, 'overwrite' replaces only unchanged earlier Grainy exports and never originals. Returns files with name/path, w/h and bytes \
 (first 100, then more_files), or a job id for get_job. dry_run=true plans names and pixel sizes without writing; \
 bytes is null until exported. Defaults: JPEG, sRGB, full size. longest or width/height with fit inside/cover \
 (preserves ratio, never enlarges). destination default: AI export folder (Pictures/Grainy); last: person's last \

@@ -859,3 +859,445 @@ fn legacy_jxl_preset_without_quality_keeps_sixteen_bit_lossless_output() {
     assert!(options.jxl_lossless);
     assert!(!options.jxl_8bit);
 }
+
+#[test]
+fn export_presets_save_apply_update_rename_delete_and_multi_preset_run() {
+    use grainy_core::export::{
+        CollisionPolicy, ExportSpec, OutputSharpen, SharpenAmount, SharpenMedia, TiffCompression, Watermark,
+        WatermarkAnchor, WatermarkFont, WatermarkKind,
+    };
+
+    let _turn = korean();
+    let mut l = library("export-presets");
+
+    // 1. Built-in presets exist and cannot be deleted or renamed.
+    let builtins = commands::all_presets(&l.cx);
+    assert!(builtins.len() >= 6);
+    assert!(builtins.iter().any(|p| p.id == "builtin.web_jpeg" && p.builtin));
+    assert!(commands::delete_user_preset(&mut l.cx, "builtin.web_jpeg").is_err());
+    assert!(commands::rename_user_preset(&mut l.cx, "builtin.web_jpeg", "Hacked").is_err());
+
+    // 2. Save a custom user preset, update it, rename it, and verify persistence across restart (reopen library).
+    let custom_spec = ExportSpec {
+        format: "TIFF 16-bit".into(),
+        tiff_compression: TiffCompression::Zip,
+        output_sharpen: OutputSharpen {
+            media: SharpenMedia::MattePaper,
+            amount: SharpenAmount::Standard,
+            resolution_ppi: 300,
+        },
+        watermark: Watermark {
+            kind: WatermarkKind::Text,
+            text: "Studio".into(),
+            anchor: WatermarkAnchor::BottomRight,
+            inset: 3.0,
+            size: 6.0,
+            opacity: 75.0,
+            color: [255, 255, 255],
+            font: WatermarkFont::Clean,
+            ..Watermark::default()
+        },
+        custom_text: "PrintRun".into(),
+        naming: "{custom}_{stem}_{export_preset}".into(),
+        subfolder: "print".into(),
+        collision: CollisionPolicy::Rename,
+        ..ExportSpec::default()
+    };
+    let created = commands::save_user_preset(&mut l.cx, "Print Pack", custom_spec.clone()).unwrap();
+    assert!(!created.builtin);
+    assert_eq!(created.name, "Print Pack");
+
+    // Update existing preset under the same name.
+    let mut updated_spec = custom_spec;
+    updated_spec.tiff_compression = TiffCompression::Lzw;
+    let updated = commands::save_user_preset(&mut l.cx, "Print Pack", updated_spec.clone()).unwrap();
+    assert_eq!(updated.id, created.id);
+    assert_eq!(updated.spec.tiff_compression, TiffCompression::Lzw);
+
+    // Rename preset.
+    let renamed = commands::rename_user_preset(&mut l.cx, &created.id, "Exhibition TIFF").unwrap();
+    assert_eq!(renamed.name, "Exhibition TIFF");
+
+    // Simulated restart: reopen a reader on the same catalog on disk and verify user preset survived!
+    let lib_dir = l.cx.doc.library_folder().expect("library folder");
+    let reader = Catalog::open_reader(&lib_dir).expect("reopen reader");
+    let stored = reader.preference(grainy_core::export::EXPORT_PRESETS_PREFERENCE, Value::Null).unwrap();
+    let loaded = grainy_core::export::load_user_presets(&stored, false);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].name, "Exhibition TIFF");
+    assert_eq!(loaded[0].spec.tiff_compression, TiffCompression::Lzw);
+    assert_eq!(loaded[0].spec.subfolder, "print");
+    drop(reader);
+
+    // 3. Multi-preset export in one run: built-in Web JPEG + user Exhibition TIFF.
+    let web = builtins.iter().find(|p| p.id == "builtin.web_jpeg").unwrap().clone();
+    let folder = l.out.to_string_lossy().into_owned();
+    commands::start_multi_export(&mut l.cx, folder, vec![web, renamed.clone()]);
+    wait(&mut l.cx, "export");
+
+    let tif_path = l.out.join("print").join("PrintRun_a_Exhibition TIFF.tif");
+    assert!(tif_path.is_file(), "expected multi-preset TIFF at {}", tif_path.display());
+    let jpg_count = std::fs::read_dir(&l.out)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jpg"))
+        .count();
+    assert_eq!(jpg_count, 1, "expected Web JPEG output from multi-preset run");
+    let tif_bytes = std::fs::read(&tif_path).unwrap();
+
+    // 4. Deleting the preset NEVER touches exported files on disk!
+    commands::delete_user_preset(&mut l.cx, &renamed.id).unwrap();
+    assert!(commands::user_presets(&l.cx).is_empty());
+    assert!(tif_path.is_file(), "deleting preset must never delete exported files");
+    assert_eq!(std::fs::read(&tif_path).unwrap(), tif_bytes);
+}
+
+#[test]
+fn old_settings_migrate_new_settings_survive_restart_and_bad_values_fail() {
+    use grainy_core::export::{
+        CollisionPolicy, OutputSharpen, SharpenAmount, SharpenMedia, TiffCompression, Watermark, WatermarkKind,
+    };
+
+    let _turn = korean();
+    let mut l = library("export-migration");
+    let out_str = l.out.to_string_lossy().into_owned();
+
+    // 1. Old v0.6.0 saved preference (no new keys) loads identically with all new options off.
+    let v060 = json!({
+        "folder": out_str,
+        "format": "JPEG",
+        "quality": 92,
+        "longest": 2048,
+        "color_space": "sRGB",
+        "keep_metadata": true,
+        "naming": "{stem}_grainy",
+        "grayscale": true,
+        "dither": true
+    });
+    l.cx.doc.save_preference(PREFERENCE, &v060).unwrap();
+    let migrated = commands::dialog_options(&l.cx);
+    assert_eq!(migrated.format_name(), "JPEG");
+    assert_eq!(migrated.quality, 92);
+    assert_eq!(migrated.tiff_compression, TiffCompression::None);
+    assert_eq!(migrated.max_file_size_kb, None);
+    assert!(!migrated.output_sharpen.is_enabled());
+    assert!(!migrated.watermark.is_enabled());
+    assert_eq!(migrated.collision, CollisionPolicy::Rename);
+    assert_eq!(migrated.sequence_start, 1);
+
+    // 2. New pro settings survive restart (preference round-trip through reopened catalog).
+    let pro = ExportOptions {
+        folder: out_str.clone(),
+        format: FORMATS.iter().position(|f| *f == "JPEG").unwrap(),
+        quality: 88,
+        max_file_size_kb: Some(450),
+        output_sharpen: OutputSharpen {
+            media: SharpenMedia::GlossyPaper,
+            amount: SharpenAmount::High,
+            resolution_ppi: 360,
+        },
+        watermark: Watermark {
+            kind: WatermarkKind::Text,
+            text: "Copyright".into(),
+            opacity: 65.0,
+            color: [240, 210, 150],
+            ..Watermark::default()
+        },
+        naming: "{yyyymmdd}_{custom}_{stem}_{n:03d}".into(),
+        custom_text: "Seoul".into(),
+        sequence_start: 15,
+        collision: CollisionPolicy::Skip,
+        subfolder: "delivery".into(),
+        ..ExportOptions::default()
+    };
+    assert!(pro.validate_dialog().is_ok());
+    l.cx.doc.save_preference(PREFERENCE, &Value::Object(pro.saved())).unwrap();
+
+    let lib_dir = l.cx.doc.library_folder().expect("library folder");
+    let reader = Catalog::open_reader(&lib_dir).expect("reopen reader");
+    let raw_pref = reader.preference(PREFERENCE, Value::Null).unwrap();
+    let restored_map = export::previous(Some(&raw_pref)).expect("valid saved");
+    let restored = ExportOptions::from_saved(&restored_map);
+    assert_eq!(restored.max_file_size_kb, Some(450));
+    assert_eq!(restored.output_sharpen, pro.output_sharpen);
+    assert_eq!(restored.watermark, pro.watermark);
+    assert_eq!(restored.custom_text, "Seoul");
+    assert_eq!(restored.sequence_start, 15);
+    assert_eq!(restored.collision, CollisionPolicy::Skip);
+    assert_eq!(restored.subfolder, "delivery");
+    drop(reader);
+
+    // 3. Bad preference values and bad dialog inputs are rejected clearly.
+    let mut bad_pref = v060.clone();
+    bad_pref["tiff_compression"] = json!("bogus");
+    assert!(export::previous(Some(&bad_pref)).is_none());
+
+    let mut bad_kb = v060;
+    bad_kb["max_file_size_kb"] = json!(0);
+    assert!(export::previous(Some(&bad_kb)).is_none());
+
+    let bad_wm = ExportOptions {
+        folder: out_str,
+        watermark: Watermark {
+            kind: WatermarkKind::Image,
+            image_path: l.missing.join("nope.png").to_string_lossy().into_owned(),
+            ..Watermark::default()
+        },
+        ..ExportOptions::default()
+    };
+    assert!(bad_wm.validate_dialog().is_err());
+}
+
+#[test]
+fn app_export_matches_engine_byte_for_byte_and_protects_originals_on_overwrite() {
+    use grainy_core::export::{
+        CollisionPolicy, OutputSharpen, SharpenAmount, SharpenMedia, Watermark, WatermarkFont, WatermarkKind,
+    };
+
+    let _turn = korean();
+    let mut l = library("export-parity-and-protect");
+    let src_path = l.cx.doc.photos()[0].path.clone();
+    let photo_settings = l.cx.doc.settings_of(0).0;
+    let original_bytes = std::fs::read(&src_path).unwrap();
+
+    // 1. Parity: App export vs grainy_engine::files::export_photo with identical pro ExportOptions.
+    let opts = ExportOptions {
+        folder: l.out.to_string_lossy().into_owned(),
+        format: FORMATS.iter().position(|f| *f == "JPEG").unwrap(),
+        quality: 90,
+        longest: 240,
+        color_space: COLOR_SPACES.iter().position(|c| *c == "Display P3").unwrap(),
+        max_file_size_kb: Some(40),
+        output_sharpen: OutputSharpen {
+            media: SharpenMedia::Screen,
+            amount: SharpenAmount::Standard,
+            resolution_ppi: 300,
+        },
+        watermark: Watermark {
+            kind: WatermarkKind::Text,
+            text: "Parity".into(),
+            font: WatermarkFont::Sans,
+            opacity: 80.0,
+            ..Watermark::default()
+        },
+        naming: "{stem}_app".into(),
+        ..ExportOptions::default()
+    };
+    commands::start_export(&mut l.cx, opts.clone());
+    wait(&mut l.cx, "export");
+
+    let app_file = l.out.join("a_app.jpg");
+    assert!(app_file.is_file());
+    let eng_file = l.out.join("a_eng.jpg");
+    let req = opts.request().unwrap();
+    grainy_engine::files::export_photo(&src_path, &eng_file, &photo_settings, &req).unwrap();
+    assert_eq!(std::fs::read(&app_file).unwrap(), std::fs::read(&eng_file).unwrap());
+
+    // 2. Collision Skip vs verified Overwrite on unchanged earlier export, refusal on external edit,
+    //    AND refusal to overwrite library original.
+    let first_app_bytes = std::fs::read(&app_file).unwrap();
+    let mut skip_opts = opts.clone();
+    skip_opts.quality = 60;
+    skip_opts.collision = CollisionPolicy::Skip;
+    commands::start_export(&mut l.cx, skip_opts);
+    wait(&mut l.cx, "export");
+    assert_eq!(std::fs::read(&app_file).unwrap(), first_app_bytes);
+
+    // Unchanged earlier Grainy export MUST be replaced cleanly under Overwrite.
+    let mut overwrite_opts = opts.clone();
+    overwrite_opts.quality = 70;
+    overwrite_opts.max_file_size_kb = None;
+    overwrite_opts.collision = CollisionPolicy::Overwrite;
+    commands::start_export(&mut l.cx, overwrite_opts.clone());
+    wait(&mut l.cx, "export");
+    let replaced_bytes = std::fs::read(&app_file).unwrap();
+    assert_ne!(replaced_bytes, first_app_bytes, "unchanged earlier Grainy export should be replaced");
+
+    // Once modified externally, Overwrite MUST refuse and keep the user's edited bytes intact.
+    std::fs::write(&app_file, b"USER_EDITED_OUTSIDE_GRAINY").unwrap();
+    commands::start_export(&mut l.cx, overwrite_opts);
+    wait(&mut l.cx, "export");
+    assert_eq!(std::fs::read(&app_file).unwrap(), b"USER_EDITED_OUTSIDE_GRAINY");
+    assert!(l.cx.dialog_open("export_failures"), "modified export refusal must be reported");
+    l.cx.dialogs.clear();
+
+    // Attempting to export onto the original photo's own folder with naming `{stem}` + Overwrite MUST fail!
+    let danger_opts = ExportOptions {
+        folder: src_path.parent().unwrap().to_string_lossy().into_owned(),
+        format: FORMATS.iter().position(|f| *f == "PNG").unwrap(),
+        naming: "{stem}".into(),
+        collision: CollisionPolicy::Overwrite,
+        ..ExportOptions::default()
+    };
+    commands::start_export(&mut l.cx, danger_opts);
+    wait(&mut l.cx, "export");
+    assert_eq!(std::fs::read(&src_path).unwrap(), original_bytes, "original photo must never be overwritten");
+    assert!(l.cx.dialog_open("export_failures"), "original-protection failure must be reported to user");
+}
+
+fn pro_dialog_snapshot(language: Language, name: &str) {
+    use grainy_app::dialogs::export::{ExportDialog, SamplePhoto};
+    use grainy_core::export::{
+        CollisionPolicy, OutputSharpen, SharpenAmount, SharpenMedia, Watermark, WatermarkAnchor, WatermarkFont,
+        WatermarkKind,
+    };
+
+    let _turn = common::language_lock();
+    let mut harness = window(language, name, |app| {
+        let opts = ExportOptions {
+            folder: "D:\\Exports\\Client".into(),
+            format: FORMATS.iter().position(|f| *f == "JPEG").unwrap(),
+            quality: 90,
+            longest: 2048,
+            color_space: COLOR_SPACES.iter().position(|c| *c == "Display P3").unwrap(),
+            keep_metadata: true,
+            naming: "{yyyymmdd}_{custom}_{stem}_{n:03d}".into(),
+            custom_text: "Seoul".into(),
+            sequence_start: 10,
+            collision: CollisionPolicy::Overwrite,
+            max_file_size_kb: Some(500),
+            output_sharpen: OutputSharpen {
+                media: SharpenMedia::MattePaper,
+                amount: SharpenAmount::Standard,
+                resolution_ppi: 300,
+            },
+            watermark: Watermark {
+                kind: WatermarkKind::Text,
+                text: "© 2026 Grainy".into(),
+                anchor: WatermarkAnchor::BottomRight,
+                inset: 3.0,
+                size: 5.0,
+                opacity: 75.0,
+                color: [240, 210, 150],
+                font: WatermarkFont::Clean,
+                ..Watermark::default()
+            },
+            ..ExportOptions::default()
+        };
+        let sample = SamplePhoto::from_record(&json!({
+            "path": "garden-01.png",
+            "settings": {},
+            "info": {"date": "2026:05:15 10:30:00", "camera": "X-T5"},
+            "user_metadata": {}
+        }));
+        let mut dlg = ExportDialog::new(opts, 3, sample);
+        dlg.show_naming_details = false;
+        dlg.show_sharpen = true;
+        dlg.show_watermark = false;
+        app.open_dialog(Box::new(dlg));
+    });
+    assert!(harness.state().dialog_open("export"));
+    common::snapshot::pin_status(harness.state_mut(), "");
+    harness.run_steps(2);
+    save(&mut harness, name);
+    grainy_i18n::set_language(Language::Korean);
+}
+
+#[test]
+fn the_export_dialog_pro_options_korean() {
+    pro_dialog_snapshot(Language::Korean, "export-dialog-pro-ko");
+}
+
+#[test]
+fn the_export_dialog_pro_options_english() {
+    pro_dialog_snapshot(Language::English, "export-dialog-pro-en");
+}
+
+fn watermark_dialog_snapshot(language: Language, name: &str) {
+    use grainy_app::dialogs::export::{ExportDialog, SamplePhoto};
+    use grainy_core::export::{TiffCompression, Watermark, WatermarkAnchor, WatermarkFont, WatermarkKind};
+
+    let _turn = common::language_lock();
+    let mut harness = window(language, name, |app| {
+        let opts = ExportOptions {
+            folder: "D:\\Exports\\Print".into(),
+            format: FORMATS.iter().position(|f| *f == "TIFF 16-bit").unwrap(),
+            tiff_compression: TiffCompression::Zip,
+            longest: 0,
+            color_space: COLOR_SPACES.iter().position(|c| *c == "ProPhoto RGB").unwrap(),
+            keep_metadata: true,
+            naming: "{stem}_print".into(),
+            watermark: Watermark {
+                kind: WatermarkKind::Text,
+                text: "© 2026 Grainy".into(),
+                anchor: WatermarkAnchor::BottomRight,
+                inset: 3.0,
+                size: 5.0,
+                opacity: 75.0,
+                color: [240, 210, 150],
+                font: WatermarkFont::Clean,
+                ..Watermark::default()
+            },
+            ..ExportOptions::default()
+        };
+        let sample = SamplePhoto::from_record(&json!({
+            "path": "garden-01.png",
+            "settings": {},
+            "info": {"date": "2026:05:15 10:30:00", "camera": "X-T5"},
+            "user_metadata": {}
+        }));
+        let mut dlg = ExportDialog::new(opts, 3, sample);
+        dlg.show_naming_details = false;
+        dlg.show_sharpen = false;
+        dlg.show_watermark = true;
+        app.open_dialog(Box::new(dlg));
+    });
+    assert!(harness.state().dialog_open("export"));
+    common::snapshot::pin_status(harness.state_mut(), "");
+    harness.run_steps(2);
+    save(&mut harness, name);
+    grainy_i18n::set_language(Language::Korean);
+}
+
+#[test]
+fn the_export_dialog_watermark_korean() {
+    watermark_dialog_snapshot(Language::Korean, "export-dialog-watermark-ko");
+}
+
+#[test]
+fn the_export_dialog_watermark_english() {
+    watermark_dialog_snapshot(Language::English, "export-dialog-watermark-en");
+}
+
+fn presets_dialog_snapshot(language: Language, name: &str) {
+    use grainy_app::dialogs::export::{ExportDialog, SamplePhoto};
+    use grainy_core::export::{ExportSpec, TiffCompression};
+
+    let _turn = common::language_lock();
+    let mut harness = window(language, name, |app| {
+        let user_spec = ExportSpec {
+            format: "TIFF 16-bit".into(),
+            tiff_compression: TiffCompression::Zip,
+            subfolder: "client_tiff".into(),
+            ..ExportSpec::default()
+        };
+        let saved = commands::save_user_preset(&mut app.cx, "Client Print TIFF", user_spec).unwrap();
+        let opts = ExportOptions {
+            folder: "D:\\Exports\\Delivery".into(),
+            format: FORMATS.iter().position(|f| *f == "TIFF 16-bit").unwrap(),
+            tiff_compression: TiffCompression::Zip,
+            ..ExportOptions::default()
+        };
+        let mut dlg = ExportDialog::new(opts, 3, SamplePhoto::fallback());
+        dlg.multi_preset_mode = true;
+        dlg.selected_presets.insert("builtin.web_jpeg".into());
+        dlg.selected_presets.insert("builtin.print_tiff_zip".into());
+        dlg.selected_presets.insert(saved.id);
+        app.open_dialog(Box::new(dlg));
+    });
+    assert!(harness.state().dialog_open("export"));
+    common::snapshot::pin_status(harness.state_mut(), "");
+    harness.run_steps(2);
+    save(&mut harness, name);
+    grainy_i18n::set_language(Language::Korean);
+}
+
+#[test]
+fn the_export_dialog_multi_presets_korean() {
+    presets_dialog_snapshot(Language::Korean, "export-dialog-presets-ko");
+}
+
+#[test]
+fn the_export_dialog_multi_presets_english() {
+    presets_dialog_snapshot(Language::English, "export-dialog-presets-en");
+}

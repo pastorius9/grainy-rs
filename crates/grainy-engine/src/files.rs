@@ -18,11 +18,16 @@ pub use full_preview::{load_full_preview, PreparedFull};
 pub mod library;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use grainy_cms::{CmsError, Profile as CmsProfile};
-use grainy_codecs::{ColorManager, ColorModel, ExportFormat, ExportOptions, LoadOptions, Metadata, Profile, SizeLimit};
+use grainy_codecs::{
+    ColorManager, ColorModel, ExportFormat, ExportOptions, LoadOptions, Metadata, OutputSharpen, OverwriteGuard,
+    OverwriteRefusal, Profile, SizeLimit, TiffCompression, Watermark, WatermarkKind,
+};
 use grainy_core::{normalized, Image};
+use grainy_platform::export_safety::{insert_protected_path, preflight_file, same_target_path};
 use serde_json::{Map, Value};
 
 use crate::{develop, CameraSource, Options, Output, Source};
@@ -55,6 +60,12 @@ pub enum Error {
     /// A RAW file the decoder cannot read: the oracle's wording of `app.import_reason`, or the decoder's own text.
     #[error("{0}")]
     Raw(String),
+    /// Overwriting an existing destination was refused by the export safety gate.
+    #[error("{0}")]
+    OverwriteRefused(OverwriteRefusal),
+    /// Export was cancelled before committing the output file.
+    #[error("export cancelled")]
+    Cancelled,
     /// A filesystem failure outside the codecs.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -205,6 +216,27 @@ impl ColorManager for Cms {
         grainy_cms::convert(pixels, &source, &destination).map_err(|e| self.fail(e))
     }
 
+    fn convert_unconditional(
+        &self,
+        pixels: &Image,
+        model: ColorModel,
+        source: &[u8],
+        destination: &[u8],
+    ) -> grainy_codecs::Result<Image> {
+        let (source, destination) = (CmsProfile::from_bytes(source), CmsProfile::from_bytes(destination));
+        if model != ColorModel::Rgb {
+            return grainy_cms::cms_transform_image(
+                pixels,
+                &source,
+                color_space(model),
+                &destination,
+                grainy_cms::ColorSpace::Rgb,
+            )
+            .map_err(|e| self.fail(e));
+        }
+        grainy_cms::convert(pixels, &source, &destination).map_err(|e| self.fail(e))
+    }
+
     fn inspect(&self, profile: &[u8]) -> grainy_codecs::Result<(ColorModel, String)> {
         let info = CmsProfile::from_bytes(profile).info().map_err(|e| self.fail(e))?;
         let model = match info.colorspace {
@@ -250,6 +282,16 @@ pub struct ExportRequest {
     pub jxl_lossless: bool,
     /// JPEG XL sample depth (false selects 16 bits).
     pub jxl_8bit: bool,
+    /// Lossless TIFF compression for 8-bit and 16-bit TIFF files.
+    pub tiff_compression: TiffCompression,
+    /// Optional maximum JPEG file size in KiB (1 KiB = 1024 bytes).
+    pub max_file_size_kb: Option<u32>,
+    /// Post-resize output sharpening (off by default).
+    pub output_sharpen: OutputSharpen,
+    /// Colour-managed text or PNG-with-alpha watermark (off by default).
+    pub watermark: Watermark,
+    /// Shared overwrite authorization and receipt context. `None` forbids overwriting any existing file.
+    pub overwrite_guard: Option<Arc<OverwriteGuard>>,
 }
 
 impl Default for ExportRequest {
@@ -266,7 +308,44 @@ impl Default for ExportRequest {
             dither: false,
             jxl_lossless: false,
             jxl_8bit: false,
+            tiff_compression: TiffCompression::None,
+            max_file_size_kb: None,
+            output_sharpen: OutputSharpen::default(),
+            watermark: Watermark::default(),
+            overwrite_guard: None,
         }
+    }
+}
+
+impl ExportRequest {
+    /// Build an `ExportRequest` from a shared `ExportSpec` so App, CLI and MCP always pass identical options.
+    /// Callers must attach an [`OverwriteGuard`] explicitly when receipt recording or verified overwrite is needed.
+    pub fn from_spec(
+        spec: &grainy_core::export::ExportSpec,
+        user_metadata: Metadata,
+        keywords: String,
+    ) -> Result<Self> {
+        let format = parse_format(&spec.format)
+            .ok_or_else(|| Error::Refused(format!("unsupported export format: {}", spec.format)))?;
+        let longest = (spec.longest > 0).then_some(SizeLimit::Longest(spec.longest as usize));
+        Ok(Self {
+            format,
+            quality: f64::from(spec.quality),
+            longest,
+            color_space: spec.color_space.clone(),
+            keep_metadata: spec.keep_metadata,
+            user_metadata,
+            keywords,
+            grayscale: spec.grayscale,
+            dither: spec.dither,
+            jxl_lossless: spec.jxl_lossless,
+            jxl_8bit: spec.jxl_8bit,
+            tiff_compression: spec.tiff_compression,
+            max_file_size_kb: spec.max_file_size_kb,
+            output_sharpen: spec.output_sharpen,
+            watermark: spec.watermark.clone(),
+            overwrite_guard: None,
+        })
     }
 }
 
@@ -301,19 +380,6 @@ fn check_source_kind(path: &Path) -> Result<()> {
         return Err(Error::Refused("동영상 파일은 지원하지 않습니다.".into()));
     }
     Ok(())
-}
-
-/// `Path.resolve()` (not strict): the real path of a file that exists, otherwise its folder's real path plus the
-/// file name.
-fn resolve(path: &Path) -> PathBuf {
-    if let Ok(real) = std::fs::canonicalize(path) {
-        return real;
-    }
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    match (absolute.parent().and_then(|p| std::fs::canonicalize(p).ok()), absolute.file_name()) {
-        (Some(parent), Some(name)) => parent.join(name),
-        _ => absolute,
-    }
 }
 
 /// The pixels of a loaded photo: a scene-linear frame in the working space, or a RAW file's camera frame.
@@ -561,7 +627,18 @@ pub fn export_photo(
     settings: &Map<String, Value>,
     request: &ExportRequest,
 ) -> Result<(usize, usize)> {
-    export_photo_impl(source_path.as_ref(), output_path.as_ref(), settings, request, |source, s, opts| {
+    export_photo_with_cancel(source_path, output_path, settings, request, None)
+}
+
+/// Like [`export_photo`], checking `cancel` between pipeline stages and right before writing the output file.
+pub fn export_photo_with_cancel(
+    source_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    settings: &Map<String, Value>,
+    request: &ExportRequest,
+    cancel: Option<&AtomicBool>,
+) -> Result<(usize, usize)> {
+    export_photo_impl(source_path.as_ref(), output_path.as_ref(), settings, request, cancel, |source, s, opts| {
         develop(source, s, opts)
     })
 }
@@ -578,7 +655,19 @@ pub fn export_photo_with_gpu(
     request: &ExportRequest,
     gpu: Option<&std::sync::Mutex<Option<grainy_gpu::Gpu>>>,
 ) -> Result<(usize, usize)> {
-    export_photo_impl(source_path.as_ref(), output_path.as_ref(), settings, request, |source, s, opts| {
+    export_photo_with_gpu_cancel(source_path, output_path, settings, request, gpu, None)
+}
+
+#[cfg(feature = "gpu")]
+pub fn export_photo_with_gpu_cancel(
+    source_path: impl AsRef<Path>,
+    output_path: impl AsRef<Path>,
+    settings: &Map<String, Value>,
+    request: &ExportRequest,
+    gpu: Option<&std::sync::Mutex<Option<grainy_gpu::Gpu>>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(usize, usize)> {
+    export_photo_impl(source_path.as_ref(), output_path.as_ref(), settings, request, cancel, |source, s, opts| {
         let ws = crate::working_settings(s);
         let wants_gpu = !ws.bool("hdr") && ws.str("working_space") != "ProPhoto" && request.color_space == "sRGB";
         if wants_gpu {
@@ -606,20 +695,36 @@ fn export_photo_impl<F>(
     output_path: &Path,
     settings: &Map<String, Value>,
     request: &ExportRequest,
+    cancel: Option<&AtomicBool>,
     develop_sdr: F,
 ) -> Result<(usize, usize)>
 where
     F: FnOnce(crate::Source<'_>, &Map<String, Value>, &Options<'_>) -> crate::Result<grainy_core::Image>,
 {
     let _timing = grainy_core::timing::Span::new("export_photo");
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(Error::Cancelled);
+    }
     if request.format == ExportFormat::JpegXl && request.color_space != "sRGB" {
         return Err(Error::Refused("JPEG XL은 sRGB로만 저장합니다. 출력 색공간을 sRGB로 바꿔 주세요.".into()));
     }
-    if resolve(source_path) == resolve(output_path) {
+    if same_target_path(source_path, output_path) {
         return Err(Error::Refused("원본 파일에는 덮어쓸 수 없습니다.".into()));
     }
-    if output_path.exists() {
-        return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the output file exists")));
+    let base_guard = request.overwrite_guard.as_deref().cloned().unwrap_or_else(|| OverwriteGuard::disallow(None));
+    let effective_guard =
+        if request.watermark.kind == WatermarkKind::Image && !request.watermark.image_path.trim().is_empty() {
+            let mut aux = (*base_guard.protected_auxiliary).clone();
+            insert_protected_path(&mut aux, Path::new(request.watermark.image_path.trim()));
+            Arc::new(OverwriteGuard { protected_auxiliary: Arc::new(aux), ..base_guard })
+        } else {
+            Arc::new(base_guard)
+        };
+    if let Err(refusal) = preflight_file(output_path, Some(source_path), &effective_guard, false) {
+        if refusal == OverwriteRefusal::OverwriteNotAllowed && !effective_guard.allow_replace {
+            return Err(Error::Io(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "the output file exists")));
+        }
+        return Err(Error::OverwriteRefused(refusal));
     }
     let settings = normalized(settings).0;
     let s = grainy_core::Settings(settings.clone());
@@ -631,6 +736,9 @@ where
         }
         None => Arc::new(load_photo(source_path, None, &s)?.photo),
     };
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(Error::Cancelled);
+    }
     let hdr_export = matches!(request.format, ExportFormat::TiffHdr32 | ExportFormat::AvifHdr);
     let (developed, cms) = if hdr_export {
         if !s.bool("hdr") {
@@ -648,6 +756,9 @@ where
         (develop_sdr(photo.source(), &settings, &options)?, Cms::for_export_of_developed_pixels())
     };
     drop(photo);
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(Error::Cancelled);
+    }
     let options = ExportOptions {
         format: request.format,
         quality: request.quality,
@@ -663,8 +774,19 @@ where
         jxl_lossless: request.jxl_lossless,
         jxl_8bit: request.jxl_8bit,
         jxl_standard_srgb: request.jxl_lossless && !request.jxl_8bit,
+        tiff_compression: request.tiff_compression,
+        max_file_size_kb: request.max_file_size_kb,
+        output_sharpen: request.output_sharpen,
+        watermark: request.watermark.clone(),
+        overwrite_guard: Some(effective_guard),
     };
-    Ok(grainy_codecs::export_image(&developed, source_path, output_path, &options, &cms)?)
+    grainy_codecs::export_image_with_cancel(&developed, source_path, output_path, &options, &cms, cancel).map_err(|e| {
+        match e {
+            grainy_codecs::Error::OverwriteRefused(refusal) => Error::OverwriteRefused(refusal),
+            grainy_codecs::Error::Cancelled => Error::Cancelled,
+            other => Error::Codecs(other),
+        }
+    })
 }
 
 /// What `grainy-cli info` shows: `engine.read_metadata` and the facts of `engine.load_image` (size, format,

@@ -3,14 +3,23 @@
 //! (luma/app.py `export_dialog`, `quick_export`, `start_export`; luma/quick_export.py `preset`, `previous`;
 //! luma/workflow_data.py `record_exports`, `export_history`; luma/workflow_ui.py `show_exports`, `reset_exports`).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use grainy_catalog::export_receipts::SqliteReceiptStore;
 use grainy_catalog::Catalog;
+use grainy_core::export::{
+    all_presets as combine_presets, delete_user_preset as remove_user_preset, load_user_presets,
+    rename_user_preset as rename_preset_in_list, save_user_presets_value, upsert_user_preset, CollisionPolicy,
+    ExportPreset, ExportSpec, EXPORT_PRESETS_PREFERENCE,
+};
+use grainy_platform::export_safety::{insert_protected_path, ReceiptStore};
 use serde_json::{json, Map, Value};
 
 use super::{always, Command, Invocation};
 use crate::context::AppContext;
-use crate::dialogs::export::{ExportDialog, ExportFailures, QuickFolder};
+use crate::dialogs::export::{ExportDialog, ExportFailures, QuickFolder, SamplePhoto};
 use crate::dialogs::export_history::ExportHistory;
 use crate::export::{self, ExportOptions, Outcome};
 use crate::text::{tr, tr_with};
@@ -67,6 +76,52 @@ pub fn previous_available(cx: &AppContext) -> bool {
     saved(cx).is_some()
 }
 
+/// Load user-saved export presets (from the library preference when a catalogue is open, or memory in a session).
+pub fn user_presets(cx: &AppContext) -> Vec<ExportPreset> {
+    if cx.doc.metadata_catalog().is_some() {
+        let stored = cx.doc.preference(EXPORT_PRESETS_PREFERENCE).unwrap_or(Value::Null);
+        return load_user_presets(&stored, crate::hdr::enabled());
+    }
+    cx.export_presets.clone()
+}
+
+/// Built-in presets followed by the user's saved presets.
+pub fn all_presets(cx: &AppContext) -> Vec<ExportPreset> {
+    combine_presets(&user_presets(cx))
+}
+
+fn persist_user_presets(cx: &mut AppContext, presets: Vec<ExportPreset>) -> Result<(), String> {
+    let value = save_user_presets_value(&presets);
+    cx.export_presets = presets;
+    if cx.doc.metadata_catalog().is_some() && !cx.doc.read_only() {
+        cx.doc.save_preference(EXPORT_PRESETS_PREFERENCE, &value)?;
+    }
+    Ok(())
+}
+
+/// Save or update a user export preset under `name`.
+pub fn save_user_preset(cx: &mut AppContext, name: &str, spec: ExportSpec) -> Result<ExportPreset, String> {
+    let mut presets = user_presets(cx);
+    let saved = upsert_user_preset(&mut presets, name, spec, crate::hdr::enabled())?;
+    persist_user_presets(cx, presets)?;
+    Ok(saved)
+}
+
+/// Rename an existing user export preset (built-ins cannot be renamed).
+pub fn rename_user_preset(cx: &mut AppContext, id: &str, new_name: &str) -> Result<ExportPreset, String> {
+    let mut presets = user_presets(cx);
+    let renamed = rename_preset_in_list(&mut presets, id, new_name)?;
+    persist_user_presets(cx, presets)?;
+    Ok(renamed)
+}
+
+/// Delete a user export preset by id. Never touches any exported files on disk.
+pub fn delete_user_preset(cx: &mut AppContext, id: &str) -> Result<(), String> {
+    let mut presets = user_presets(cx);
+    remove_user_preset(&mut presets, id).map_err(|_| tr("기본 프리셋은 삭제할 수 없습니다."))?;
+    persist_user_presets(cx, presets)
+}
+
 // ---- the export dialog ----------------------------------------------------------------------------------------
 
 /// The dialog's values when it opens: the previous export's (`ExportDialog.__init__` reads
@@ -80,6 +135,25 @@ pub fn dialog_options(cx: &AppContext) -> ExportOptions {
     })
 }
 
+fn sample_photo(cx: &AppContext) -> SamplePhoto {
+    let indices = cx.doc.selected_indices();
+    let Some(&idx) = indices.first() else {
+        return SamplePhoto::fallback();
+    };
+    let Some(photo) = cx.doc.photos().get(idx) else {
+        return SamplePhoto::fallback();
+    };
+    let settings = cx.doc.settings_of(idx);
+    let record = match cx.doc.metadata_catalog().and_then(|c| c.photo(photo.id as i64).ok().flatten()) {
+        Some(mut row) => {
+            row["settings"] = Value::Object(settings.0);
+            row
+        }
+        None => export::session_record(photo.id, &photo.path, &settings, &cx.doc.photo_info(photo.id)),
+    };
+    SamplePhoto::from_record(&record)
+}
+
 /// Port of `export_dialog`: the stored edits are committed, then the box for the selected photos opens.
 fn export(cx: &mut AppContext, _: &Invocation) {
     if cx.doc.is_empty() {
@@ -89,7 +163,8 @@ fn export(cx: &mut AppContext, _: &Invocation) {
     commit(cx);
     let count = selected_ids(cx).len();
     let options = dialog_options(cx);
-    cx.open_dialog(Box::new(ExportDialog { options, message: None, count }));
+    let sample = sample_photo(cx);
+    cx.open_dialog(Box::new(ExportDialog::new(options, count, sample)));
 }
 
 /// `self.commit()`: the open photo's pending change is one undo step and the journal is stored.
@@ -214,8 +289,14 @@ pub fn start_export(cx: &mut AppContext, options: ExportOptions) {
         .map(|i| cx.doc.settings_of(i))
         .collect();
     let catalog_folder = cx.doc.metadata_catalog().map(|c| c.directory().to_path_buf());
+    let read_only = cx.doc.read_only();
     let library = cx.doc.library_folder();
+    let mut session_protected = HashSet::new();
+    let session_receipts: Arc<dyn ReceiptStore> = cx.export_receipts.clone();
     let session: Vec<Value> = if catalog_folder.is_none() {
+        for photo in cx.doc.photos() {
+            insert_protected_path(&mut session_protected, &photo.path);
+        }
         ids.iter()
             .zip(&settings)
             .filter_map(|(id, settings)| {
@@ -233,19 +314,119 @@ pub fn start_export(cx: &mut AppContext, options: ExportOptions) {
         "export",
         tr("내보내기"),
         move |handle| {
-            let records = match &catalog_folder {
-                Some(folder) => {
-                    let reader = Catalog::open_reader(folder).map_err(|e| e.to_string())?;
-                    export::catalog_records(&reader, &ids, &settings)?
-                }
-                None => session,
-            };
+            let uses_overwrite = work_options.collision == CollisionPolicy::Overwrite;
+            let (records, protected, receipts): (Vec<Value>, HashSet<String>, Option<Arc<dyn ReceiptStore>>) =
+                match &catalog_folder {
+                    Some(folder) => {
+                        let reader = Catalog::open_reader(folder).map_err(|e| e.to_string())?;
+                        let protected = match export::protected_originals_of(&reader) {
+                            Ok(set) => set,
+                            Err(err) if uses_overwrite => return Err(err),
+                            Err(_) => HashSet::new(),
+                        };
+                        let records = export::catalog_records(&reader, &ids, &settings)?;
+                        let store: Arc<dyn ReceiptStore> = Arc::new(SqliteReceiptStore::open_lazy(folder, read_only));
+                        (records, protected, Some(store))
+                    }
+                    None => (session, session_protected, Some(session_receipts)),
+                };
             let progress = |done: usize, total: usize| {
                 handle.progress(done, total, tr_with("내보내는 중… {0}/{1}", &[&done.to_string(), &total.to_string()]));
             };
-            export::run_records_with_gpu(&records, &work_options, &progress, handle.cancel_flag(), enabled)
+            export::run_records_with_safety(
+                &records,
+                &work_options,
+                protected,
+                receipts,
+                &progress,
+                handle.cancel_flag(),
+                enabled,
+            )
         },
         move |cx: &mut AppContext, result: Result<Outcome, String>| finished(cx, &options, library, result),
+    );
+}
+
+/// Export the selected photos across multiple presets in one background job.
+pub fn start_multi_export(cx: &mut AppContext, folder: String, presets: Vec<ExportPreset>) {
+    if cx.jobs.running("export") || presets.is_empty() {
+        return;
+    }
+    let ids = selected_ids(cx);
+    if ids.is_empty() {
+        return;
+    }
+    commit(cx);
+    if !Path::new(&folder).is_dir() {
+        cx.status = tr_with("처리하지 못했습니다: {0}", &[&tr("저장할 폴더를 선택해 주세요.")]);
+        return;
+    }
+    let batches: Vec<ExportOptions> =
+        presets.iter().map(|p| ExportOptions::from_spec(&p.spec, folder.clone(), p.name.clone())).collect();
+    let settings: Vec<grainy_core::Settings> = cx
+        .doc
+        .selected_indices()
+        .into_iter()
+        .filter(|i| cx.doc.photos().get(*i).is_some())
+        .map(|i| cx.doc.settings_of(i))
+        .collect();
+    let catalog_folder = cx.doc.metadata_catalog().map(|c| c.directory().to_path_buf());
+    let read_only = cx.doc.read_only();
+    let library = cx.doc.library_folder();
+    let mut session_protected = HashSet::new();
+    let session_receipts: Arc<dyn ReceiptStore> = cx.export_receipts.clone();
+    let session: Vec<Value> = if catalog_folder.is_none() {
+        for photo in cx.doc.photos() {
+            insert_protected_path(&mut session_protected, &photo.path);
+        }
+        ids.iter()
+            .zip(&settings)
+            .filter_map(|(id, settings)| {
+                let photo = cx.doc.photos().iter().find(|p| p.id == *id)?;
+                Some(export::session_record(*id, &photo.path, settings, &cx.doc.photo_info(*id)))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let total_files = ids.len() * batches.len();
+    cx.status = tr_with("사진 {0}장 내보내는 중…", &[&total_files.to_string()]);
+    let enabled = cx.renderer.gpu_status().is_some_and(|s| s.enabled && s.usable);
+    let remember_options = batches[0].clone();
+    cx.jobs.spawn(
+        "export",
+        tr("내보내기"),
+        move |handle| {
+            let uses_overwrite = batches.iter().any(|b| b.collision == CollisionPolicy::Overwrite);
+            let (records, protected, receipts): (Vec<Value>, HashSet<String>, Option<Arc<dyn ReceiptStore>>) =
+                match &catalog_folder {
+                    Some(folder) => {
+                        let reader = Catalog::open_reader(folder).map_err(|e| e.to_string())?;
+                        let protected = match export::protected_originals_of(&reader) {
+                            Ok(set) => set,
+                            Err(err) if uses_overwrite => return Err(err),
+                            Err(_) => HashSet::new(),
+                        };
+                        let records = export::catalog_records(&reader, &ids, &settings)?;
+                        let store: Arc<dyn ReceiptStore> = Arc::new(SqliteReceiptStore::open_lazy(folder, read_only));
+                        (records, protected, Some(store))
+                    }
+                    None => (session, session_protected, Some(session_receipts)),
+                };
+            let progress = |done: usize, total: usize| {
+                handle.progress(done, total, tr_with("내보내는 중… {0}/{1}", &[&done.to_string(), &total.to_string()]));
+            };
+            export::run_batches_with_safety(
+                &records,
+                &batches,
+                protected,
+                receipts,
+                &progress,
+                handle.cancel_flag(),
+                enabled,
+            )
+        },
+        move |cx: &mut AppContext, result: Result<Outcome, String>| finished(cx, &remember_options, library, result),
     );
 }
 
