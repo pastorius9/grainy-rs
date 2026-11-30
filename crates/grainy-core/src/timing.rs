@@ -6,6 +6,16 @@
 use std::sync::OnceLock;
 use std::time::Instant;
 
+/// Correlate preview requests, worker replies and draw fences on one process clock.
+pub fn preview_event(stage: &str, request: u64) {
+    static ORIGIN: OnceLock<Option<Instant>> = OnceLock::new();
+    if let Some(origin) =
+        ORIGIN.get_or_init(|| (std::env::var("GRAINY_BENCH_TRACE").as_deref() == Ok("1")).then(Instant::now))
+    {
+        eprintln!("preview-event\t{}\t{request}\t{stage}", origin.elapsed().as_micros());
+    }
+}
+
 /// Diagnostic span for a stage of `luma/engine.py export_image` or its callees.
 pub struct Span<'a> {
     name: &'a str,

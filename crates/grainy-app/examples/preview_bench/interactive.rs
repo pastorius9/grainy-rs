@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use grainy_app::worker::Worker;
 use grainy_cms::Profile;
-use grainy_core::Settings;
+use grainy_core::{timing::preview_event, Settings};
 use grainy_engine::Crop;
 
 use super::{draw, elapsed, report};
@@ -205,6 +205,47 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
             }
             report("pan to sharp tile", times);
         }
+    } else if case == "tile-check" {
+        // Compare a tight 1:1 tile against the same original pixels in the wider tile, including its edges.
+        let (w, h) = fit.original;
+        job.resolution = Resolution::Full;
+        let (dx, dy) = (640.min(w / 4), 448.min(h / 4));
+        let tight = [w / 2 - dx, h / 2 - dy, w / 2 + dx, h / 2 + dy];
+        let inner = [
+            tight[0] as f32 / w as f32,
+            tight[1] as f32 / h as f32,
+            tight[2] as f32 / w as f32,
+            tight[3] as f32 / h as f32,
+        ];
+        let outer = [inner[0] - 0.05, inner[1] - 0.05, inner[2] + 0.05, inner[3] + 0.05];
+        let (_, wide) = request(&mut job, Some(outer), false);
+        let (_, narrow) = request(&mut job, Some(inner), false);
+        let origin = |f: &grainy_app::render::Frame| {
+            let uv = f.tile_uv.expect("expected GPU tile");
+            ((uv[0] * w as f32).round() as usize, (uv[1] * h as f32).round() as usize)
+        };
+        let (left, top) = origin(&wide);
+        let (x, y) = origin(&narrow);
+        let same_pixels = |a: &[u8], b: &[u8]| {
+            for row in 0..narrow.preview.height {
+                let offset = 4 * ((y - top + row) * wide.preview.width + x - left);
+                let stride = 4 * narrow.preview.width;
+                assert!(a[offset..offset + stride] == b[row * stride..(row + 1) * stride], "tile row {row} differs");
+            }
+        };
+        same_pixels(&wide.rgba(), &narrow.rgba());
+        for (low, high) in [(true, false), (false, true)] {
+            let overlay = |f: &grainy_app::render::Frame| {
+                let gp = f.gpu.as_ref().unwrap();
+                let p = &gp.presented;
+                let (mask, _) = gp.gpu.render_clip_overlay(&p.clip_bits, p.width, p.height, low, high).unwrap();
+                gp.gpu.readback_texture_rgba(&mask, p.width, p.height).unwrap()
+            };
+            same_pixels(&overlay(&wide), &overlay(&narrow));
+        }
+        assert_eq!(wide.bins, narrow.bins);
+        assert_eq!(wide.channels, narrow.channels);
+        println!("identical tile pixels and both clipping overlays,{}", narrow.preview.width * narrow.preview.height);
     } else if case == "pixel-check" {
         let exposure = job.settings.f64("exposure");
         for delta in [0., -1.5, 0.37, 2.0] {
@@ -352,7 +393,12 @@ fn view_latency(
             ..Default::default()
         };
         let ui_span = pointer.map(grainy_core::timing::Span::new);
+        if !input.events.is_empty() {
+            preview_event("ui_input", app.frame().map_or(0, |f| f.id));
+        }
+        let old_id = app.frame().map(|f| f.id);
         let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        let updated = app.frame().filter(|f| Some(f.id) != old_id).map(|f| f.id);
         drop(ui_span);
         let zoom_button = (case == "view-button")
             .then(|| {
@@ -378,6 +424,9 @@ fn view_latency(
                 size_in_pixels: [1920, 1080],
                 pixels_per_point: output.pixels_per_point,
             };
+            if let Some(id) = updated {
+                preview_event("draw", id);
+            }
             draw(&state.device, &state.queue, &mut renderer, &view, &jobs, &screen, |encoder| {
                 if let Some(index) = slot.take() {
                     let center = app.photo_rect().expect("visible photo").center();
@@ -394,6 +443,9 @@ fn view_latency(
                     );
                 }
             });
+            if let Some(id) = updated {
+                preview_event("draw_fenced", id);
+            }
             for id in &output.textures_delta.free {
                 renderer.free_texture(id);
             }
@@ -411,7 +463,7 @@ fn view_latency(
     };
     let fit = app.frame().unwrap();
     assert_eq!(fit.photo, imported.added[0] as u64);
-    assert!(fit.gpu.is_some());
+    assert_eq!(fit.gpu.is_some(), std::env::var("GRAINY_GPU").as_deref() != Ok("0"));
     assert_eq!(app.settings(), &settings, "the catalog must use the fresh RAW import settings");
     println!("# fit {}x{}", fit.preview.width, fit.preview.height);
     if matches!(case, "view-step" | "view-click" | "view-stroke") {
@@ -435,6 +487,7 @@ fn view_latency(
                 let previous = app.settings().f64("exposure");
                 slot.set(Some(2 * i + 1));
                 let start = Instant::now();
+                preview_event("input_press", id);
                 frame(&mut app, vec![button(pos, true)]);
                 assert_ne!(previous, app.settings().f64("exposure"));
                 let mut held = true;
@@ -468,18 +521,46 @@ fn view_latency(
             let start = Instant::now();
             let mut previous = app.frame().unwrap().id;
             let mut updates = 0;
+            let mut last_move = start;
             for i in 1..=120 {
                 slot.set(Some(i));
+                last_move = Instant::now();
                 frame(&mut app, vec![egui::Event::PointerMoved(point(0.15 + 0.7 * i as f32 / 120.))]);
                 let id = app.frame().unwrap().id;
                 updates += usize::from(id != previous);
                 previous = id;
             }
             let secs = start.elapsed().as_secs_f64();
+            // Wait while still held. Releasing can trigger thumbnail and journal work.
+            let mut settle = elapsed(last_move);
+            let mut quiet = 0;
+            while quiet < 3 {
+                frame(&mut app, vec![]);
+                let id = app.frame().unwrap().id;
+                if id != previous {
+                    settle = elapsed(last_move);
+                    previous = id;
+                    quiet = 0;
+                } else if app.renderer.idle() {
+                    quiet += 1;
+                }
+                assert!(elapsed(last_move) < 30_000.);
+            }
+            report("last move to final fenced update", vec![settle]);
             let changed = changed_strips(121, 1);
             println!("fenced drag updates/s,{:.2},{}", updates as f64 / secs, updates);
             println!("picture changes/s,{:.2},{}", changed as f64 / secs, changed);
+            let held = std::env::var_os("GRAINY_BENCH_HASH").map(|_| gpu_digest(app.frame().unwrap()));
             frame(&mut app, vec![button(point(0.85), false)]);
+            if let Some(held) = held {
+                let released = Instant::now();
+                while !app.idle() {
+                    frame(&mut app, vec![]);
+                    assert!(elapsed(released) < 180_000.);
+                }
+                assert_eq!(gpu_digest(app.frame().unwrap()), held, "release changed settled pixels or statistics");
+                println!("settled drag pixels, clipping and statistics {held}");
+            }
         }
         return;
     }
@@ -513,6 +594,8 @@ fn view_latency(
         app.run("view.zoom_toggle");
     }
     let mut first_picture = None;
+    let mut visit = 0;
+    let last_visit = if indices.len() == 2 { 3 } else { 1 };
     loop {
         let output = frame(&mut app, std::mem::take(&mut events));
         if first_picture.is_none() && output.1 {
@@ -527,6 +610,9 @@ fn view_latency(
             };
             if ready {
                 let ready_ms = elapsed(start);
+                if case != "view-switch" {
+                    assert_eq!(f.scale, 1.0, "expected original photo pixels");
+                }
                 println!(
                     "# accepted {}x{}, gpu={} tile={:?}, worker={:.2} ms",
                     f.preview.width,
@@ -535,7 +621,16 @@ fn view_latency(
                     f.tile_uv,
                     f.millis
                 );
-                report(case, vec![ready_ms]);
+                if let Some(status) = app.renderer.gpu_status().filter(|_| f.gpu.is_none()) {
+                    println!("# GPU status {}", status.text);
+                }
+                let label = match visit {
+                    1 => "repeat key",
+                    2 => "neighbour key",
+                    3 => "return to photo key",
+                    _ => case,
+                };
+                report(label, vec![ready_ms]);
                 if case == "view-switch" {
                     report("switch first picture", vec![first_picture.expect("selected photo drawn")]);
                 }
@@ -564,7 +659,46 @@ fn view_latency(
                         println!("# full photo, statistics and clipping {}", gpu_digest(f));
                     }
                 }
-                return;
+                if case == "view-key" && visit < last_visit {
+                    visit += 1;
+                    frame(
+                        &mut app,
+                        vec![egui::Event::Key {
+                            key: egui::Key::Z,
+                            physical_key: Some(egui::Key::Z),
+                            pressed: false,
+                            repeat: false,
+                            modifiers: Default::default(),
+                        }],
+                    );
+                    app.run("view.fit");
+                    while {
+                        frame(&mut app, vec![]);
+                        app.frame().unwrap().resolution != Resolution::Fit || !app.idle()
+                    } {
+                        assert!(elapsed(start) < 180_000.);
+                    }
+                    if visit >= 2 {
+                        app.select_photo(indices[usize::from(visit == 2)]);
+                        while {
+                            frame(&mut app, vec![]);
+                            !app.idle()
+                        } {
+                            assert!(elapsed(start) < 180_000.);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(dwell));
+                    events.push(egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: Some(egui::Key::Z),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    });
+                    start = Instant::now();
+                } else {
+                    return;
+                }
             }
         }
     }

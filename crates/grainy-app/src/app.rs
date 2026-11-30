@@ -158,7 +158,7 @@ impl GrainyApp {
         // (e.g. import or export completion), don't let a simultaneous preview reply clobber it
         // before it has been displayed for a single frame.
         let preserve_status = cx.status() != status_before;
-        cx.refresh_picture_inner(preserve_status);
+        cx.poll_picture(preserve_status);
         // Lights out (L): the columns, the bars, the menus and the status bar are not drawn.
         let lights = crate::commands::settings::begin_frame(cx);
 
@@ -223,6 +223,8 @@ impl GrainyApp {
             .frame(EguiFrame::new().fill(t::BG).stroke(Stroke::NONE).corner_radius(CornerRadius::ZERO))
             .show(ui, |ui| cx.center(ui, tools));
         crate::dialogs::show_all(&ctx, cx);
+        // Shortcuts run before the photo view computes the current viewport. Submit once,
+        // with this frame's slider value, fitted size and 1:1 tile bounds.
         cx.request_preview();
         cx.flush_when_ready();
         crate::commands::settings::end_frame(cx, lights);

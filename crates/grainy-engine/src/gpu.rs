@@ -433,13 +433,9 @@ pub fn develop_gpu_resident<'a>(
             let tile_key = format!("tile|{token}|{version}|{geometry_key}|{px0},{py0},{pw},{ph}");
             if cache.resident.as_ref().is_none_or(|(key, _)| *key != tile_key) {
                 let sub = frame.slice(ndarray::s![py0..py1, px0..px1, ..]).to_owned();
-                match &mut cache.resident {
-                    Some((key, resident)) => {
-                        resident.replace(gpu, &sub)?;
-                        *key = tile_key;
-                    }
-                    slot @ None => *slot = Some((tile_key, Resident::new(gpu, &sub)?)),
-                }
+                let uploads = cache.resident.as_ref().map_or(0, |(_, r)| r.runs().uploads);
+                let resident = Resident::from_tile(gpu, sub, uploads)?;
+                cache.resident = Some((tile_key, resident));
             }
             let needs_base =
                 s.f64("tone_version") >= 3.0 && !s.bool("hdr") && (s.bool("shadows") || s.bool("highlights"));

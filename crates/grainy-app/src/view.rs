@@ -106,6 +106,16 @@ impl AppContext {
         if cfg!(target_os = "macos") && response.hovered() && self.zoom != Zoom::Fit {
             self.pan += ui.input(|i| trackpad_pan(&i.events));
         }
+        // The open tool takes the pointer first (in frame coordinates); otherwise a drag pans.
+        let view = ViewTransform { rect: self.photo_rect.unwrap_or(area) };
+        let used = self.doc.current().is_some() && tools::dispatch(ui, &response, &view, self, tools);
+        if self.zoom != Zoom::Fit && response.dragged_by(egui::PointerButton::Primary) && !used {
+            self.pan += response.drag_delta();
+        }
+        if response.double_clicked_by(egui::PointerButton::Primary) && !used {
+            self.run("view.zoom_toggle");
+            scale = self.scale_for(self.zoom, area, size, ppp);
+        }
         let shown = size * scale;
         // The fitted photo's long side in device pixels, rounded up to 128 so small layout changes keep the preview.
         // Previews developed at this size are as sharp on screen as the full fit source and cost a fraction of it.
@@ -115,18 +125,9 @@ impl AppContext {
             let long = long.max(crate::native_hdr::fitted_side(self, size));
             long.div_ceil(128).max(4) * 128
         });
-        // The open tool takes the pointer first (in frame coordinates); otherwise a drag pans.
-        let view = ViewTransform { rect: self.photo_rect.unwrap_or(area) };
-        let used = self.doc.current().is_some() && tools::dispatch(ui, &response, &view, self, tools);
-        if self.zoom != Zoom::Fit && response.dragged_by(egui::PointerButton::Primary) && !used {
-            self.pan += response.drag_delta();
-        }
         // Keep the photo covering the view when it is larger, centred when smaller.
         let limit = ((shown - area.size()) / 2.0).max(Vec2::ZERO);
         self.pan = self.pan.clamp(-limit, limit);
-        if response.double_clicked_by(egui::PointerButton::Primary) && !used {
-            self.run("view.zoom_toggle");
-        }
         // Whole device pixels at the top left, so 1:1 shows each photo pixel on one screen pixel.
         let min = area.center() + self.pan - shown / 2.0;
         let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
@@ -154,7 +155,46 @@ impl AppContext {
                 let q_lo = |x: f32| ((x * 16.0).floor() / 16.0).clamp(0.0, 1.0);
                 let q_hi = |x: f32| ((x * 16.0).ceil() / 16.0).clamp(0.0, 1.0);
                 let roi = [q_lo(u0 - pad_u), q_lo(v0 - pad_v), q_hi(u1 + pad_u), q_hi(v1 + pad_v)];
-                ((roi[2] - roi[0]) * (roi[3] - roi[1]) < 0.75).then_some(roi)
+                ((roi[2] - roi[0]) * (roi[3] - roi[1]) < 0.75).then(|| {
+                    let s = self.settings();
+                    // At actual size, round the visible area out to 128-pixel blocks.
+                    // The worker adds its 96-pixel filter halo outside these bounds.
+                    // Preserve the original tile coordinates for position-dependent
+                    // adjustments and filters with a larger spatial footprint.
+                    if self.zoom == Zoom::Actual
+                        && !self.before
+                        && [
+                            "lens_vignette",
+                            "vignette",
+                            "grain",
+                            "masks",
+                            "shadows",
+                            "highlights",
+                            "clarity",
+                            "texture",
+                            "defringe",
+                            "ai_denoise",
+                            "noise_luma",
+                            "dehaze",
+                            "hdr",
+                            "film_look",
+                        ]
+                        .iter()
+                        .all(|k| !s.bool(k))
+                        && s.f64("sharpen_radius") <= 3.0
+                        && s.f64("noise_color") <= 50.0
+                    {
+                        let lo = |v: f32, size: f32| (v * size / 128.).floor() * 128. / size;
+                        let hi = |v: f32, size: f32| ((v * size / 128.).ceil() * 128. / size).min(1.);
+                        // A fitted frame may round its inferred original size by a pixel.
+                        // Keep a requested tile when it still covers the corrected viewport.
+                        self.tile_need
+                            .filter(|r| r[0] <= u0 && r[1] <= v0 && r[2] >= u1 && r[3] >= v1)
+                            .unwrap_or_else(|| [lo(u0, size.x), lo(v0, size.y), hi(u1, size.x), hi(v1, size.y)])
+                    } else {
+                        roi
+                    }
+                })
             } else {
                 None
             }
