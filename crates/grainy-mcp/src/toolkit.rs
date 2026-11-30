@@ -1226,7 +1226,7 @@ impl GrainyTools {
         let scope = a.get("scope").and_then(Value::as_str).map(String::from);
         let dry_run = truthy(get(a, "dry_run"));
         let service = self.service.clone();
-        let (records, errors, note, library, user_presets_val, protected_originals) =
+        let (records, errors, note, library, user_presets_val, protected_originals_result) =
             self.gui(deadline, move |host| {
                 ready(host, &service, &Ready::default())?;
                 let targets = limit(match ids {
@@ -1250,14 +1250,26 @@ impl GrainyTools {
                     }
                 }
                 let user_presets_val = host.catalog().preference(EXPORT_PRESETS_PREFERENCE, Value::Null)?;
-                let orig_rows = host.catalog().rows("SELECT path FROM photos WHERE virtual_source IS NULL", [])?;
-                let mut protected = std::collections::HashSet::with_capacity(orig_rows.len());
-                for row in orig_rows {
-                    if let Some(p) = row.get("path").and_then(Value::as_str) {
-                        protected.insert(grainy_service::export::original_path_key(std::path::Path::new(p)));
-                    }
-                }
-                Ok((records, errors, note, host.catalog().directory().to_owned(), user_presets_val, protected))
+                let protected_result: Result<std::collections::HashSet<String>, String> = host
+                    .catalog()
+                    .rows("SELECT DISTINCT path FROM photos", [])
+                    .map_err(|e| format!("could not read catalog originals list: {e}"))
+                    .and_then(|rows| {
+                        let mut set = std::collections::HashSet::with_capacity(rows.len());
+                        for row in rows {
+                            match row.get("path").and_then(Value::as_str) {
+                                Some(p) if !p.is_empty() => {
+                                    grainy_platform::export_safety::insert_protected_path(
+                                        &mut set,
+                                        std::path::Path::new(p),
+                                    );
+                                }
+                                _ => return Err("catalog originals list contains an invalid photo path".into()),
+                            }
+                        }
+                        Ok(set)
+                    });
+                Ok((records, errors, note, host.catalog().directory().to_owned(), user_presets_val, protected_result))
             })?;
 
         let hdr_enabled = grainy_core::settings::hdr_feature();
@@ -1354,9 +1366,28 @@ impl GrainyTools {
             resolved_specs.push((preset_name, spec, size));
         }
 
+        let own = self.service.own_folders();
+        let uses_overwrite = resolved_specs.iter().any(|(_, spec, _)| spec.collision == CollisionPolicy::Overwrite);
+        let protected_originals = match protected_originals_result {
+            Ok(set) => set,
+            Err(msg) if uses_overwrite => {
+                return Err(service_error(format!(
+                    "cannot overwrite exports because the list of original photos could not be read: {msg}"
+                )));
+            }
+            Err(_) => std::collections::HashSet::new(),
+        };
+        for (_, spec, _) in &resolved_specs {
+            if spec.watermark.kind == grainy_core::export::WatermarkKind::Image {
+                let wm_path = spec.watermark.image_path.trim();
+                grainy_service::export::named_folder(&Value::String(wm_path.to_owned()), &own, "watermark.image_path")?;
+            }
+        }
+        let receipts: Arc<dyn grainy_platform::export_safety::ReceiptStore> =
+            Arc::new(grainy_catalog::export_receipts::SqliteReceiptStore::open_lazy(&library, false));
+
         let root_folder = self.destination(a, deadline, !dry_run)?;
         let caller_subfolder = a.get("subfolder").is_some();
-        let own = self.service.own_folders();
         let mut batches: Vec<(PathBuf, grainy_service::export::ExportOptions)> =
             Vec::with_capacity(resolved_specs.len());
         for (preset_name, spec, size) in resolved_specs {
@@ -1373,6 +1404,7 @@ impl GrainyTools {
             let mut opts =
                 grainy_service::export::ExportOptions::from_spec(&spec, preset_name, protected_originals.clone());
             opts.longest = size;
+            opts.receipts = Some(receipts.clone());
             batches.push((batch_folder, opts));
         }
 
@@ -1380,16 +1412,25 @@ impl GrainyTools {
             let plan = self.background(deadline, move || {
                 let mut outputs = Vec::new();
                 let mut failed = errors;
+                let mut external_reserved = std::collections::HashSet::new();
                 for (folder, opts) in &batches {
-                    let plans = grainy_service::export::export_plans_with_options(&records, folder, opts)?;
+                    let plans = grainy_service::export::export_plans_with_reserved(
+                        &records,
+                        folder,
+                        opts,
+                        &mut external_reserved,
+                    )?;
                     for item in plans {
                         if Instant::now() > deadline {
                             return Err(service_error("export dry run timed out"));
                         }
                         match item.action {
                             grainy_service::export::PlanAction::Skip => continue,
-                            grainy_service::export::PlanAction::Refuse(msg) => {
-                                failed.push(json!({"id": get(&item.record, "id"), "error": msg}));
+                            grainy_service::export::PlanAction::Refuse(refusal) => {
+                                failed.push(json!({
+                                    "id": get(&item.record, "id"),
+                                    "error": refusal.english_message()
+                                }));
                             }
                             grainy_service::export::PlanAction::Write
                             | grainy_service::export::PlanAction::Overwrite => {

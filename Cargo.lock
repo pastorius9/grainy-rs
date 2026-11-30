@@ -2027,6 +2027,7 @@ dependencies = [
  "grainy-i18n",
  "grainy-jpeg-sys",
  "grainy-library",
+ "grainy-platform",
  "grainy-raw",
  "grainy-service",
  "grainy-testkit",

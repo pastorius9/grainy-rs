@@ -241,12 +241,13 @@ fn mcp_export_matches_engine_supports_presets_collisions_and_protects_originals(
     assert!(done["failures"][0].as_str().unwrap().contains("1 KB"));
     assert!(!limit_dir.join("garden_grainy.jpg").exists());
 
-    // 5. Collision skip vs overwrite, AND protection of catalog original photo.
+    // 5. Collision skip vs verified overwrite, AND protection of catalog original photo.
     let col_dir = dir.path().join("collisions");
     std::fs::create_dir_all(&col_dir).unwrap();
-    let existing = col_dir.join("garden.png");
-    std::fs::write(&existing, b"OLD_EXPORT").unwrap();
+    let foreign = col_dir.join("garden.png");
+    std::fs::write(&foreign, b"FOREIGN_FILE").unwrap();
 
+    // Skip leaves foreign file untouched.
     let (err, res) = call_tool(
         &tools,
         "export_photos",
@@ -263,8 +264,9 @@ fn mcp_export_matches_engine_supports_presets_collisions_and_protects_originals(
     let done = wait_if_job(&tools, res);
     assert_eq!(done["exported"], 0);
     assert_eq!(done["skipped"], 1);
-    assert_eq!(std::fs::read(&existing).unwrap(), b"OLD_EXPORT");
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"FOREIGN_FILE");
 
+    // Overwrite refuses unproven foreign file and leaves it untouched.
     let (err, res) = call_tool(
         &tools,
         "export_photos",
@@ -279,8 +281,48 @@ fn mcp_export_matches_engine_supports_presets_collisions_and_protects_originals(
     );
     assert!(!err);
     let done = wait_if_job(&tools, res);
+    assert_eq!(done["exported"], 0);
+    assert_eq!(done["failed"], 1);
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"FOREIGN_FILE");
+
+    // Export legitimately via MCP (records receipt), then overwrite the unchanged export cleanly.
+    let verified_dir = dir.path().join("verified_overwrite");
+    let (err, res) = call_tool(
+        &tools,
+        "export_photos",
+        json!({
+            "ids": [1],
+            "destination": "path",
+            "path": verified_dir.to_string_lossy(),
+            "format": "JPEG",
+            "quality": 60,
+            "naming": "{stem}"
+        }),
+    );
+    assert!(!err);
+    let done = wait_if_job(&tools, res);
     assert_eq!(done["exported"], 1);
-    assert_ne!(std::fs::read(&existing).unwrap(), b"OLD_EXPORT");
+    let verified_file = verified_dir.join("garden.jpg");
+    let first_bytes = std::fs::read(&verified_file).unwrap();
+
+    let (err, res) = call_tool(
+        &tools,
+        "export_photos",
+        json!({
+            "ids": [1],
+            "destination": "path",
+            "path": verified_dir.to_string_lossy(),
+            "format": "JPEG",
+            "quality": 95,
+            "naming": "{stem}",
+            "on_collision": "overwrite"
+        }),
+    );
+    assert!(!err);
+    let done = wait_if_job(&tools, res);
+    assert_eq!(done["exported"], 1);
+    assert_eq!(done["failed"], 0);
+    assert!(std::fs::read(&verified_file).unwrap().len() > first_bytes.len());
 
     // Trying to overwrite the original photo in photos/ with on_collision=overwrite MUST be refused!
     let (err, res) = call_tool(

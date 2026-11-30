@@ -518,7 +518,7 @@ photos changed again. Includes edits and set_labels.",
             "export_photos",
             "Export photos",
             &format!(
-                "Export new files; never overwrite (collision numbers added). Returns files with name/path, w/h and bytes \
+                "Export files; on_collision default 'rename' adds collision numbers, 'skip' skips existing, 'overwrite' replaces only unchanged earlier Grainy exports and never originals. Returns files with name/path, w/h and bytes \
 (first 100, then more_files), or a job id for get_job. dry_run=true plans names and pixel sizes without writing; \
 bytes is null until exported. Defaults: JPEG, sRGB, full size. longest or width/height with fit inside/cover \
 (preserves ratio, never enlarges). destination default: AI export folder (Pictures/Grainy); last: person's last \

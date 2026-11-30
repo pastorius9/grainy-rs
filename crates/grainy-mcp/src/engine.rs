@@ -31,9 +31,19 @@ fn failed(kind: &str, message: impl ToString) -> Failure {
 pub(crate) fn files_failure(error: &grainy_engine::files::Error) -> Failure {
     use grainy_engine::files::Error as E;
     match error {
+        E::Cancelled => failed("Cancelled", "cancelled"),
+        E::OverwriteRefused(refusal) => failed("OverwriteRefused", refusal.english_message()),
         E::Io(e) | E::Codecs(grainy_codecs::Error::Io(e)) => Failure::io(e),
         E::Develop(grainy_engine::Error::Pending(_)) => failed("NotImplementedError", error),
         _ => failed("ValueError", error),
+    }
+}
+
+fn library_failure(error: &grainy_library::Error) -> Failure {
+    match error {
+        grainy_library::Error::Cancelled => failed("Cancelled", "cancelled"),
+        grainy_library::Error::OverwriteRefused(refusal) => failed("OverwriteRefused", refusal.english_message()),
+        _ => failed("OSError", error),
     }
 }
 
@@ -400,28 +410,38 @@ impl grainy_service::export::Exporter for EngineExporter {
             max_file_size_kb: options.max_file_size_kb,
             output_sharpen: options.output_sharpen,
             watermark: options.watermark.clone(),
-            overwrite: job.overwrite,
+            overwrite_guard: Some(job.guard.clone()),
         };
         let path = get(job.record, "path").as_str().unwrap_or("");
-        let (w, h) = grainy_engine::files::export_photo(path, job.destination, &settings_of(job.record), &request)
-            .map_err(|e| files_failure(&e))?;
+        let (w, h) = grainy_engine::files::export_photo_with_cancel(
+            path,
+            job.destination,
+            &settings_of(job.record),
+            &request,
+            job.cancel,
+        )
+        .map_err(|e| files_failure(&e))?;
         Ok(serde_json::json!([w, h]))
     }
 
     fn copy_original(&self, record: &Value, destination: &Path) -> Result<Value, Failure> {
-        let (w, h) =
-            grainy_library::quick_export::copy_original(record, destination).map_err(|e| failed("OSError", e))?;
-        Ok(serde_json::json!([w, h]))
+        self.copy_original_with_guard(
+            record,
+            destination,
+            &grainy_platform::export_safety::OverwriteGuard::disallow(None),
+            None,
+        )
     }
 
-    fn copy_original_with_overwrite(
+    fn copy_original_with_guard(
         &self,
         record: &Value,
         destination: &Path,
-        overwrite: bool,
+        guard: &grainy_platform::export_safety::OverwriteGuard,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Value, Failure> {
-        let (w, h) = grainy_library::quick_export::copy_original_with_overwrite(record, destination, overwrite)
-            .map_err(|e| failed("OSError", e))?;
+        let (w, h) = grainy_library::quick_export::copy_original_with_guard(record, destination, guard, cancel)
+            .map_err(|e| library_failure(&e))?;
         Ok(serde_json::json!([w, h]))
     }
 
