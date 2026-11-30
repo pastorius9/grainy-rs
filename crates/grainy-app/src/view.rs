@@ -408,7 +408,7 @@ impl AppContext {
             ));
         }
         if !changed.is_empty() {
-            let json = serde_json::to_string_pretty(&serde_json::Value::Object(changed)).unwrap_or_default();
+            let json = serde_json::to_string_pretty(changed).unwrap_or_default();
             text.push('\n');
             text.push_str(&json);
         }
@@ -472,6 +472,8 @@ impl AppContext {
 
     fn filmstrip(&mut self, ui: &mut Ui) {
         let current = self.doc.current_index();
+        let fit = (ui.available_width() / self.doc.len().clamp(1, 10) as f32).floor();
+        let cell_step = fit.clamp(72.0, STRIP_CELL.x + 6.0);
         egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -479,7 +481,7 @@ impl AppContext {
                 if count == 0 {
                     return;
                 }
-                let step = STRIP_CELL + Vec2::new(6.0, 0.0);
+                let step = Vec2::new(cell_step, STRIP_CELL.y);
                 let (area, _) = ui.allocate_exact_size(Vec2::new(step.x * count as f32, step.y), Sense::hover());
                 let rect = |index: usize| Rect::from_min_size(area.min + Vec2::new(index as f32 * step.x, 0.0), step);
                 if self.scroll_to_current {

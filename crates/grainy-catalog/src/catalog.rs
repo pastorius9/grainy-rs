@@ -504,11 +504,12 @@ impl Catalog {
     /// Port of `Catalog.save_preference`; undo and RAW defaults payloads pack profile assets.
     pub fn save_preference(&self, key: &str, value: &Value) -> Result<()> {
         self.transaction(|| {
-            let payload = if key.starts_with("undo:") || key == "raw_defaults_v1" {
-                profiles::dumps(&self.db, value)?
-            } else {
-                json::dumps(value, true, false, false)
-            };
+            let payload =
+                if key.starts_with("undo:") || key.starts_with("raw_import_origin:") || key == "raw_defaults_v1" {
+                    profiles::dumps(&self.db, value)?
+                } else {
+                    json::dumps(value, true, false, false)
+                };
             self.db.execute("INSERT OR REPLACE INTO preferences VALUES(?,?)", params![key, payload])?;
             Ok(())
         })

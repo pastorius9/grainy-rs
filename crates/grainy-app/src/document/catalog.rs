@@ -643,7 +643,38 @@ impl CatalogDocument {
         let stack = |key: &str| -> Vec<Settings> {
             state.get(key).and_then(Value::as_array).map(|a| a.iter().map(settings_value).collect()).unwrap_or_default()
         };
-        Ok(EditState::with_stacks(settings, stack("undo"), stack("redo")))
+        let mut edit = EditState::with_stacks(settings, stack("undo"), stack("redo"));
+        if row["info"]["raw_default_applied"].is_array() {
+            let source = row["virtual_source"].as_i64().unwrap_or(id as i64);
+            let saved = self.catalog.preference(&format!("raw_import_origin:{source}"), Value::Null).map_err(err)?;
+            if let Some(delta) = saved.as_object() {
+                let mut base = grainy_core::defaults();
+                base.0.extend(delta.clone());
+                edit.set_origin(base);
+            } else {
+                // Older catalogues recorded the rule names, but not their values. Reconstruct the
+                // baseline using the matching rules that are still available and the photo's ISO.
+                let mut info = row["info"].clone();
+                let path = Path::new(row["path"].as_str().unwrap_or_default());
+                info["linear_raw"] = json!(grainy_raw::raw_defaults::linear_raw(path));
+                let rules = self.catalog.preference("raw_defaults_v1", json!([])).map_err(err)?;
+                let notes = row["info"]["raw_default_applied"].as_array().unwrap();
+                let matches: Vec<_> = rules
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| {
+                        let note = format!("RAW 기본값: {}", r["name"].as_str().unwrap_or_default());
+                        notes.iter().any(|n| n.as_str() == Some(&note))
+                    })
+                    .cloned()
+                    .collect();
+                if let Ok((base, _)) = grainy_raw::raw_defaults::resolve(&info, &matches, Some(path), None) {
+                    edit.set_origin(base);
+                }
+            }
+        }
+        Ok(edit)
     }
 
     fn refresh_history(&mut self) {
@@ -1435,7 +1466,23 @@ pub mod import {
         }
 
         fn add(&self, catalog: &Catalog) -> grainy_catalog::Result<i64> {
-            catalog.add(&self.path.to_string_lossy(), self.settings.as_ref(), Some(&self.info), false)
+            catalog.transaction(|| {
+                let id = catalog.add(&self.path.to_string_lossy(), self.settings.as_ref(), Some(&self.info), false)?;
+                if let Some(base) = &self.settings {
+                    let key = format!("raw_import_origin:{id}");
+                    if catalog.preference(&key, Value::Null)?.is_null() {
+                        let defaults = grainy_core::defaults();
+                        let delta: Map<_, _> = base
+                            .0
+                            .iter()
+                            .filter(|(key, v)| !crate::state::py_eq(defaults.value(key), v))
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        catalog.save_preference(&key, &Value::Object(delta))?;
+                    }
+                }
+                Ok(id)
+            })
         }
 
         fn store(&self, catalog: &Catalog, id: i64) {
