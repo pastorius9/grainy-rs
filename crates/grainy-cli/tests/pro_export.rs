@@ -130,8 +130,19 @@ fn cli_export_settings_and_flags_match_engine_byte_for_byte() {
     assert!(res.status.success(), "stderr: {}", String::from_utf8_lossy(&res.stderr));
     assert!(std::fs::metadata(&cli_out).unwrap().len() <= 32 * 1024);
 
+    // Named profiles carry their creation time. Verify the first CLI's embedded ICC
+    // against the reference P3 profile and reuse those exact bytes in the other processes.
+    let decoded = grainy_codecs::decode_bitmap(&cli_out, &Default::default()).unwrap();
+    let Some(grainy_codecs::Profile::Embedded(icc)) = decoded.profile else { panic!("missing JPEG ICC profile") };
+    let mut reference = std::fs::read(grainy_testkit::root().join("golden/app/display_inputs/Display_P3.icc")).unwrap();
+    reference[24..36].copy_from_slice(&icc[24..36]);
+    assert_eq!(icc, reference);
+    let profile_file = dir.path().join("output.icc");
+    std::fs::write(&profile_file, icc).unwrap();
+    let profile = profile_file.to_str().unwrap();
+    let stable_spec = ExportSpec { color_space: profile.into(), ..spec };
     let eng_out = dir.path().join("engine.jpg");
-    let req = ExportRequest::from_spec(&spec, Map::new(), String::new()).unwrap();
+    let req = ExportRequest::from_spec(&stable_spec, Map::new(), String::new()).unwrap();
     export_photo(&src, &eng_out, &Map::new(), &req).unwrap();
     assert_eq!(std::fs::read(&cli_out).unwrap(), std::fs::read(&eng_out).unwrap());
 
@@ -150,7 +161,7 @@ fn cli_export_settings_and_flags_match_engine_byte_for_byte() {
             "--longest",
             "180",
             "--color-space",
-            "Display P3",
+            profile,
             "--grayscale",
             "--dither",
             "--max-size-kb",
