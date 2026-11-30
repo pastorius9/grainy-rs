@@ -85,6 +85,44 @@ fn wait_if_job(tools: &GrainyTools, value: Value) -> Value {
 }
 
 #[test]
+fn mcp_preset_partial_effect_overrides_keep_the_other_fields() {
+    let dir = TempDir::new();
+    let (_, host, tools, src) = setup_mcp(dir.path());
+    let mut spec = ExportSpec {
+        format: "PNG".into(),
+        watermark: Watermark { kind: WatermarkKind::Text, text: "Proof".into(), size: 20.0, ..Watermark::default() },
+        output_sharpen: OutputSharpen { media: SharpenMedia::MattePaper, ..OutputSharpen::default() },
+        ..ExportSpec::default()
+    };
+    let preset = ExportPreset { id: "user.proof".into(), name: "Proof".into(), builtin: false, spec: spec.clone() };
+    host.call(
+        Box::new(move |h| {
+            h.catalog().save_preference(EXPORT_PRESETS_PREFERENCE, &save_user_presets_value(&[preset])).unwrap();
+        }),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    let folder = dir.path().join("exports");
+    let (error, value) = call_tool(
+        &tools,
+        "export_photos",
+        json!({
+            "ids":[1], "destination":"path", "path":folder, "preset":"Proof", "naming":"proof",
+            "watermark":{"kind":"text","opacity":45}, "output_sharpen":{"amount":"high"}
+        }),
+    );
+    assert!(!error, "{value}");
+    assert_eq!(wait_if_job(&tools, value)["exported"], 1);
+    spec.watermark.opacity = 45.0;
+    spec.output_sharpen.amount = SharpenAmount::High;
+    let reference = dir.path().join("reference.png");
+    let req = ExportRequest::from_spec(&spec, Map::new(), String::new()).unwrap();
+    export_photo(&src, &reference, &Map::new(), &req).unwrap();
+    let pixels = |p: &Path| grainy_codecs::decode_bitmap(p, &Default::default()).unwrap().samples;
+    assert_eq!(pixels(&folder.join("proof.png")), pixels(&reference));
+}
+
+#[test]
 fn mcp_export_matches_engine_supports_presets_collisions_and_protects_originals() {
     let dir = TempDir::new();
     let (_service, host, tools, photo_path) = setup_mcp(dir.path());

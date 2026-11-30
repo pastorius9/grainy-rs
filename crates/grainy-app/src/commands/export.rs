@@ -10,9 +10,9 @@ use std::sync::Arc;
 use grainy_catalog::export_receipts::SqliteReceiptStore;
 use grainy_catalog::Catalog;
 use grainy_core::export::{
-    all_presets as combine_presets, delete_user_preset as remove_user_preset, load_user_presets,
-    rename_user_preset as rename_preset_in_list, save_user_presets_value, upsert_user_preset, CollisionPolicy,
-    ExportPreset, ExportSpec, EXPORT_PRESETS_PREFERENCE,
+    all_presets as combine_presets, delete_user_preset as remove_user_preset, load_user_presets, parse_user_preset,
+    rename_user_preset as rename_preset_in_list, upsert_user_preset, CollisionPolicy, ExportPreset, ExportSpec,
+    EXPORT_PRESETS_PREFERENCE,
 };
 use grainy_platform::export_safety::{insert_protected_path, ReceiptStore};
 use serde_json::{json, Map, Value};
@@ -90,28 +90,70 @@ pub fn all_presets(cx: &AppContext) -> Vec<ExportPreset> {
     combine_presets(&user_presets(cx))
 }
 
-fn persist_user_presets(cx: &mut AppContext, presets: Vec<ExportPreset>) -> Result<(), String> {
-    let value = save_user_presets_value(&presets);
-    cx.export_presets = presets;
-    if cx.doc.metadata_catalog().is_some() && !cx.doc.read_only() {
-        cx.doc.save_preference(EXPORT_PRESETS_PREFERENCE, &value)?;
+fn persist_user_presets(
+    cx: &mut AppContext,
+    presets: Vec<ExportPreset>,
+    target: &str,
+    replacement: Option<&ExportPreset>,
+) -> Result<(), String> {
+    let Some(catalog) = cx.doc.metadata_catalog() else {
+        cx.export_presets = presets;
+        return Ok(());
+    };
+    if cx.doc.read_only() {
+        return Err(tr("읽기 전용"));
     }
-    Ok(())
+    let mut raw = catalog.preference(EXPORT_PRESETS_PREFERENCE, json!([])).map_err(|e| e.to_string())?;
+    let entries = raw.as_array_mut().ok_or_else(|| tr("저장된 내보내기 프리셋 형식을 읽을 수 없습니다."))?;
+    let key = target.trim().to_lowercase();
+    let mut candidates = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, entry)| parse_user_preset(entry, crate::hdr::enabled()).map(|preset| (i, preset)));
+    let original = candidates
+        .clone()
+        .find(|(_, p)| p.id.to_lowercase() == key)
+        .or_else(|| candidates.find(|(_, p)| p.name.to_lowercase() == key));
+    match (original, replacement) {
+        (Some((i, old)), Some(new)) => {
+            let entry = &mut entries[i];
+            entry["name"] = json!(new.name);
+            entry["id"] = json!(new.id);
+            let settings = entry["settings"].as_object_mut().expect("validated preset settings");
+            let before = old.spec.to_json_map(None);
+            let after = new.spec.to_json_map(None);
+            for k in before.keys().filter(|k| !after.contains_key(*k)) {
+                settings.remove(k);
+            }
+            for (k, v) in after {
+                if before.get(&k) != Some(&v) {
+                    settings.insert(k, v);
+                }
+            }
+        }
+        (Some((i, _)), None) => {
+            entries.remove(i);
+        }
+        (None, Some(new)) => entries.push(json!({"id":new.id, "name":new.name, "settings":new.spec.to_json_map(None)})),
+        (None, None) => {}
+    }
+    cx.doc.save_preference(EXPORT_PRESETS_PREFERENCE, &raw)
 }
 
 /// Save or update a user export preset under `name`.
 pub fn save_user_preset(cx: &mut AppContext, name: &str, spec: ExportSpec) -> Result<ExportPreset, String> {
     let mut presets = user_presets(cx);
-    let saved = upsert_user_preset(&mut presets, name, spec, crate::hdr::enabled())?;
-    persist_user_presets(cx, presets)?;
+    let saved =
+        upsert_user_preset(&mut presets, name, spec, crate::hdr::enabled()).map_err(crate::text::preset_error)?;
+    persist_user_presets(cx, presets, &saved.id, Some(&saved))?;
     Ok(saved)
 }
 
 /// Rename an existing user export preset (built-ins cannot be renamed).
 pub fn rename_user_preset(cx: &mut AppContext, id: &str, new_name: &str) -> Result<ExportPreset, String> {
     let mut presets = user_presets(cx);
-    let renamed = rename_preset_in_list(&mut presets, id, new_name)?;
-    persist_user_presets(cx, presets)?;
+    let renamed = rename_preset_in_list(&mut presets, id, new_name).map_err(crate::text::preset_error)?;
+    persist_user_presets(cx, presets, id, Some(&renamed))?;
     Ok(renamed)
 }
 
@@ -119,7 +161,7 @@ pub fn rename_user_preset(cx: &mut AppContext, id: &str, new_name: &str) -> Resu
 pub fn delete_user_preset(cx: &mut AppContext, id: &str) -> Result<(), String> {
     let mut presets = user_presets(cx);
     remove_user_preset(&mut presets, id).map_err(|_| tr("기본 프리셋은 삭제할 수 없습니다."))?;
-    persist_user_presets(cx, presets)
+    persist_user_presets(cx, presets, id, None)
 }
 
 // ---- the export dialog ----------------------------------------------------------------------------------------

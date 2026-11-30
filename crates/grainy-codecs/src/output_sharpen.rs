@@ -165,9 +165,12 @@ pub fn apply_output_sharpen(image: &Image, sharpen: &OutputSharpen, hdr: bool, c
                 } else {
                     (s[0], s[1], s[2])
                 };
-                o[0] = (r + delta).clamp(0.0, 1.0);
-                o[1] = (g + delta).clamp(0.0, 1.0);
-                o[2] = (bl + delta).clamp(0.0, 1.0);
+                // Scale the colour vector together. Limit the gain at the first channel
+                // to reach white so a bright saturated edge keeps its channel ratios.
+                let gain = if l > 0.0 { ((l + delta).max(0.0) / l).min(1.0 / r.max(g).max(bl)) } else { 1.0 };
+                o[0] = (r * gain).clamp(0.0, 1.0);
+                o[1] = (g * gain).clamp(0.0, 1.0);
+                o[2] = (bl * gain).clamp(0.0, 1.0);
             }
         });
     Image::from_shape_vec((h, w, 3), out).map_err(codec)
@@ -261,6 +264,32 @@ mod tests {
         );
         assert!(r_screen < r_glossy && r_glossy < r_matte);
         assert!(g_screen < g_glossy && g_glossy < g_matte);
+    }
+
+    #[test]
+    fn sharpening_a_saturated_edge_does_not_add_other_primaries() {
+        let settings =
+            OutputSharpen { media: SharpenMedia::MattePaper, amount: SharpenAmount::High, resolution_ppi: 600 };
+        for (h, w) in [(1, 1), (1, 15), (15, 1), (15, 17)] {
+            for primary in 0..3 {
+                let input = Image::from_shape_fn((h, w, 3), |(y, x, c)| {
+                    if c != primary {
+                        0.0
+                    } else if x + y < (h + w) / 2 {
+                        0.12
+                    } else {
+                        0.72
+                    }
+                });
+                let out = apply_output_sharpen(&input, &settings, false, false).unwrap();
+                for ((_, _, c), v) in out.indexed_iter() {
+                    assert!((0.0..=1.0).contains(v));
+                    if c != primary {
+                        assert_eq!(*v, 0.0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

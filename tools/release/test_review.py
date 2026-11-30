@@ -15,6 +15,15 @@ import scan_public
 
 
 class PublicationTests(unittest.TestCase):
+    def test_windows_signing_status_belongs_to_the_downloaded_zip(self):
+        digest = 'a' * 64
+        for signed in (False, True):
+            state = 'signed' if signed else 'unsigned'
+            self.assertEqual(publish_release.windows_signed(f'{state}:{digest}', f'sha256:{digest}'), signed)
+        for status in ('', 'true', 'signed:' + 'b' * 64, 'unsigned:' + 'b' * 64):
+            with self.assertRaises(ValueError):
+                publish_release.windows_signed(status, f'sha256:{digest}')
+
     def test_review_inputs_are_removed(self):
         for name in ('NEON_REVIEW.md', 'REVIEW2.md', 'nested/worker_BRIEF.md', 'CODEX_FINAL.md'):
             self.assertTrue(any(make_public.matches(name, rule) for rule in make_public.REMOVE))
@@ -68,7 +77,7 @@ class PublicationTests(unittest.TestCase):
             'certificate by [SignPath Foundation](https://signpath.org)',
             unsigned,
         )
-        self.assertIn('**Status:** This release is not signed.', unsigned)
+        self.assertIn('**Status:** The Windows executables are unsigned.', unsigned)
         self.assertIn('https://github.com/pastorius9/grainy-rs/blob/main/CODE_SIGNING_POLICY.md', unsigned)
         self.assertEqual(
             publish_release.append_signing_policy(unsigned, 'pastorius9/grainy-rs', signed=False), unsigned
@@ -82,7 +91,7 @@ class PublicationTests(unittest.TestCase):
             (root / 's').mkdir()
             args_unsigned = publish_release.release_notes_args(note, 'pastorius9/grainy-rs', False, root / 'u')
             self.assertEqual(args_unsigned[0], '--notes-file')
-            self.assertIn('**Status:** This release is not signed.', Path(args_unsigned[1]).read_text(encoding='utf-8'))
+            self.assertIn('**Status:** The Windows executables are unsigned.', Path(args_unsigned[1]).read_text(encoding='utf-8'))
 
             args_signed = publish_release.release_notes_args(note, 'pastorius9/grainy-rs', True, root / 's')
             self.assertEqual(args_signed[0], '--notes-file')
@@ -93,8 +102,21 @@ class PublicationTests(unittest.TestCase):
             missing = root / 'missing.md'
             gen_unsigned = publish_release.release_notes_args(missing, 'pastorius9/grainy-rs', False, root / 'g')
             self.assertEqual(gen_unsigned[:2], ['--generate-notes', '--notes'])
-            self.assertIn('**Status:** This release is not signed.', gen_unsigned[2])
+            self.assertIn('**Status:** The Windows executables are unsigned.', gen_unsigned[2])
             self.assertIn('CODE_SIGNING_POLICY.md', gen_unsigned[2])
+
+    def test_release_footer_tracks_artifacts_on_reruns(self):
+        repo = 'pastorius9/grainy-rs'
+        notes = 'See CODE_SIGNING_POLICY.md for details.'
+        for state in (True, False, True):
+            notes = publish_release.append_signing_policy(notes, repo, signed=state)
+            self.assertIn('Windows executables are ' + ('signed' if state else 'unsigned'), notes)
+            self.assertIn('macOS', notes)
+            self.assertIn('not notarized', notes)
+            self.assertEqual(notes.count('### Code signing policy'), 1)
+            notes += '\n## Other notes\n\nKeep this paragraph.\n'
+        self.assertIn('See CODE_SIGNING_POLICY.md for details.', notes)
+        self.assertEqual(notes.count('Keep this paragraph.'), 3)
 
     def test_binary_path_check_handles_foreign_slashes_case_and_utf16(self):
         with TemporaryDirectory() as tmp:
@@ -110,6 +132,15 @@ class PublicationTests(unittest.TestCase):
         flags = layout.release_env(True)['CARGO_ENCODED_RUSTFLAGS'].split('\x1f')
         self.assertIn('target-feature=+crt-static', flags)
         self.assertIn(f'--remap-path-prefix={layout.REPO}=/build/grainy', flags)
+
+    def test_macos_readme_matches_codesign_identity(self):
+        from unittest.mock import patch
+        for identity in ('', '-', 'release certificate'):
+            with patch.dict('os.environ', GRAINY_SIGN_IDENTITY=identity):
+                readme = make_macos.readme_text('1.0.0')
+                self.assertIn('not notarized', readme)
+                self.assertIn('ad hoc' if identity in ('', '-') else 'self-signed', readme)
+                self.assertEqual('Updates keep the same signature' in readme, identity == 'release certificate')
 
     def test_hdiutil_retries_only_resource_busy_with_growing_delay(self):
         with TemporaryDirectory() as tmp:

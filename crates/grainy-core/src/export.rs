@@ -338,7 +338,7 @@ pub fn format_hex_color(rgb: [u8; 3]) -> String {
 /// Parse `#RRGGBB` or `RRGGBB` into 8-bit sRGB `[r, g, b]`.
 pub fn parse_hex_color(text: &str) -> Option<[u8; 3]> {
     let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
-    if hex.len() != 6 || !hex.is_ascii() {
+    if hex.len() != 6 || !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -691,6 +691,26 @@ impl Default for ExportSpec {
 }
 
 impl ExportSpec {
+    /// Merge explicit format and quality choices into a preset or a caller's defaults.
+    pub fn apply_format_quality(&mut self, format: Option<&str>, quality: Option<u32>, lossless: Option<bool>) {
+        let switching_to_jxl = format == Some("JPEG XL") && self.format != "JPEG XL";
+        if let Some(format) = format {
+            self.format = format.to_owned();
+        }
+        if let Some(quality) = quality {
+            self.quality = quality;
+        }
+        if self.format == "JPEG XL" {
+            if let Some(mode) = lossless {
+                self.jxl_lossless = mode;
+            } else if quality.is_some() {
+                self.jxl_lossless = false;
+            } else if switching_to_jxl {
+                self.jxl_lossless = true;
+            }
+        }
+    }
+
     /// Whether this format is a 8-bit or 16-bit integer TIFF that supports lossless compression.
     pub fn supports_tiff_compression(format: &str) -> bool {
         matches!(format, "TIFF 8-bit" | "TIFF 16-bit")
@@ -1071,26 +1091,24 @@ pub fn load_user_presets(stored: &Value, hdr_feature: bool) -> Vec<ExportPreset>
         return Vec::new();
     };
     let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else { continue };
-        let Some(name) = obj.get("name").and_then(Value::as_str) else { continue };
-        let Ok(clean_name) = validate_preset_name(name) else { continue };
-        let key = preset_key(&clean_name);
-        if !seen.insert(key) {
-            continue;
-        }
-        let Some(settings) = obj.get("settings").and_then(Value::as_object) else { continue };
-        let Ok(spec) = ExportSpec::from_json_map(settings, hdr_feature, true, false) else { continue };
-        let id = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("user.{clean_name}"));
-        out.push(ExportPreset { id, name: clean_name, builtin: false, spec });
-    }
-    out
+    items
+        .iter()
+        .filter_map(|item| parse_user_preset(item, hdr_feature))
+        .filter(|preset| seen.insert(preset_key(&preset.name)))
+        .collect()
+}
+
+/// Read one recognized entry without changing the stored representation.
+pub fn parse_user_preset(item: &Value, hdr_feature: bool) -> Option<ExportPreset> {
+    let name = validate_preset_name(item.get("name")?.as_str()?).ok()?;
+    let spec = ExportSpec::from_json_map(item.get("settings")?.as_object()?, hdr_feature, true, true).ok()?;
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("user.{name}"));
+    Some(ExportPreset { id, name, builtin: false, spec })
 }
 
 /// Serialize user export presets into a JSON value suitable for catalog preference storage.
@@ -1119,8 +1137,29 @@ pub fn all_presets(user: &[ExportPreset]) -> Vec<ExportPreset> {
 
 /// Find a preset by name or ID (case-insensitive) among built-in and user presets.
 pub fn find_preset(user: &[ExportPreset], query: &str) -> Option<ExportPreset> {
+    let presets = all_presets(user);
+    preset_index(&presets, query).map(|i| presets[i].clone())
+}
+
+fn preset_index(presets: &[ExportPreset], query: &str) -> Option<usize> {
     let key = preset_key(query);
-    all_presets(user).into_iter().find(|p| preset_key(&p.name) == key || preset_key(&p.id) == key)
+    presets
+        .iter()
+        .position(|p| preset_key(&p.id) == key)
+        .or_else(|| presets.iter().position(|p| preset_key(&p.name) == key))
+}
+
+// Names and IDs share a lookup field in the dialog, CLI and MCP. Keep both unambiguous.
+fn check_preset_keys(presets: &[ExportPreset], name: &str, id: &str, skip: Option<usize>) -> Result<(), String> {
+    let keys = [preset_key(name), preset_key(id)];
+    if presets
+        .iter()
+        .enumerate()
+        .any(|(i, p)| Some(i) != skip && (keys.contains(&preset_key(&p.name)) || keys.contains(&preset_key(&p.id))))
+    {
+        return Err("preset name conflicts with another preset name or ID".into());
+    }
+    Ok(())
 }
 
 /// Save a new user preset or update an existing one with the same name.
@@ -1131,14 +1170,16 @@ pub fn upsert_user_preset(
     hdr_feature: bool,
 ) -> Result<ExportPreset, String> {
     let clean = validate_preset_name(name)?;
-    spec.validate(hdr_feature, false)?;
+    spec.validate(hdr_feature, true)?;
     let key = preset_key(&clean);
     if let Some(existing) = presets.iter_mut().find(|p| !p.builtin && preset_key(&p.name) == key) {
         existing.name = clean;
         existing.spec = spec;
         return Ok(existing.clone());
     }
-    let created = ExportPreset { id: format!("user.{clean}"), name: clean, builtin: false, spec };
+    let id = format!("user.{clean}");
+    check_preset_keys(presets, &clean, &id, None)?;
+    let created = ExportPreset { id, name: clean, builtin: false, spec };
     presets.push(created.clone());
     Ok(created)
 }
@@ -1150,27 +1191,23 @@ pub fn rename_user_preset(
     new_name: &str,
 ) -> Result<ExportPreset, String> {
     let clean_new = validate_preset_name(new_name)?;
-    let old_key = preset_key(old_name);
     let new_key = preset_key(&clean_new);
-    let Some(index) =
-        presets.iter().position(|p| !p.builtin && (preset_key(&p.name) == old_key || preset_key(&p.id) == old_key))
-    else {
+    let Some(index) = preset_index(presets, old_name).filter(|&i| !presets[i].builtin) else {
         return Err(format!("user preset {old_name:?} not found"));
     };
     if presets.iter().enumerate().any(|(i, p)| i != index && !p.builtin && preset_key(&p.name) == new_key) {
         return Err(format!("a preset named {clean_new:?} already exists"));
     }
-    presets[index].name = clean_new.clone();
-    presets[index].id = format!("user.{clean_new}");
+    let id = format!("user.{clean_new}");
+    check_preset_keys(presets, &clean_new, &id, Some(index))?;
+    presets[index].name = clean_new;
+    presets[index].id = id;
     Ok(presets[index].clone())
 }
 
 /// Delete a user preset by name or ID. Only removes the preset definition; never touches exported files.
 pub fn delete_user_preset(presets: &mut Vec<ExportPreset>, name: &str) -> Result<(), String> {
-    let key = preset_key(name);
-    let Some(index) =
-        presets.iter().position(|p| !p.builtin && (preset_key(&p.name) == key || preset_key(&p.id) == key))
-    else {
+    let Some(index) = preset_index(presets, name).filter(|&i| !presets[i].builtin) else {
         return Err(format!("user preset {name:?} not found"));
     };
     presets.remove(index);
@@ -1180,6 +1217,41 @@ pub fn delete_user_preset(presets: &mut Vec<ExportPreset>, name: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_or_renamed_preset_cannot_mask_another_presets_id() {
+        for (first, second) in [("Print", "user.Print"), ("user.Print", "Print")] {
+            let mut items = Vec::new();
+            upsert_user_preset(&mut items, first, Default::default(), true).unwrap();
+            assert!(upsert_user_preset(&mut items, second, Default::default(), true).is_err());
+            let safe = upsert_user_preset(&mut items, "Other", Default::default(), true).unwrap();
+            assert!(rename_user_preset(&mut items, &safe.id, second).is_err());
+            assert_eq!(items[0].name, first);
+            assert_eq!(items[1].name, "Other");
+        }
+    }
+
+    #[test]
+    fn incompatible_user_preset_cannot_be_saved_or_executed() {
+        let spec = ExportSpec { format: "TIFF 16-bit".into(), max_file_size_kb: Some(8), ..Default::default() };
+        assert!(upsert_user_preset(&mut Vec::new(), "Print", spec.clone(), true).is_err());
+        let entry = json!({"name": "Print", "settings": spec.to_json_map(None)});
+        assert!(parse_user_preset(&entry, true).is_none());
+    }
+
+    #[test]
+    fn jxl_preset_preserves_its_mode_until_quality_or_lossless_is_overridden() {
+        let mut spec = ExportSpec::default();
+        spec.apply_format_quality(Some("JPEG XL"), None, None);
+        assert!(spec.jxl_lossless);
+        spec.apply_format_quality(None, Some(70), None);
+        assert!(!spec.jxl_lossless);
+        spec.apply_format_quality(Some("JPEG XL"), None, None);
+        assert!(!spec.jxl_lossless);
+        spec.apply_format_quality(None, Some(80), Some(true));
+        assert!(spec.jxl_lossless);
+        assert_eq!(spec.quality, 80);
+    }
 
     #[test]
     fn default_spec_omits_new_fields_for_legacy_compatibility() {

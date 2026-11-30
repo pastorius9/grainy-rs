@@ -273,17 +273,11 @@ struct CliOverrides {
 impl CliOverrides {
     fn apply_to_spec(&self, base: &ExportSpec) -> Result<ExportSpec, String> {
         let mut spec = base.clone();
-        if let Some(ref f) = self.format_name {
-            spec.format = f.clone();
-        }
-        if let Some(q) = self.quality {
-            spec.quality = q.round().clamp(0.0, 100.0) as u32;
-        }
-        if let Some(v) = self.jxl_lossless {
-            spec.jxl_lossless = v;
-        } else if self.format_name.as_deref() == Some("JPEG XL") && self.quality.is_none() {
-            spec.jxl_lossless = true;
-        }
+        spec.apply_format_quality(
+            self.format_name.as_deref(),
+            self.quality.map(|q| q.round().clamp(0.0, 100.0) as u32),
+            self.jxl_lossless,
+        );
         if let Some(v) = self.jxl_8bit {
             spec.jxl_8bit = v;
         }
@@ -785,6 +779,7 @@ fn render(args: &[String]) -> Result<(), String> {
     } else {
         // Exact v0.6.0 defaults when neither --export-settings nor --export-preset is given.
         if ov.format_name.as_deref() == Some("Original") {
+            ov.apply_to_spec(&ExportSpec::default())?;
             let p = Path::new(source);
             let info = photo_info(p).unwrap_or_default();
             let rec = json!({

@@ -58,6 +58,7 @@ unsafe extern "C" {
         icc_len: usize,
         exif: *const u8,
         exif_len: usize,
+        budget: usize,
         out: *mut Native,
     ) -> c_int;
     fn grainy_jpeg_free(data: *mut u8);
@@ -76,7 +77,7 @@ pub(super) fn decode(data: &[u8], target: usize) -> Result<Decoded, Error> {
         channels: native.channels,
     })
 }
-pub(super) fn encode(pixels: &[u8], options: &EncodeOptions<'_>) -> Result<Vec<u8>, Error> {
+fn run_encoder(pixels: &[u8], options: &EncodeOptions<'_>, budget: usize) -> (Native, c_int) {
     let mut native = Native::new();
     // SAFETY: safe wrapper validated pixel dimensions and marker lengths; all slices stay live.
     let ok = unsafe {
@@ -90,8 +91,23 @@ pub(super) fn encode(pixels: &[u8], options: &EncodeOptions<'_>) -> Result<Vec<u
             options.icc.len(),
             options.exif.as_ptr(),
             options.exif.len(),
+            budget,
             &mut native,
         )
     };
+    (native, ok)
+}
+
+pub(super) fn encode(pixels: &[u8], options: &EncodeOptions<'_>) -> Result<Vec<u8>, Error> {
+    let (native, ok) = run_encoder(pixels, options, usize::MAX);
     native.bytes(ok)
+}
+
+pub(super) fn fits(pixels: &[u8], options: &EncodeOptions<'_>, budget: usize) -> Result<bool, Error> {
+    let (native, ok) = run_encoder(pixels, options, budget);
+    match ok {
+        1 => Ok(native.len <= budget),
+        2 => Ok(false),
+        _ => native.bytes(ok).map(|_| false),
+    }
 }

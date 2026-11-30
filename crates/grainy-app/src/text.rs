@@ -597,6 +597,7 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("프리셋 이름을 변경했습니다.", "Export preset renamed."),
     ("프리셋을 삭제했습니다. 내보낸 파일은 그대로 유지됩니다.", "Preset deleted. Exported files are untouched."),
     ("프리셋만 삭제하며 이미 내보낸 파일은 건드리지 않습니다.", "Deletes only the preset; already exported files are never touched."),
+    ("저장된 내보내기 프리셋 형식을 읽을 수 없습니다.", "Cannot edit the stored export preset format."),
     ("기본 프리셋은 삭제할 수 없습니다.", "Built-in presets cannot be deleted."),
     ("내보낼 프리셋을 하나 이상 선택해 주세요.", "Select at least one export preset."),
     (
@@ -739,6 +740,13 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("워터마크 문구", "Watermark text"),
     ("예: © 2026 이름", "e.g. © 2026 Name"),
     ("글꼴", "Font"),
+    ("다른 프리셋의 이름이나 ID와 겹치지 않는 이름을 입력해 주세요.", "Choose a name that differs from other preset names and IDs."),
+    ("프리셋 이름을 입력해 주세요.", "Enter a preset name."),
+    ("프리셋 이름은 80자 이내로 입력해 주세요.", "Use at most 80 characters for the preset name."),
+    ("프리셋 이름에 제어 문자를 사용할 수 없습니다.", "Preset names cannot contain control characters."),
+    ("품질 {1} 이상에서는 JPEG 파일 크기 제한({0} KB)을 맞출 수 없습니다.", "JPEG file-size limit ({0} KB) cannot be met at quality {1} or higher"),
+    ("워터마크 색상을 #RRGGBB 형식으로 입력해 주세요.", "Enter the watermark color as #RRGGBB."),
+    ("대체 글꼴은 기기마다 다릅니다.", "Fallback fonts vary by device."),
     ("밝은 회색", "Light gray"),
     ("따뜻한 금색", "Warm gold"),
     ("PNG 파일", "PNG file"),
@@ -784,6 +792,35 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("선택한 워터마크 PNG 파일을 찾을 수 없습니다.", "The selected watermark PNG file could not be found."),
     ("워터마크 이미지는 올바른 PNG 파일이어야 합니다.", "The watermark image must be a valid PNG file."),
 ];
+
+/// Localize the encoder's size-limit error while preserving the per-photo failure prefix.
+pub(crate) fn export_failure(line: &str) -> String {
+    if let Some((prefix, detail)) = line.rsplit_once("JPEG file-size limit (") {
+        if let Some((kb, quality)) =
+            detail.strip_suffix(" or higher").and_then(|s| s.split_once(" KB) cannot be met at quality "))
+        {
+            if kb.parse::<u32>().is_ok() && quality.parse::<u32>().is_ok() {
+                return format!(
+                    "{prefix}{}",
+                    tr_with("품질 {1} 이상에서는 JPEG 파일 크기 제한({0} KB)을 맞출 수 없습니다.", &[kb, quality])
+                );
+            }
+        }
+    }
+    line.to_owned()
+}
+
+pub(crate) fn preset_error(message: String) -> String {
+    match message.as_str() {
+        "preset name conflicts with another preset name or ID" => {
+            tr("다른 프리셋의 이름이나 ID와 겹치지 않는 이름을 입력해 주세요.")
+        }
+        "preset name must not be empty" => tr("프리셋 이름을 입력해 주세요."),
+        "preset name must be at most 80 characters" => tr("프리셋 이름은 80자 이내로 입력해 주세요."),
+        "preset name must not contain control characters" => tr("프리셋 이름에 제어 문자를 사용할 수 없습니다."),
+        _ => message,
+    }
+}
 
 /// Returns `true` if `text` contains any Korean Hangul syllable or Jamo character.
 pub fn contains_hangul(text: &str) -> bool {
@@ -967,6 +1004,13 @@ mod tests {
             let out = tr_dynamic(sample);
             assert!(!contains_hangul(&out), "still contains Hangul: {sample} -> {out}");
         }
+        let failure = "photo.jpg: JPEG file-size limit (12 KB) cannot be met at quality 10 or higher";
+        assert_eq!(export_failure(failure), failure);
+        grainy_i18n::set_language(Language::Korean);
+        assert_eq!(
+            export_failure(failure),
+            "photo.jpg: 품질 10 이상에서는 JPEG 파일 크기 제한(12 KB)을 맞출 수 없습니다."
+        );
         grainy_i18n::set_language(prev);
     }
 }

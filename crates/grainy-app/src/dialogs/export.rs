@@ -166,7 +166,8 @@ impl ExportDialog {
 
 fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL_WIDTH, 26.0), Sense::hover());
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(LABEL_WIDTH, 26.0), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
         widgets::paint_left(ui, rect, label, t::font(t::FONT_SIZE), t::TEXT);
         add(ui);
     });
@@ -180,7 +181,8 @@ fn section_title(ui: &mut Ui, title: &str) {
 fn collapsible_header(ui: &mut Ui, title: &str, summary: &str, active: bool, open: &mut bool) {
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
-    let fill = if resp.hovered() { t::PANEL_HEADER_HOVER } else { t::PANEL_HEADER };
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title));
+    let fill = if resp.hovered() || resp.has_focus() { t::PANEL_HEADER_HOVER } else { t::PANEL_HEADER };
     ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
     ui.painter().rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, t::PANEL_HEADER_LINE), StrokeKind::Inside);
     let arrow = if *open { "▾" } else { "▸" };
@@ -713,7 +715,7 @@ impl Dialog for ExportDialog {
                     cx.start_multi_export(self.options.folder.clone(), chosen);
                     false
                 } else {
-                    match self.options.validate_dialog() {
+                    match self.validate_ink().and_then(|()| self.options.validate_dialog()) {
                         Ok(()) => {
                             cx.start_export(self.options.clone());
                             false
@@ -856,10 +858,24 @@ impl ExportDialog {
         op
     }
 
+    fn validate_ink(&self) -> Result<(), String> {
+        if !self.options.is_original()
+            && self.options.watermark.kind == WatermarkKind::Text
+            && parse_hex_color(&self.watermark_hex).is_none()
+        {
+            return Err(tr("워터마크 색상을 #RRGGBB 형식으로 입력해 주세요."));
+        }
+        Ok(())
+    }
+
     fn handle_preset_op(&mut self, cx: &mut AppContext, op: PresetOp) {
         match op {
             PresetOp::Apply(preset) => self.apply_preset(&preset),
             PresetOp::SaveNew(name) | PresetOp::UpdateExisting(name) => {
+                if let Err(message) = self.validate_ink() {
+                    self.message = Some(message);
+                    return;
+                }
                 let spec = self.options.to_spec();
                 match cmd::save_user_preset(cx, &name, spec) {
                     Ok(saved) => {
@@ -1010,6 +1026,7 @@ impl ExportDialog {
                                 self.options.watermark.font = WatermarkFont::ALL[i];
                                 self.active_preset = None;
                             }
+                            widgets::muted(ui, &tr("대체 글꼴은 기기마다 다릅니다."));
                         });
                         row(ui, &tr("색상"), |ui| {
                             let [r, g, b] = self.options.watermark.color;
@@ -1187,7 +1204,7 @@ impl Dialog for ExportFailures {
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
                 for line in &self.lines {
-                    widgets::label(ui, line, t::TEXT, t::FONT_SIZE);
+                    widgets::label(ui, &crate::text::export_failure(line), t::TEXT, t::FONT_SIZE);
                 }
             });
             ui.add_space(10.0);
@@ -1237,5 +1254,36 @@ impl Dialog for QuickFolder {
             Err(TryRecvError::Empty) => true,
             Err(TryRecvError::Disconnected) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::memory_document;
+    use crate::render::TestCard;
+
+    #[test]
+    fn invalid_displayed_ink_cannot_be_saved_in_a_preset() {
+        let mut cx = AppContext::new(&egui::Context::default(), Box::<TestCard>::default(), memory_document());
+        let mut dlg = ExportDialog::new(ExportOptions::default(), 1, SamplePhoto::fallback());
+        dlg.options.watermark.kind = WatermarkKind::Text;
+        dlg.options.watermark.text = "Proof".into();
+        dlg.watermark_hex = "#12345Z".into();
+        dlg.handle_preset_op(&mut cx, PresetOp::SaveNew("Print".into()));
+        assert!(cmd::user_presets(&cx).is_empty());
+        assert!(dlg.message.is_some());
+        dlg.watermark_hex = "#+1FFFF".into();
+        assert!(dlg.validate_ink().is_err());
+    }
+
+    #[test]
+    fn renaming_a_checked_preset_keeps_it_in_the_batch() {
+        let mut cx = AppContext::new(&egui::Context::default(), Box::<TestCard>::default(), memory_document());
+        let preset = cmd::save_user_preset(&mut cx, "Print", Default::default()).unwrap();
+        let mut dlg = ExportDialog::new(ExportOptions::default(), 1, SamplePhoto::fallback());
+        dlg.selected_presets.insert(preset.id.clone());
+        dlg.handle_preset_op(&mut cx, PresetOp::Rename(preset.id, "Paper".into()));
+        assert_eq!(dlg.selected_presets, HashSet::from([cmd::user_presets(&cx)[0].id.clone()]));
     }
 }

@@ -159,9 +159,35 @@ int grainy_jpeg_decode(const unsigned char *input, size_t len, size_t target,
     return 1;
 }
 
+/* Size-only trial. Stop libjpeg as soon as the complete file cannot fit. */
+typedef struct {
+    struct jpeg_destination_mgr manager;
+    JOCTET scratch[4096];
+    size_t written, limit;
+} CountDestination;
+
+static void count_init(j_compress_ptr info) {
+    CountDestination *d = (CountDestination *)info->dest;
+    d->manager.next_output_byte = d->scratch;
+    d->manager.free_in_buffer = sizeof(d->scratch);
+}
+
+static boolean count_full(j_compress_ptr info) {
+    CountDestination *d = (CountDestination *)info->dest;
+    d->written += sizeof(d->scratch);
+    if (d->written > d->limit) longjmp(((GrainyJpegError *)info->err)->jump, 2);
+    count_init(info);
+    return TRUE;
+}
+
+static void count_finish(j_compress_ptr info) {
+    CountDestination *d = (CountDestination *)info->dest;
+    d->written += sizeof(d->scratch) - d->manager.free_in_buffer;
+}
+
 int grainy_jpeg_encode(const unsigned char *pixels, unsigned int width, unsigned int height,
                       unsigned int channels, int quality, const unsigned char *icc, size_t icc_len,
-                      const unsigned char *exif, size_t exif_len, GrainyJpegResult *result) {
+                      const unsigned char *exif, size_t exif_len, size_t budget, GrainyJpegResult *result) {
     /* Destination ownership stays on the heap across setjmp, including errors during finish. */
     typedef struct {
         struct jpeg_compress_struct info;
@@ -169,6 +195,7 @@ int grainy_jpeg_encode(const unsigned char *pixels, unsigned int width, unsigned
         unsigned char *output;
         unsigned long output_len;
     } Context;
+    CountDestination count;
     Context *ctx = (Context *)calloc(1, sizeof(Context));
     unsigned int i;
     size_t stride = (size_t)width * channels;
@@ -177,14 +204,29 @@ int grainy_jpeg_encode(const unsigned char *pixels, unsigned int width, unsigned
     ctx->error.base.error_exit = fail;
     ctx->error.base.output_message = quiet;
     ctx->error.result = result;
-    if (setjmp(ctx->error.jump)) {
+    switch (setjmp(ctx->error.jump)) {
+    case 0: break;
+    case 2:
+        jpeg_destroy_compress(&ctx->info);
+        free(ctx);
+        return 2; /* exceeded byte budget */
+    default:
         jpeg_destroy_compress(&ctx->info);
         free(ctx->output);
         free(ctx);
         return 0;
     }
     jpeg_create_compress(&ctx->info);
-    jpeg_mem_dest(&ctx->info, &ctx->output, &ctx->output_len);
+    if (budget == SIZE_MAX) {
+        jpeg_mem_dest(&ctx->info, &ctx->output, &ctx->output_len);
+    } else {
+        count.written = 0;
+        count.limit = budget;
+        count.manager.init_destination = count_init;
+        count.manager.empty_output_buffer = count_full;
+        count.manager.term_destination = count_finish;
+        ctx->info.dest = &count.manager;
+    }
     ctx->info.image_width = width;
     ctx->info.image_height = height;
     ctx->info.input_components = channels;
@@ -213,7 +255,7 @@ int grainy_jpeg_encode(const unsigned char *pixels, unsigned int width, unsigned
     jpeg_finish_compress(&ctx->info);
     jpeg_destroy_compress(&ctx->info);
     result->data = ctx->output;
-    result->len = ctx->output_len;
+    result->len = budget == SIZE_MAX ? ctx->output_len : count.written;
     free(ctx);
     return 1;
 }

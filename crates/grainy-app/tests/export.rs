@@ -711,7 +711,7 @@ fn window(
     let dir = common::temp_dir(scene);
     let source = dir.join("photos");
     std::fs::create_dir_all(&source).unwrap();
-    let photos: Vec<PathBuf> = common::eight_photos(&source).into_iter().take(3).collect();
+    let photos = common::sample_photos(&source, 3);
     let library = dir.join("Library");
     let mut harness = builder().wgpu().build_eframe(move |cc| {
         let doc = CatalogDocument::open(&library).expect("library");
@@ -729,6 +729,36 @@ fn window(
     common::snapshot::open_folders(harness.state_mut(), &[]);
     settle(&mut harness);
     harness
+}
+
+#[test]
+fn small_export_dialog_disclosures_can_be_opened_from_the_keyboard() {
+    use egui_kittest::kittest::Queryable;
+    use grainy_app::dialogs::export::{ExportDialog, SamplePhoto};
+    let _turn = common::language_lock();
+    let mut harness = window(Language::English, "small-export", |app| {
+        app.open_dialog(Box::new(ExportDialog::new(ExportOptions::default(), 1, SamplePhoto::fallback())));
+    });
+    for scale in [1.0, 1.25] {
+        harness.set_pixels_per_point(scale);
+        let size = egui::vec2(1366.0, 768.0) / scale;
+        harness.set_size(size);
+        harness.run_steps(3);
+        let footer = harness.get_by_label("Save").rect();
+        assert!(footer.bottom() <= size.y && footer.top() >= 0.0, "{scale}: {footer:?}");
+        let header = harness.get_by_label("Output sharpening");
+        header.scroll_to_me();
+        header.focus();
+        harness.run_steps(4);
+        assert!(harness.get_by_label("Output sharpening").is_focused());
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert!(harness.query_by_role_and_label(egui::Role::ComboBox, "Sharpen for").is_some());
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(3);
+        assert!(harness.query_by_role_and_label(egui::Role::ComboBox, "Sharpen for").is_none());
+    }
+    grainy_i18n::set_language(Language::Korean);
 }
 
 fn previous_export() -> Value {
@@ -950,6 +980,57 @@ fn export_presets_save_apply_update_rename_delete_and_multi_preset_run() {
     assert!(commands::user_presets(&l.cx).is_empty());
     assert!(tif_path.is_file(), "deleting preset must never delete exported files");
     assert_eq!(std::fs::read(&tif_path).unwrap(), tif_bytes);
+}
+
+#[test]
+fn saving_a_name_that_matches_an_id_preserves_the_stored_preset() {
+    use grainy_core::export::{ExportSpec, EXPORT_PRESETS_PREFERENCE as KEY};
+    let _turn = korean();
+    let mut l = library("preset-id-conflict");
+    commands::save_user_preset(&mut l.cx, "Print", ExportSpec::default()).unwrap();
+    let before = l.cx.doc.preference(KEY).unwrap();
+    assert!(commands::save_user_preset(&mut l.cx, "user.Print", ExportSpec::default()).is_err());
+    assert_eq!(l.cx.doc.preference(KEY).unwrap(), before);
+
+    // A catalog written by an earlier build can already contain an ambiguous display name.
+    l.cx.doc
+        .save_preference(
+            KEY,
+            &json!([
+                {"name":"user.Print","settings":{"quality":70}},
+                {"name":"Print","settings":{"quality":80}}
+            ]),
+        )
+        .unwrap();
+    commands::rename_user_preset(&mut l.cx, "user.Print", "Paper").unwrap();
+    let stored = l.cx.doc.preference(KEY).unwrap();
+    assert_eq!(stored[0]["name"], "user.Print");
+    assert_eq!(stored[1]["name"], "Paper");
+    assert_eq!(stored[1]["settings"]["quality"], 80);
+}
+
+#[test]
+fn editing_presets_preserves_unrecognized_library_data() {
+    use grainy_core::export::{ExportSpec, EXPORT_PRESETS_PREFERENCE as KEY};
+    let _turn = korean();
+    let mut l = library("preset-preservation");
+    let future = json!({"name":"Future", "settings":{"format":"future format"}});
+    let broken = json!({"name":"Print","settings":42});
+    let readable = json!({"name":"Print","settings":{"quality":89,"future_option":true}});
+    l.cx.doc.save_preference(KEY, &json!([future, broken, readable])).unwrap();
+    assert_eq!(commands::user_presets(&l.cx).len(), 1);
+    commands::save_user_preset(&mut l.cx, "Web", ExportSpec::default()).unwrap();
+    commands::rename_user_preset(&mut l.cx, "Print", "Paper").unwrap();
+    commands::delete_user_preset(&mut l.cx, "Web").unwrap();
+    let value = l.cx.doc.preference(KEY).unwrap();
+    assert_eq!(value[0], future);
+    assert_eq!(value[1], broken);
+    assert_eq!(value[2]["name"], "Paper");
+    assert_eq!(value[2]["settings"], readable["settings"]);
+    let newer = json!({"version":2,"presets":[future]});
+    l.cx.doc.save_preference(KEY, &newer).unwrap();
+    assert!(commands::save_user_preset(&mut l.cx, "Web", ExportSpec::default()).is_err());
+    assert_eq!(l.cx.doc.preference(KEY).unwrap(), newer);
 }
 
 #[test]

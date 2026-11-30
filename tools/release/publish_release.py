@@ -11,34 +11,32 @@ from pathlib import Path
 
 import layout
 
-SIGNING_POLICY_FOOTER = (
-    '### Code signing policy\n\n'
-    'Free code signing provided by [SignPath.io](https://about.signpath.io), '
-    'certificate by [SignPath Foundation](https://signpath.org). '
-    'See [CODE_SIGNING_POLICY.md](https://github.com/{repo}/blob/main/CODE_SIGNING_POLICY.md) '
-    'for team roles, signed binaries and privacy details.\n'
-)
-
-UNSIGNED_SIGNING_POLICY_FOOTER = (
-    '### Code signing policy\n\n'
-    'Free code signing provided by [SignPath.io](https://about.signpath.io), '
-    'certificate by [SignPath Foundation](https://signpath.org).\n\n'
-    '**Status:** This release is not signed. Windows code signing is not active yet; '
-    'the statement above applies from the first signed release.\n\n'
-    'See [CODE_SIGNING_POLICY.md](https://github.com/{repo}/blob/main/CODE_SIGNING_POLICY.md) '
-    'for team roles, signed binaries and privacy details.\n'
-)
+def windows_signed(status: str, package_digest: str) -> bool:
+    state, _, digest = status.partition(':')
+    if state not in {'signed', 'unsigned'} or f'sha256:{digest}' != package_digest:
+        raise ValueError('missing or mismatched Windows package signing status')
+    return state == 'signed'
 
 
 def signing_policy_footer(repo: str, signed: bool) -> str:
-    template = SIGNING_POLICY_FOOTER if signed else UNSIGNED_SIGNING_POLICY_FOOTER
-    return template.format(repo=repo)
+    windows = 'signed with SignPath' if signed else 'unsigned'
+    return (
+        '### Code signing policy\n\n'
+        'Free code signing provided by [SignPath.io](https://about.signpath.io), '
+        'certificate by [SignPath Foundation](https://signpath.org).\n\n'
+        f'**Status:** The Windows executables are {windows}. '
+        'The macOS app is not notarized by Apple and does not carry a Developer ID signature.\n\n'
+        f'See [CODE_SIGNING_POLICY.md](https://github.com/{repo}/blob/main/CODE_SIGNING_POLICY.md) '
+        'for team roles, signed binaries and privacy details.\n'
+    )
 
 
-def append_signing_policy(text: str, repo: str, *, signed: bool = True) -> str:
-    if 'CODE_SIGNING_POLICY.md' in text:
-        return text
+def append_signing_policy(text: str, repo: str, *, signed: bool) -> str:
     footer = signing_policy_footer(repo, signed)
+    section = r'^### Code signing policy[ \t]*\r?\n.*?(?=^#{1,3} |\Z)'
+    if re.search(section, text, re.M | re.S):
+        return re.sub(section, lambda m: footer + ('\n' if m.end() < len(text) else ''), text,
+                      flags=re.M | re.S)
     return (text.rstrip() + '\n\n' + footer) if text.strip() else footer
 
 
@@ -88,6 +86,7 @@ def publish(folder):
             or ref not in {f'refs/tags/{tag}', f'refs/heads/release/{tag}'}):
         raise ValueError('release ref does not match this build')
     files = checked_files(folder, version)
+    signed = windows_signed(os.environ.get('WINDOWS_PACKAGE_STATUS', ''), files[folder / layout.zip_name(version)])
     api = 'repos/' + repo
     releases = [item for page in json.loads(gh('api', '--paginate', '--slurp', api + '/releases?per_page=100'))
                 for item in page]
@@ -111,7 +110,6 @@ def publish(folder):
 
     if not release:
         note_file = Path(__file__).resolve().parents[2] / 'docs' / 'releases' / f'{version}.md'
-        signed = os.environ.get('WINDOWS_SIGNED') == 'true'
         with tempfile.TemporaryDirectory() as tmp:
             notes = release_notes_args(note_file, repo, signed, Path(tmp))
             gh('release', 'create', tag, '--repo', repo, '--draft', '--verify-tag',
@@ -134,8 +132,14 @@ def publish(folder):
     uploaded = json.loads(gh('api', release_url))['assets']
     if {asset['name']: asset['digest'] for asset in uploaded if asset['state'] == 'uploaded'} != expected:
         raise ValueError('uploaded checksums differ from local artifacts')
-    if release['draft']:
-        gh('release', 'edit', tag, '--repo', repo, '--draft=false', '--latest')
+    body = release.get('body') or ''
+    notes = append_signing_policy(body, repo, signed=signed)
+    if release['draft'] or notes.rstrip() != body.rstrip():
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'notes.md'
+            path.write_text(notes, encoding='utf-8', newline='\n')
+            flags = ['--draft=false', '--latest'] if release['draft'] else []
+            gh('release', 'edit', tag, '--repo', repo, '--notes-file', str(path), *flags)
     published = json.loads(gh('api', release_url))
     if published['draft'] or published['prerelease']:
         raise ValueError('publication did not complete')

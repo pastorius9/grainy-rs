@@ -54,6 +54,15 @@ impl From<grainy_catalog::Error> for ToolError {
     }
 }
 
+fn overlay_fields(mut base: Value, patch: &Value) -> Value {
+    if let (Some(fields), Some(overrides)) = (base.as_object_mut(), patch.as_object()) {
+        fields.extend(overrides.clone());
+        base
+    } else {
+        patch.clone()
+    }
+}
+
 fn service_error(text: impl Into<String>) -> ToolError {
     ToolError::Service(text.into())
 }
@@ -1182,14 +1191,6 @@ impl GrainyTools {
         if let Some(ct) = a.get("custom_text").and_then(Value::as_str) {
             validate_custom_text(ct).map_err(service_error)?;
         }
-        let parsed_sharpen = match a.get("output_sharpen") {
-            Some(v) => Some(OutputSharpen::from_json(v).map_err(service_error)?),
-            None => None,
-        };
-        let parsed_watermark = match a.get("watermark") {
-            Some(v) => Some(Watermark::from_json(v).map_err(service_error)?),
-            None => None,
-        };
         let parsed_tiff_comp = match a.get("tiff_compression").and_then(Value::as_str) {
             Some(s) => Some(
                 TiffCompression::parse(s).ok_or_else(|| service_error("tiff_compression must be none, lzw or zip"))?,
@@ -1303,18 +1304,11 @@ impl GrainyTools {
 
         let mut resolved_specs: Vec<(String, ExportSpec, Longest)> = Vec::with_capacity(base_specs.len());
         for (preset_name, mut spec) in base_specs {
-            if let Some(f) = a.get("format").and_then(Value::as_str) {
-                spec.format = f.to_owned();
-            }
-            if let Some(q) = a.get("quality").and_then(Value::as_u64) {
-                spec.quality = q as u32;
-                if a.get("jxl_lossless").is_none() {
-                    spec.jxl_lossless = false;
-                }
-            }
-            if let Some(v) = a.get("jxl_lossless").and_then(Value::as_bool) {
-                spec.jxl_lossless = v;
-            }
+            spec.apply_format_quality(
+                a.get("format").and_then(Value::as_str),
+                a.get("quality").and_then(Value::as_u64).map(|q| q as u32),
+                a.get("jxl_lossless").and_then(Value::as_bool),
+            );
             if let Some(d) = a.get("jxl_depth").and_then(Value::as_i64) {
                 spec.jxl_8bit = d == 8;
             }
@@ -1336,11 +1330,13 @@ impl GrainyTools {
             if let Some(kb) = a.get("max_file_size_kb").and_then(Value::as_u64) {
                 spec.max_file_size_kb = Some(kb as u32);
             }
-            if let Some(sh) = parsed_sharpen {
-                spec.output_sharpen = sh;
+            if let Some(patch) = a.get("output_sharpen") {
+                let settings = overlay_fields(spec.output_sharpen.to_json(), patch);
+                spec.output_sharpen = OutputSharpen::from_json(&settings).map_err(service_error)?;
             }
-            if let Some(ref wm) = parsed_watermark {
-                spec.watermark = wm.clone();
+            if let Some(patch) = a.get("watermark") {
+                let settings = overlay_fields(spec.watermark.to_json(), patch);
+                spec.watermark = Watermark::from_json(&settings).map_err(service_error)?;
             }
             if let Some(ct) = a.get("custom_text").and_then(Value::as_str) {
                 spec.custom_text = ct.to_owned();
