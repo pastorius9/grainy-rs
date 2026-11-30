@@ -338,7 +338,7 @@ pub fn format_hex_color(rgb: [u8; 3]) -> String {
 /// Parse `#RRGGBB` or `RRGGBB` into 8-bit sRGB `[r, g, b]`.
 pub fn parse_hex_color(text: &str) -> Option<[u8; 3]> {
     let hex = text.trim().strip_prefix('#').unwrap_or(text.trim());
-    if hex.len() != 6 || !hex.is_ascii() {
+    if hex.len() != 6 || !hex.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;

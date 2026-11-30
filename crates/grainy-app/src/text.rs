@@ -663,6 +663,7 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("워터마크 문구", "Watermark text"),
     ("예: © 2026 이름", "e.g. © 2026 Name"),
     ("글꼴", "Font"),
+    ("워터마크 색상을 #RRGGBB 형식으로 입력해 주세요.", "Enter the watermark color as #RRGGBB."),
     ("대체 글꼴은 기기마다 다릅니다.", "Fallback fonts vary by device."),
     ("밝은 회색", "Light gray"),
     ("따뜻한 금색", "Warm gold"),

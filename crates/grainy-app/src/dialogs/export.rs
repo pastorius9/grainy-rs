@@ -709,7 +709,7 @@ impl Dialog for ExportDialog {
                     cx.start_multi_export(self.options.folder.clone(), chosen);
                     false
                 } else {
-                    match self.options.validate_dialog() {
+                    match self.validate_ink().and_then(|()| self.options.validate_dialog()) {
                         Ok(()) => {
                             cx.start_export(self.options.clone());
                             false
@@ -852,10 +852,24 @@ impl ExportDialog {
         op
     }
 
+    fn validate_ink(&self) -> Result<(), String> {
+        if !self.options.is_original()
+            && self.options.watermark.kind == WatermarkKind::Text
+            && parse_hex_color(&self.watermark_hex).is_none()
+        {
+            return Err(tr("워터마크 색상을 #RRGGBB 형식으로 입력해 주세요."));
+        }
+        Ok(())
+    }
+
     fn handle_preset_op(&mut self, cx: &mut AppContext, op: PresetOp) {
         match op {
             PresetOp::Apply(preset) => self.apply_preset(&preset),
             PresetOp::SaveNew(name) | PresetOp::UpdateExisting(name) => {
+                if let Err(message) = self.validate_ink() {
+                    self.message = Some(message);
+                    return;
+                }
                 let spec = self.options.to_spec();
                 match cmd::save_user_preset(cx, &name, spec) {
                     Ok(saved) => {
@@ -1231,5 +1245,26 @@ impl Dialog for QuickFolder {
             Err(TryRecvError::Empty) => true,
             Err(TryRecvError::Disconnected) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::memory_document;
+    use crate::render::TestCard;
+
+    #[test]
+    fn invalid_displayed_ink_cannot_be_saved_in_a_preset() {
+        let mut cx = AppContext::new(&egui::Context::default(), Box::<TestCard>::default(), memory_document());
+        let mut dlg = ExportDialog::new(ExportOptions::default(), 1, SamplePhoto::fallback());
+        dlg.options.watermark.kind = WatermarkKind::Text;
+        dlg.options.watermark.text = "Proof".into();
+        dlg.watermark_hex = "#12345Z".into();
+        dlg.handle_preset_op(&mut cx, PresetOp::SaveNew("Print".into()));
+        assert!(cmd::user_presets(&cx).is_empty());
+        assert!(dlg.message.is_some());
+        dlg.watermark_hex = "#+1FFFF".into();
+        assert!(dlg.validate_ink().is_err());
     }
 }
