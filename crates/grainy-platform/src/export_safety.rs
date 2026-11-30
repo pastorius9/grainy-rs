@@ -225,7 +225,7 @@ impl OverwriteRefusal {
         }
     }
 
-    fn as_sidecar(self) -> Self {
+    fn for_sidecar(self) -> Self {
         match self {
             Self::OriginalProtected | Self::SidecarProtected => Self::SidecarProtected,
             Self::NoReceipt => Self::SidecarUnproven,
@@ -951,7 +951,7 @@ pub fn preflight_original_pair(
         Err(_) => return Err(OverwriteRefusal::CheckFailed),
         Ok(_) => {
             verify_replaceable(dest_sidecar, Some(source_original), guard, true, true)
-                .map_err(OverwriteRefusal::as_sidecar)?;
+                .map_err(OverwriteRefusal::for_sidecar)?;
             TargetDisposition::ReplaceVerified
         }
     };
