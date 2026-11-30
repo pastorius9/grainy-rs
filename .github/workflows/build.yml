@@ -35,7 +35,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
-      signed: ${{ steps.verify-signatures.outputs.verified }}
+      package_status: ${{ steps.package-status.outputs.status }}
     timeout-minutes: 240
     env:
       # The runner has no graphics card and its WARP software adapter loses the device in the GPU tests
@@ -220,6 +220,31 @@ jobs:
           }
           "verified=true" >> $env:GITHUB_OUTPUT
 
+      - name: Check signing status of the packaged executables
+        id: package-status
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          EXPECT_SIGNED: ${{ steps.verify-signatures.outputs.verified }}
+        run: |
+          $package = "dist/GrainyRS-$env:VERSION-windows-x64.zip"
+          $check = Join-Path $env:RUNNER_TEMP "check-package-signatures"
+          Expand-Archive -LiteralPath $package -DestinationPath $check
+          $signed = $env:EXPECT_SIGNED -eq 'true'
+          foreach ($name in @('GrainyRS.exe', 'grainy-cli.exe')) {
+            $sig = Get-AuthenticodeSignature -FilePath (Join-Path $check "GrainyRS/$name")
+            if ($signed) {
+              if ($null -eq $sig.SignerCertificate -or $sig.Status -notin @('Valid', 'NotTrusted')) {
+                throw "Missing or invalid signature on packaged $name"
+              }
+            } elseif ($sig.Status -ne 'NotSigned') {
+              throw "Unexpected signature status on packaged ${name}: $($sig.Status)"
+            }
+          }
+          $state = if ($signed) { 'signed' } else { 'unsigned' }
+          $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash.ToLowerInvariant()
+          "status=${state}:$digest" >> $env:GITHUB_OUTPUT
+
       - name: Import check (no Visual C++ runtime except vcomp140.dll)
         run: python tools/release/check_imports.py dist/GrainyRS-${{ steps.version.outputs.version }}-windows-x64.zip
 
@@ -352,5 +377,5 @@ jobs:
       - name: Verify both packages and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          WINDOWS_SIGNED: ${{ needs.windows.outputs.signed }}
+          WINDOWS_PACKAGE_STATUS: ${{ needs.windows.outputs.package_status }}
         run: python3 tools/release/publish_release.py dist

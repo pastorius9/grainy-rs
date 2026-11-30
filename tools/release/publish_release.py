@@ -11,6 +11,13 @@ from pathlib import Path
 
 import layout
 
+def windows_signed(status: str, package_digest: str) -> bool:
+    state, _, digest = status.partition(':')
+    if state not in {'signed', 'unsigned'} or f'sha256:{digest}' != package_digest:
+        raise ValueError('missing or mismatched Windows package signing status')
+    return state == 'signed'
+
+
 def signing_policy_footer(repo: str, signed: bool) -> str:
     windows = 'signed with SignPath' if signed else 'unsigned'
     return (
@@ -79,6 +86,7 @@ def publish(folder):
             or ref not in {f'refs/tags/{tag}', f'refs/heads/release/{tag}'}):
         raise ValueError('release ref does not match this build')
     files = checked_files(folder, version)
+    signed = windows_signed(os.environ.get('WINDOWS_PACKAGE_STATUS', ''), files[folder / layout.zip_name(version)])
     api = 'repos/' + repo
     releases = [item for page in json.loads(gh('api', '--paginate', '--slurp', api + '/releases?per_page=100'))
                 for item in page]
@@ -100,7 +108,6 @@ def publish(folder):
     if json.loads(gh('api', f'{api}/commits/{tag}'))['sha'] != sha:
         raise ValueError(f'{tag} belongs to another commit')
 
-    signed = os.environ.get('WINDOWS_SIGNED') == 'true'
     if not release:
         note_file = Path(__file__).resolve().parents[2] / 'docs' / 'releases' / f'{version}.md'
         with tempfile.TemporaryDirectory() as tmp:

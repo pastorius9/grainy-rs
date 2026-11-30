@@ -15,6 +15,15 @@ import scan_public
 
 
 class PublicationTests(unittest.TestCase):
+    def test_windows_signing_status_belongs_to_the_downloaded_zip(self):
+        digest = 'a' * 64
+        for signed in (False, True):
+            state = 'signed' if signed else 'unsigned'
+            self.assertEqual(publish_release.windows_signed(f'{state}:{digest}', f'sha256:{digest}'), signed)
+        for status in ('', 'true', 'signed:' + 'b' * 64, 'unsigned:' + 'b' * 64):
+            with self.assertRaises(ValueError):
+                publish_release.windows_signed(status, f'sha256:{digest}')
+
     def test_review_inputs_are_removed(self):
         for name in ('NEON_REVIEW.md', 'REVIEW2.md', 'nested/worker_BRIEF.md', 'CODEX_FINAL.md'):
             self.assertTrue(any(make_public.matches(name, rule) for rule in make_public.REMOVE))
