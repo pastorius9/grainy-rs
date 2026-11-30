@@ -12,6 +12,7 @@ mod pool;
 mod present;
 mod resident;
 
+pub use device::IdleWork;
 pub use device::{AdapterKind, Frame, Gpu};
 pub use geometry::GpuGeometryParams;
 pub use local::{can_gpu_local_layer, LocalMask};
