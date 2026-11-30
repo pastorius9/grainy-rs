@@ -517,7 +517,7 @@ impl CollisionPolicy {
 
 /// Returns whether `c` is forbidden in portable filenames.
 pub fn is_unsafe_filename_char(c: char) -> bool {
-    "<>:\"/\\|?*".contains(c) || c.is_control()
+    "<>:\"/\\|?*".contains(c) || c < ' '
 }
 
 /// Returns whether a filename stem (before the first dot) is a reserved Windows device name.
@@ -622,7 +622,6 @@ pub fn validate_subfolder(subfolder: &str) -> Result<(), String> {
         || subfolder == "."
         || subfolder == ".."
         || subfolder.chars().any(is_unsafe_filename_char)
-        || subfolder.starts_with(' ')
         || subfolder.ends_with(['.', ' '])
         || is_windows_device_name(subfolder)
     {
@@ -636,7 +635,7 @@ pub fn validate_custom_text(custom_text: &str) -> Result<(), String> {
     if custom_text.chars().count() > 80 {
         return Err("custom_text must be at most 80 characters".into());
     }
-    if custom_text.chars().any(is_unsafe_filename_char) {
+    if custom_text.chars().any(|c| is_unsafe_filename_char(c) || c.is_control()) {
         return Err("custom_text contains invalid filename characters".into());
     }
     let trimmed = custom_text.trim();

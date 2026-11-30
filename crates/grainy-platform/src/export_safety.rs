@@ -314,8 +314,7 @@ pub fn resolve_safe_subfolder(base: &Path, subfolder: &str) -> Result<PathBuf, S
         || subfolder == "."
         || subfolder == ".."
         || subfolder.ends_with(['.', ' '])
-        || subfolder.starts_with(' ')
-        || subfolder.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control())
+        || subfolder.chars().any(|c| "<>:\"/\\|?*".contains(c) || c < ' ')
         || is_windows_reserved_device(subfolder);
     if bad {
         return Err("subfolder must be one valid folder name without path separators".into());

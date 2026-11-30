@@ -67,7 +67,7 @@ fn device_part(name: &str) -> String {
 }
 
 fn unsafe_char(c: char) -> bool {
-    "<>:\"/\\|?*".contains(c) || c.is_control()
+    grainy_core::export::is_unsafe_filename_char(c)
 }
 
 /// `str.translate(UNSAFE)`: path and control characters become '_'.
@@ -283,8 +283,8 @@ pub fn name_values_ext(record: &Value, custom_text: &str, export_preset: &str) -
     out.insert("month".into(), month.into());
     out.insert("day".into(), day.into());
     out.insert("yyyymmdd".into(), yyyymmdd.into());
-    out.insert("custom".into(), safe(custom_text, 60).into());
-    out.insert("export_preset".into(), safe(export_preset, 60).into());
+    out.insert("custom".into(), safe(&custom_text.replace(char::is_control, "_"), 60).into());
+    out.insert("export_preset".into(), safe(&export_preset.replace(char::is_control, "_"), 60).into());
     out
 }
 
