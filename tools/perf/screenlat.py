@@ -7,11 +7,12 @@ The script drags a slider with real mouse input (SendInput) and samples screen r
   python screenlat.py focus <title substring>              bring a window to the front
   python screenlat.py step  <cfg.json> <reps> <out.jsonl>  press, move dx, hold, release; time main/thumb changes
   python screenlat.py sweep <cfg.json> <reps> <out.jsonl>  continuous 1 s drag; count visible updates, settle time
+  python screenlat.py zoom  <cfg.json> <reps> <out.jsonl>  start at Fit; time Z at the main photo crop, then restore Fit
 
 cfg.json: {"title": "...", "handle": [x, y], "dx": 40, "main": [x, y, w, h], "thumb": [x, y, w, h] | null}
 Coordinates are physical screen pixels (the process is per-monitor DPI aware).
 """
-import ctypes, json, sys, time
+import ctypes, hashlib, json, sys, time
 from ctypes import wintypes
 
 import numpy as np
@@ -247,6 +248,58 @@ def sweep(cfg, reps, out):
     summarize(rows)
 
 
+def zoom_result(samples):
+    last = samples[-1]
+    if not last[1]:
+        raise ValueError('The zoom did not change the selected main-photo region')
+    exact = next(i for i in range(len(samples) - 1, -1, -1)
+                 if i == 0 or samples[i - 1][3] != last[3])
+    if last[0] - samples[exact][0] < 1000:
+        raise ValueError('The final zoom crop did not stay stable for one second')
+    return {'first_ms': next(ms for ms, changed, _, _ in samples if changed),
+            'sharp97_ms': next(ms for ms, changed, sharp, _ in samples if changed and sharp >= .97 * last[2]),
+            'final_crop_ms': samples[exact][0], 'sample_period_ms': float(np.median(np.diff([s[0] for s in samples])))}
+
+
+def zoom(cfg, reps, out):
+    """Sample a stationary, detailed crop through the entire zoom; a long decoding pause can precede sharpening."""
+    focus(cfg['title'])
+    region = Region(*cfg['main'])
+
+    def toggle():
+        user32.keybd_event(0x5A, 0, 0, 0)
+        user32.keybd_event(0x5A, 0, 2, 0)
+
+    rows = []
+    for rep in range(reps):
+        fit = settle([region], quiet=5.0, limit=30.0)[0]
+        start = now()
+        toggle()
+        samples = []
+        try:
+            while now() - start < 8.0:
+                crop = region.grab()
+                ms = (now() - start) * 1000
+                gray = crop.mean(axis=2, dtype=np.float32)
+                sharp = float(np.abs(np.diff(gray, axis=0)).mean() + np.abs(np.diff(gray, axis=1)).mean())
+                digest = hashlib.blake2s(crop.tobytes(), digest_size=16).digest()
+                samples.append((ms, differs(crop, fit), sharp, digest))
+                time.sleep(0.005)
+        finally:
+            toggle()
+        row = {'rep': rep, **zoom_result(samples)}
+        rows.append(row)
+        print(json.dumps(row), flush=True)
+        with open(out, 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'mode': 'zoom', 'title': cfg['title'], **row}) + '\n')
+        restore = now()
+        while differs(region.grab(), fit, 0.3):
+            if now() - restore > 15:
+                raise RuntimeError('The main-photo crop did not return to Fit')
+            time.sleep(0.03)
+    summarize(rows)
+
+
 def summarize(rows):
     keys = [k for k in rows[0] if k != 'rep']
     for k in keys:
@@ -284,4 +337,4 @@ if __name__ == '__main__':
             time.sleep(0.06)
     else:
         cfg = json.load(open(sys.argv[2], encoding='utf-8'))
-        {'step': step, 'sweep': sweep}[cmd](cfg, int(sys.argv[3]), sys.argv[4])
+        {'step': step, 'sweep': sweep, 'zoom': zoom}[cmd](cfg, int(sys.argv[3]), sys.argv[4])
