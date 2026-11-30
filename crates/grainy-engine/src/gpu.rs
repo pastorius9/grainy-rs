@@ -432,7 +432,9 @@ pub fn develop_gpu_resident<'a>(
             let ph = py1 - py0;
             let tile_key = format!("tile|{token}|{version}|{geometry_key}|{px0},{py0},{pw},{ph}");
             if cache.resident.as_ref().is_none_or(|(key, _)| *key != tile_key) {
+                let extract = grainy_core::timing::Span::new("preview.tile_extract");
                 let sub = frame.slice(ndarray::s![py0..py1, px0..px1, ..]).to_owned();
+                drop(extract);
                 let uploads = cache.resident.as_ref().map_or(0, |(_, r)| r.runs().uploads);
                 let resident = Resident::from_tile(gpu, sub, uploads)?;
                 cache.resident = Some((tile_key, resident));
@@ -489,7 +491,9 @@ pub fn develop_gpu_resident<'a>(
             };
             let resident =
                 &mut cache.resident.as_mut().ok_or_else(|| grainy_gpu::Error::Device("missing resident".into()))?.1;
+            let submit = grainy_core::timing::Span::new("preview.tile_develop_submit");
             let result = gpu.develop_resident_tile(resident, &s, scale, !active_gpu_masks, Some(tile_ctx), base_ref)?;
+            drop(submit);
             if result.fallback.is_none() {
                 cache.fallback = None;
                 let mut gpu_frame =
