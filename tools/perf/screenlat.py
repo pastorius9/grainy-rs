@@ -125,7 +125,7 @@ def focus(title):
     return name
 
 
-def settle(regions, quiet=0.6, limit=8.0):
+def settle(regions, quiet=0.6, limit=8.0, require_quiet=False):
     """Wait until no region changes for `quiet` seconds; returns the last frames."""
     start = now()
     last = [r.grab() for r in regions]
@@ -136,6 +136,8 @@ def settle(regions, quiet=0.6, limit=8.0):
         if any(differs(a, b, 0.3) for a, b in zip(cur, last)):
             changed = now()
         last = cur
+    if require_quiet and now() - changed < quiet:
+        raise RuntimeError('The selected photo crop did not settle before measurement')
     return last
 
 
@@ -197,6 +199,8 @@ def step(cfg, reps, out):
         x += sign * dx
         row = {'rep': rep, 'drag_main_first': first[0], 'drag_main_last': last[0],
                'sample_period_ms': sample_period(samples),
+               'sample_max_gap_ms': max_sample_gap(t0, samples),
+               'last_sample_before_first_ms': previous_sample(t0, samples, first[0]),
                'release_main_change': rlast[0], 'thumb_after_release': rlast[1] if len(regions) > 1 else None,
                'thumb_during_drag': first[1] if len(regions) > 1 else None}
         rows.append(row)
@@ -241,13 +245,17 @@ def sweep(cfg, reps, out):
             positions.add(dest)
             mouse(dest, hy)
         tstop = now()
-        _, last, more = watch(regions, prev, tstop, limit=6.0, quiet=0.8)
+        settle_samples = []
+        _, last, more = watch(regions, prev, tstop, limit=6.0, quiet=0.8, sample_times=settle_samples)
         mouse(int(x + sign * dx), hy, LUP)
         time.sleep(0.3)
         settle(regions, quiet=0.8)
         x += sign * dx
         row = {'rep': rep, 'updates_while_moving_per_s': seen / (tstop - t0), 'first_update_ms': first,
                'distinct_move_positions': len(positions) - 1, 'sample_period_ms': sample_period(samples),
+               'sample_max_gap_ms': max_sample_gap(t0, samples),
+               'settle_sample_period_ms': sample_period(settle_samples),
+               'settle_sample_max_gap_ms': max_sample_gap(tstop, settle_samples),
                'settle_after_stop_ms': last[0]}
         rows.append(row)
         print(json.dumps(row))
@@ -261,6 +269,16 @@ def sample_period(times):
     return float(np.median(np.diff(times)) * 1000) if len(times) > 1 else None
 
 
+def max_sample_gap(start, times):
+    return float(np.diff([start, *times]).max() * 1000) if times else None
+
+
+def previous_sample(start, times, changed_ms):
+    if changed_ms is None:
+        return None
+    return next(((t - start) * 1000 for t in reversed(times) if (t - start) * 1000 < changed_ms), 0.0)
+
+
 def zoom_result(samples):
     last = samples[-1]
     if not last[1]:
@@ -271,7 +289,9 @@ def zoom_result(samples):
         raise ValueError('The final zoom crop did not stay stable for one second')
     return {'first_ms': next(ms for ms, changed, _, _ in samples if changed),
             'sharp97_ms': next(ms for ms, changed, sharp, _ in samples if changed and sharp >= .97 * last[2]),
-            'final_crop_ms': samples[exact][0], 'sample_period_ms': float(np.median(np.diff([s[0] for s in samples])))}
+            'final_crop_ms': samples[exact][0], 'sample_before_final_ms': samples[exact - 1][0] if exact else 0.0,
+            'sample_period_ms': float(np.median(np.diff([s[0] for s in samples]))),
+            'sample_max_gap_ms': float(np.diff([0.0, *(s[0] for s in samples)]).max())}
 
 
 def zoom(cfg, reps, out):
@@ -285,7 +305,7 @@ def zoom(cfg, reps, out):
 
     rows = []
     for rep in range(reps):
-        fit = settle([region], quiet=5.0, limit=30.0)[0]
+        fit = settle([region], quiet=5.0, limit=30.0, require_quiet=True)[0]
         start = now()
         toggle()
         samples = []
