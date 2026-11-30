@@ -47,7 +47,7 @@ struct IdleTile {
     fit: PreviewJob,
     deadline: Instant,
     work: Arc<grainy_gpu::IdleWork>,
-    ready: Mutex<Option<WarmTile>>,
+    ready: AtomicBool,
 }
 
 impl IdleTile {
@@ -296,9 +296,11 @@ impl Renderer for Worker {
         // Mouse zoom is recognized on release. A completed tile costs no work to hold
         // through the press. An unfinished tile yields to any pointer action.
         let hint = hint.filter(|&h| {
-            allow_start || queues.idle_tile.as_ref().is_some_and(|p| p.hint == h && lock(&p.ready).is_some())
+            allow_start || queues.idle_tile.as_ref().is_some_and(|p| p.hint == h && p.ready.load(Ordering::Acquire))
         });
-        if queues.idle_tile.as_ref().map(|p| p.hint) == hint {
+        if queues.idle_tile.as_ref().map(|p| p.hint) == hint
+            || (queues.idle_tile.is_none() && queues.attempted_hint == hint)
+        {
             return;
         }
         if let Some(old) = queues.idle_tile.take() {
@@ -312,7 +314,7 @@ impl Renderer for Worker {
                     fit: fit.clone(),
                     deadline: Instant::now() + Duration::from_millis(2250),
                     work: Arc::default(),
-                    ready: Mutex::default(),
+                    ready: AtomicBool::new(false),
                 }));
             }
         }
@@ -491,12 +493,14 @@ mod idle_tile_tests {
 
         worker.hint_actual(Some(hint()), true);
         let ready = lock(&worker.shared.queues).idle_tile.clone().unwrap();
-        *lock(&ready.ready) =
-            Some(WarmTile { source: std::sync::Weak::new(), token: 1, cache: grainy_engine::gpu::GpuCache::default() });
+        ready.ready.store(true, Ordering::Release);
         worker.hint_actual(Some(hint()), false);
         assert!(!ready.work.cancelled());
         worker.hint_actual(Some(ActualHint { clipping: [true, true], ..hint() }), false);
         assert!(ready.work.cancelled());
+        assert!(lock(&worker.shared.queues).idle_tile.is_none());
+        lock(&worker.shared.queues).attempted_hint = Some(hint());
+        worker.hint_actual(Some(hint()), true);
         assert!(lock(&worker.shared.queues).idle_tile.is_none());
     }
 
@@ -852,7 +856,7 @@ impl PreviewState {
         Ok(self.sources.len() - 1)
     }
 
-    fn warm_tile(&mut self, plan: &IdleTile) -> Option<()> {
+    fn warm_tile(&mut self, plan: &IdleTile) -> Option<WarmTile> {
         let job = &plan.fit;
         let key = LoadSettings::new(&job.path, &job.settings);
         // Only stage an original the foreground will still validate by content digest.
@@ -872,11 +876,7 @@ impl PreviewState {
         let cache = gpu.while_idle(plan.work.clone(), || {
             grainy_engine::gpu::GpuCache::prepare_tile(image, &job.settings.0, &options, gpu, token, tile)
         })?;
-        if !plan.work.cancelled() {
-            *lock(&plan.ready) = Some(WarmTile { source: Arc::downgrade(&photo), token, cache });
-            grainy_core::timing::preview_event("idle_tile_ready", job.id);
-        }
-        Some(())
+        (!plan.work.cancelled()).then(|| WarmTile { source: Arc::downgrade(&photo), token, cache })
     }
 
     fn prepare_zoom(&mut self, job: &PreviewJob, original: (u32, u32)) -> bool {
@@ -1276,6 +1276,9 @@ fn preview_loop(shared: &Arc<Shared>) {
         waker();
     }
     let mut prepare_at = None;
+    // The UI only cancels a signal. Keep GPU buffers and their destruction on this
+    // worker, and answer any waiting foreground request before retiring a stale tile.
+    let mut prepared: Option<(Arc<IdleTile>, WarmTile)> = None;
     loop {
         let mut queued = {
             let mut queues = lock(&shared.queues);
@@ -1286,6 +1289,12 @@ fn preview_loop(shared: &Arc<Shared>) {
                 if let Some(job) = queues.preview.take() {
                     queues.running += 1;
                     break job;
+                }
+                if prepared.as_ref().is_some_and(|(p, _)| p.work.cancelled()) {
+                    drop(queues);
+                    prepared = None;
+                    queues = lock(&shared.queues);
+                    continue;
                 }
                 if !queues.prefetch.is_empty() {
                     // Nothing newer is waiting: read one neighbour ahead, then look again.
@@ -1324,7 +1333,11 @@ fn preview_loop(shared: &Arc<Shared>) {
                     let quiet = queues.running == 0 && queues.side.is_empty() && queues.thumbnails.is_empty();
                     drop(queues);
                     if quiet {
-                        let _ = caught(|| Ok(state.warm_tile(&plan)));
+                        if let Ok(Some(tile)) = caught(|| Ok(state.warm_tile(&plan))) {
+                            plan.ready.store(true, Ordering::Release);
+                            grainy_core::timing::preview_event("idle_tile_ready", plan.fit.id);
+                            prepared = Some((plan, tile));
+                        }
                     }
                     queues = lock(&shared.queues);
                     continue;
@@ -1369,7 +1382,8 @@ fn preview_loop(shared: &Arc<Shared>) {
             Ok(())
         });
         let QueuedPreview { job, view, tile_roi, warm } = queued;
-        state.promotion = warm.and_then(|plan| lock(&plan.ready).take());
+        state.promotion =
+            warm.and_then(|plan| prepared.take_if(|(owner, _)| Arc::ptr_eq(owner, &plan)).map(|(_, tile)| tile));
         let monitor = lock(&shared.monitor).clone();
         let soft_proof = lock(&shared.soft_proof).clone();
         let hdr_view = *lock(&shared.hdr_view);
