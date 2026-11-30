@@ -673,6 +673,26 @@ impl Default for ExportSpec {
 }
 
 impl ExportSpec {
+    /// Merge explicit format and quality choices into a preset or a caller's defaults.
+    pub fn apply_format_quality(&mut self, format: Option<&str>, quality: Option<u32>, lossless: Option<bool>) {
+        let switching_to_jxl = format == Some("JPEG XL") && self.format != "JPEG XL";
+        if let Some(format) = format {
+            self.format = format.to_owned();
+        }
+        if let Some(quality) = quality {
+            self.quality = quality;
+        }
+        if self.format == "JPEG XL" {
+            if let Some(mode) = lossless {
+                self.jxl_lossless = mode;
+            } else if quality.is_some() {
+                self.jxl_lossless = false;
+            } else if switching_to_jxl {
+                self.jxl_lossless = true;
+            }
+        }
+    }
+
     /// Whether this format is a 8-bit or 16-bit integer TIFF that supports lossless compression.
     pub fn supports_tiff_compression(format: &str) -> bool {
         matches!(format, "TIFF 8-bit" | "TIFF 16-bit")
@@ -1160,6 +1180,20 @@ pub fn delete_user_preset(presets: &mut Vec<ExportPreset>, name: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jxl_preset_preserves_its_mode_until_quality_or_lossless_is_overridden() {
+        let mut spec = ExportSpec::default();
+        spec.apply_format_quality(Some("JPEG XL"), None, None);
+        assert!(spec.jxl_lossless);
+        spec.apply_format_quality(None, Some(70), None);
+        assert!(!spec.jxl_lossless);
+        spec.apply_format_quality(Some("JPEG XL"), None, None);
+        assert!(!spec.jxl_lossless);
+        spec.apply_format_quality(None, Some(80), Some(true));
+        assert!(spec.jxl_lossless);
+        assert_eq!(spec.quality, 80);
+    }
 
     #[test]
     fn default_spec_omits_new_fields_for_legacy_compatibility() {

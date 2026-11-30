@@ -1292,18 +1292,11 @@ impl GrainyTools {
 
         let mut resolved_specs: Vec<(String, ExportSpec, Longest)> = Vec::with_capacity(base_specs.len());
         for (preset_name, mut spec) in base_specs {
-            if let Some(f) = a.get("format").and_then(Value::as_str) {
-                spec.format = f.to_owned();
-            }
-            if let Some(q) = a.get("quality").and_then(Value::as_u64) {
-                spec.quality = q as u32;
-                if a.get("jxl_lossless").is_none() {
-                    spec.jxl_lossless = false;
-                }
-            }
-            if let Some(v) = a.get("jxl_lossless").and_then(Value::as_bool) {
-                spec.jxl_lossless = v;
-            }
+            spec.apply_format_quality(
+                a.get("format").and_then(Value::as_str),
+                a.get("quality").and_then(Value::as_u64).map(|q| q as u32),
+                a.get("jxl_lossless").and_then(Value::as_bool),
+            );
             if let Some(d) = a.get("jxl_depth").and_then(Value::as_i64) {
                 spec.jxl_8bit = d == 8;
             }
