@@ -677,8 +677,8 @@ pub const ENGLISH: &[(&str, &str)] = &[
         "Not overwritten: could not verify destination file.",
     ),
     (
-        "두 사진의 내보내기 파일 이름이 겹칩니다. 파일 이름 규칙에 {stem} 또는 {n}을 넣어 주세요.",
-        "Two exported photos resolved to the same filename. Include {stem} or {n} in the naming pattern.",
+        "두 사진의 내보내기 파일 이름이 겹칩니다. 파일 이름 규칙에 원본 이름이나 순번 토큰을 넣어 주세요.",
+        "Two exported photos resolved to the same filename. Include the stem or sequence number token in the naming pattern.",
     ),
     (
         "여러 프리셋의 내보내기 파일 이름이 겹칩니다. 프리셋마다 다른 파일 이름 규칙이나 하위 폴더를 지정해 주세요.",

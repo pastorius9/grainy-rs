@@ -606,7 +606,7 @@ impl PlanRefusal {
         match self {
             Self::Overwrite(r) => r.korean_message(),
             Self::BatchCollision => {
-                "두 사진의 내보내기 파일 이름이 겹칩니다. 파일 이름 규칙에 {stem} 또는 {n}을 넣어 주세요."
+                "두 사진의 내보내기 파일 이름이 겹칩니다. 파일 이름 규칙에 원본 이름이나 순번 토큰을 넣어 주세요."
             }
             Self::MultiPresetCollision => {
                 "여러 프리셋의 내보내기 파일 이름이 겹칩니다. 프리셋마다 다른 파일 이름 규칙이나 하위 폴더를 지정해 주세요."
