@@ -144,4 +144,17 @@ fn mcp_multi_preset_dry_run_and_export_agree_and_protect_watermark_inputs() {
     );
     assert!(err, "watermark inside Grainy's settings folder must be refused: {msg}");
     assert!(msg.as_str().unwrap_or("").contains("Grainy manages itself"), "got: {msg}");
+    let watermark = dir.path().join("watermark.png");
+    let pixels = std::fs::read(grainy_testkit::root().join("golden/mcp/_files/garden.png")).unwrap();
+    std::fs::write(&watermark, &pixels).unwrap();
+    let (err, result) = call_tool(
+        &tools,
+        "export_photos",
+        json!({"ids":[1], "destination":"path", "path":dir.path(), "format":"PNG", "naming":"watermark",
+            "watermark":{"kind":"image", "image_path":watermark}}),
+    );
+    assert!(!err, "{result}");
+    assert_eq!(wait_if_job(&tools, result)["exported"], 1);
+    assert!(dir.path().join("watermark_2.png").is_file());
+    assert_eq!(std::fs::read(watermark).unwrap(), pixels);
 }
