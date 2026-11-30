@@ -597,6 +597,7 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("프리셋 이름을 변경했습니다.", "Export preset renamed."),
     ("프리셋을 삭제했습니다. 내보낸 파일은 그대로 유지됩니다.", "Preset deleted. Exported files are untouched."),
     ("프리셋만 삭제하며 이미 내보낸 파일은 건드리지 않습니다.", "Deletes only the preset; already exported files are never touched."),
+    ("저장된 내보내기 프리셋 형식을 읽을 수 없습니다.", "Cannot edit the stored export preset format."),
     ("기본 프리셋은 삭제할 수 없습니다.", "Built-in presets cannot be deleted."),
     ("내보낼 프리셋을 하나 이상 선택해 주세요.", "Select at least one export preset."),
     (

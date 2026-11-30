@@ -1053,26 +1053,24 @@ pub fn load_user_presets(stored: &Value, hdr_feature: bool) -> Vec<ExportPreset>
         return Vec::new();
     };
     let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else { continue };
-        let Some(name) = obj.get("name").and_then(Value::as_str) else { continue };
-        let Ok(clean_name) = validate_preset_name(name) else { continue };
-        let key = preset_key(&clean_name);
-        if !seen.insert(key) {
-            continue;
-        }
-        let Some(settings) = obj.get("settings").and_then(Value::as_object) else { continue };
-        let Ok(spec) = ExportSpec::from_json_map(settings, hdr_feature, true, false) else { continue };
-        let id = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("user.{clean_name}"));
-        out.push(ExportPreset { id, name: clean_name, builtin: false, spec });
-    }
-    out
+    items
+        .iter()
+        .filter_map(|item| parse_user_preset(item, hdr_feature))
+        .filter(|preset| seen.insert(preset_key(&preset.name)))
+        .collect()
+}
+
+/// Read one recognized entry without changing the stored representation.
+pub fn parse_user_preset(item: &Value, hdr_feature: bool) -> Option<ExportPreset> {
+    let name = validate_preset_name(item.get("name")?.as_str()?).ok()?;
+    let spec = ExportSpec::from_json_map(item.get("settings")?.as_object()?, hdr_feature, true, false).ok()?;
+    let id = item
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("user.{name}"));
+    Some(ExportPreset { id, name, builtin: false, spec })
 }
 
 /// Serialize user export presets into a JSON value suitable for catalog preference storage.

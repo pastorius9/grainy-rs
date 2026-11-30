@@ -953,6 +953,30 @@ fn export_presets_save_apply_update_rename_delete_and_multi_preset_run() {
 }
 
 #[test]
+fn editing_presets_preserves_unrecognized_library_data() {
+    use grainy_core::export::{ExportSpec, EXPORT_PRESETS_PREFERENCE as KEY};
+    let _turn = korean();
+    let mut l = library("preset-preservation");
+    let future = json!({"name":"Future", "settings":{"format":"future format"}});
+    let broken = json!({"name":"Print","settings":42});
+    let readable = json!({"name":"Print","settings":{"quality":89,"future_option":true}});
+    l.cx.doc.save_preference(KEY, &json!([future, broken, readable])).unwrap();
+    assert_eq!(commands::user_presets(&l.cx).len(), 1);
+    commands::save_user_preset(&mut l.cx, "Web", ExportSpec::default()).unwrap();
+    commands::rename_user_preset(&mut l.cx, "Print", "Paper").unwrap();
+    commands::delete_user_preset(&mut l.cx, "Web").unwrap();
+    let value = l.cx.doc.preference(KEY).unwrap();
+    assert_eq!(value[0], future);
+    assert_eq!(value[1], broken);
+    assert_eq!(value[2]["name"], "Paper");
+    assert_eq!(value[2]["settings"], readable["settings"]);
+    let newer = json!({"version":2,"presets":[future]});
+    l.cx.doc.save_preference(KEY, &newer).unwrap();
+    assert!(commands::save_user_preset(&mut l.cx, "Web", ExportSpec::default()).is_err());
+    assert_eq!(l.cx.doc.preference(KEY).unwrap(), newer);
+}
+
+#[test]
 fn old_settings_migrate_new_settings_survive_restart_and_bad_values_fail() {
     use grainy_core::export::{
         CollisionPolicy, OutputSharpen, SharpenAmount, SharpenMedia, TiffCompression, Watermark, WatermarkKind,
