@@ -68,6 +68,7 @@ fn request(options: &Value) -> ExportRequest {
         dither: options["dither"].as_bool().unwrap(),
         jxl_lossless: format == ExportFormat::JpegXl,
         jxl_8bit: false,
+        ..ExportRequest::default()
     }
 }
 

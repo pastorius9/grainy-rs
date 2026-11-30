@@ -272,9 +272,9 @@ impl Host for AppHost<'_> {
         }
         self.commit()?;
         let records = export.records;
-        let ExportStart { folder, options, cancel, progress, on_done, on_error, .. } = export;
+        let ExportStart { folder, options, extra_batches, cancel, progress, on_done, on_error, .. } = export;
         let library = self.cx.doc.library_folder();
-        let total = records.len();
+        let total = records.len() * (1 + extra_batches.len());
         self.cx.jobs.spawn(
             "export",
             tr("내보내기"),
@@ -284,16 +284,31 @@ impl Host for AppHost<'_> {
                     progress(n);
                     handle.progress(n, total, crate::text::tr_with("내보내는 중… {0}/{1}", &[&n.to_string(), &total.to_string()]));
                 };
-                let result = grainy_service::export::export_records(
-                    &records,
-                    &folder,
-                    &options,
-                    Some(&cancel),
-                    Some(&report),
-                    &grainy_mcp::engine::EngineExporter,
-                    true,
-                    workers,
-                );
+                let result = if extra_batches.is_empty() {
+                    grainy_service::export::export_records(
+                        &records,
+                        &folder,
+                        &options,
+                        Some(&cancel),
+                        Some(&report),
+                        &grainy_mcp::engine::EngineExporter,
+                        true,
+                        workers,
+                    )
+                } else {
+                    let mut batches = Vec::with_capacity(1 + extra_batches.len());
+                    batches.push((folder, options));
+                    batches.extend(extra_batches);
+                    grainy_service::export::export_batches(
+                        &records,
+                        &batches,
+                        Some(&cancel),
+                        Some(&report),
+                        &grainy_mcp::engine::EngineExporter,
+                        true,
+                        workers,
+                    )
+                };
                 Ok(result.map_err(|e| english(&e)))
             },
             move |cx: &mut AppContext, result: Result<Result<Value, String>, String>| {

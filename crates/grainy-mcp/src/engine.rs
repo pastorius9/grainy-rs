@@ -396,6 +396,11 @@ impl grainy_service::export::Exporter for EngineExporter {
             dither: options.dither,
             jxl_lossless: options.jxl_lossless,
             jxl_8bit: options.jxl_8bit,
+            tiff_compression: options.tiff_compression,
+            max_file_size_kb: options.max_file_size_kb,
+            output_sharpen: options.output_sharpen,
+            watermark: options.watermark.clone(),
+            overwrite: job.overwrite,
         };
         let path = get(job.record, "path").as_str().unwrap_or("");
         let (w, h) = grainy_engine::files::export_photo(path, job.destination, &settings_of(job.record), &request)
@@ -406,6 +411,17 @@ impl grainy_service::export::Exporter for EngineExporter {
     fn copy_original(&self, record: &Value, destination: &Path) -> Result<Value, Failure> {
         let (w, h) =
             grainy_library::quick_export::copy_original(record, destination).map_err(|e| failed("OSError", e))?;
+        Ok(serde_json::json!([w, h]))
+    }
+
+    fn copy_original_with_overwrite(
+        &self,
+        record: &Value,
+        destination: &Path,
+        overwrite: bool,
+    ) -> Result<Value, Failure> {
+        let (w, h) = grainy_library::quick_export::copy_original_with_overwrite(record, destination, overwrite)
+            .map_err(|e| failed("OSError", e))?;
         Ok(serde_json::json!([w, h]))
     }
 

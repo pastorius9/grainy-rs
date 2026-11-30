@@ -1155,8 +1155,13 @@ impl GrainyTools {
     }
 
     fn export_photos(&self, a: &Value, deadline: Instant) -> R<Vec<Value>> {
-        let naming = get(a, "naming").as_str().unwrap_or("{stem}_grainy").to_owned();
-        grainy_service::export::check_naming(&Value::String(naming.clone()))?;
+        use grainy_core::export::{
+            find_preset, load_user_presets, validate_custom_text, CollisionPolicy, ExportSpec, OutputSharpen,
+            TiffCompression, Watermark, EXPORT_PRESETS_PREFERENCE,
+        };
+        if let Some(naming_val) = a.get("naming") {
+            grainy_service::export::check_export_naming(naming_val)?;
+        }
         let boxed = a.get("width").is_some() || a.get("height").is_some();
         if boxed && truthy(get(a, "longest")) {
             return Err(service_error("give longest, or width and/or height, not both"));
@@ -1164,30 +1169,56 @@ impl GrainyTools {
         if a.get("fit").is_some() && !boxed {
             return Err(service_error("fit needs width and/or height"));
         }
-        let size = if boxed {
-            Longest::Box(
+        if a.get("preset").is_some() && a.get("presets").is_some() {
+            return Err(service_error("give preset or presets, not both"));
+        }
+        let requested_presets: Vec<String> = if let Some(arr) = a.get("presets").and_then(Value::as_array) {
+            arr.iter().filter_map(Value::as_str).map(String::from).collect()
+        } else if let Some(name) = a.get("preset").and_then(Value::as_str) {
+            vec![name.to_owned()]
+        } else {
+            Vec::new()
+        };
+        if let Some(ct) = a.get("custom_text").and_then(Value::as_str) {
+            validate_custom_text(ct).map_err(service_error)?;
+        }
+        let parsed_sharpen = match a.get("output_sharpen") {
+            Some(v) => Some(OutputSharpen::from_json(v).map_err(service_error)?),
+            None => None,
+        };
+        let parsed_watermark = match a.get("watermark") {
+            Some(v) => Some(Watermark::from_json(v).map_err(service_error)?),
+            None => None,
+        };
+        let parsed_tiff_comp = match a.get("tiff_compression").and_then(Value::as_str) {
+            Some(s) => Some(
+                TiffCompression::parse(s).ok_or_else(|| service_error("tiff_compression must be none, lzw or zip"))?,
+            ),
+            None => None,
+        };
+        let parsed_collision = match a.get("on_collision").and_then(Value::as_str) {
+            Some(s) => Some(
+                CollisionPolicy::parse(s)
+                    .ok_or_else(|| service_error("on_collision must be rename, skip or overwrite"))?,
+            ),
+            None => None,
+        };
+        let box_size = if boxed {
+            Some(Longest::Box(
                 get(a, "width").as_i64().unwrap_or(0),
                 get(a, "height").as_i64().unwrap_or(0),
                 get(a, "fit").as_str().unwrap_or("inside").to_owned(),
-            )
+            ))
         } else {
-            Longest::Side(get(a, "longest").as_i64().unwrap_or(0))
+            None
         };
-        let options = grainy_service::export::ExportOptions {
-            format: get(a, "format").as_str().unwrap_or("JPEG").to_owned(),
-            quality: get(a, "quality").as_i64().unwrap_or(90),
-            jxl_lossless: get(a, "jxl_lossless").as_bool().unwrap_or(a.get("quality").is_none()),
-            jxl_8bit: get(a, "jxl_depth").as_i64() == Some(8),
-            longest: size.clone(),
-            color_space: get(a, "color_space").as_str().unwrap_or("sRGB").to_owned(),
-            keep_metadata: truthy(get(a, "keep_metadata")),
-            naming: naming.clone(),
-            grayscale: true,
-            dither: true,
-        };
-        if options.format == "JPEG XL" && options.color_space != "sRGB" {
+        if requested_presets.is_empty()
+            && get(a, "format").as_str().unwrap_or("JPEG") == "JPEG XL"
+            && get(a, "color_space").as_str().unwrap_or("sRGB") != "sRGB"
+        {
             return Err(service_error("JPEG XL is exported in sRGB only"));
         }
+
         let ids = match self.pre_ids(a, deadline)? {
             Some(ids) => Some(limit(ids)?),
             None => None,
@@ -1195,53 +1226,194 @@ impl GrainyTools {
         let scope = a.get("scope").and_then(Value::as_str).map(String::from);
         let dry_run = truthy(get(a, "dry_run"));
         let service = self.service.clone();
-        let (records, errors, note, library) = self.gui(deadline, move |host| {
-            ready(host, &service, &Ready::default())?;
-            let targets = limit(match ids {
-                Some(ids) => ids,
-                None => scope_ids(host, scope.as_deref().unwrap_or(""))?,
-            })?;
-            let selection = scope.as_deref() == Some("selection");
-            ready(host, &service, &Ready { export: true, ids: &targets, selection, ..Ready::default() })?;
-            let note = if dry_run { None } else { read_commit(host, &service, &targets)? };
-            let (mut records, errors) = grainy_service::targets::freeze_export_rows(host.catalog(), &targets)?;
-            usable(&records, &errors)?;
-            if dry_run {
-                let current = host.current_id();
-                let editor = host.editor_settings();
-                for record in &mut records {
-                    if Some(id_of(record)) == current {
-                        if let Some(settings) = &editor {
-                            record["settings"] = settings.clone();
+        let (records, errors, note, library, user_presets_val, protected_originals) =
+            self.gui(deadline, move |host| {
+                ready(host, &service, &Ready::default())?;
+                let targets = limit(match ids {
+                    Some(ids) => ids,
+                    None => scope_ids(host, scope.as_deref().unwrap_or(""))?,
+                })?;
+                let selection = scope.as_deref() == Some("selection");
+                ready(host, &service, &Ready { export: true, ids: &targets, selection, ..Ready::default() })?;
+                let note = if dry_run { None } else { read_commit(host, &service, &targets)? };
+                let (mut records, errors) = grainy_service::targets::freeze_export_rows(host.catalog(), &targets)?;
+                usable(&records, &errors)?;
+                if dry_run {
+                    let current = host.current_id();
+                    let editor = host.editor_settings();
+                    for record in &mut records {
+                        if Some(id_of(record)) == current {
+                            if let Some(settings) = &editor {
+                                record["settings"] = settings.clone();
+                            }
                         }
                     }
                 }
+                let user_presets_val = host.catalog().preference(EXPORT_PRESETS_PREFERENCE, Value::Null)?;
+                let orig_rows = host.catalog().rows("SELECT path FROM photos WHERE virtual_source IS NULL", [])?;
+                let mut protected = std::collections::HashSet::with_capacity(orig_rows.len());
+                for row in orig_rows {
+                    if let Some(p) = row.get("path").and_then(Value::as_str) {
+                        protected.insert(grainy_service::export::original_path_key(std::path::Path::new(p)));
+                    }
+                }
+                Ok((records, errors, note, host.catalog().directory().to_owned(), user_presets_val, protected))
+            })?;
+
+        let hdr_enabled = grainy_core::settings::hdr_feature();
+        let user_presets = load_user_presets(&user_presets_val, hdr_enabled);
+        let base_specs: Vec<(String, ExportSpec)> = if requested_presets.is_empty() {
+            vec![(
+                String::new(),
+                ExportSpec {
+                    format: "JPEG".into(),
+                    quality: 90,
+                    jxl_lossless: a.get("quality").is_none(),
+                    jxl_8bit: false,
+                    longest: 0,
+                    color_space: "sRGB".into(),
+                    keep_metadata: false,
+                    naming: "{stem}_grainy".into(),
+                    grayscale: true,
+                    dither: true,
+                    ..ExportSpec::default()
+                },
+            )]
+        } else {
+            let mut list = Vec::with_capacity(requested_presets.len());
+            for name in &requested_presets {
+                let preset = find_preset(&user_presets, name)
+                    .ok_or_else(|| service_error(format!("unknown export preset '{name}'")))?;
+                list.push((preset.name, preset.spec));
             }
-            Ok((records, errors, note, host.catalog().directory().to_owned()))
-        })?;
-        let folder = self.destination(a, deadline, !dry_run)?;
+            list
+        };
+
+        let mut resolved_specs: Vec<(String, ExportSpec, Longest)> = Vec::with_capacity(base_specs.len());
+        for (preset_name, mut spec) in base_specs {
+            if let Some(f) = a.get("format").and_then(Value::as_str) {
+                spec.format = f.to_owned();
+            }
+            if let Some(q) = a.get("quality").and_then(Value::as_u64) {
+                spec.quality = q as u32;
+                if a.get("jxl_lossless").is_none() {
+                    spec.jxl_lossless = false;
+                }
+            }
+            if let Some(v) = a.get("jxl_lossless").and_then(Value::as_bool) {
+                spec.jxl_lossless = v;
+            }
+            if let Some(d) = a.get("jxl_depth").and_then(Value::as_i64) {
+                spec.jxl_8bit = d == 8;
+            }
+            if let Some(l) = a.get("longest").and_then(Value::as_u64) {
+                spec.longest = l as u32;
+            }
+            if let Some(cs) = a.get("color_space").and_then(Value::as_str) {
+                spec.color_space = cs.to_owned();
+            }
+            if let Some(v) = a.get("keep_metadata").and_then(Value::as_bool) {
+                spec.keep_metadata = v;
+            }
+            if let Some(n) = a.get("naming").and_then(Value::as_str) {
+                spec.naming = n.to_owned();
+            }
+            if let Some(c) = parsed_tiff_comp {
+                spec.tiff_compression = c;
+            }
+            if let Some(kb) = a.get("max_file_size_kb").and_then(Value::as_u64) {
+                spec.max_file_size_kb = Some(kb as u32);
+            }
+            if let Some(sh) = parsed_sharpen {
+                spec.output_sharpen = sh;
+            }
+            if let Some(ref wm) = parsed_watermark {
+                spec.watermark = wm.clone();
+            }
+            if let Some(ct) = a.get("custom_text").and_then(Value::as_str) {
+                spec.custom_text = ct.to_owned();
+            }
+            if let Some(seq) = a.get("sequence_start").and_then(Value::as_u64) {
+                spec.sequence_start = seq as u32;
+            }
+            if let Some(col) = parsed_collision {
+                spec.collision = col;
+            }
+            if let Some(v) = a.get("grayscale").and_then(Value::as_bool) {
+                spec.grayscale = v;
+            }
+            if let Some(v) = a.get("dither").and_then(Value::as_bool) {
+                spec.dither = v;
+            }
+            if spec.format == "JPEG XL" && spec.color_space != "sRGB" {
+                return Err(service_error("JPEG XL is exported in sRGB only"));
+            }
+            spec.validate(hdr_enabled, true).map_err(service_error)?;
+            grainy_service::export::check_export_naming(&Value::String(spec.naming.clone()))?;
+            let size = box_size.clone().unwrap_or_else(|| Longest::Side(i64::from(spec.longest)));
+            resolved_specs.push((preset_name, spec, size));
+        }
+
+        let root_folder = self.destination(a, deadline, !dry_run)?;
+        let caller_subfolder = a.get("subfolder").is_some();
+        let own = self.service.own_folders();
+        let mut batches: Vec<(PathBuf, grainy_service::export::ExportOptions)> =
+            Vec::with_capacity(resolved_specs.len());
+        for (preset_name, spec, size) in resolved_specs {
+            let batch_folder = if !caller_subfolder && !spec.subfolder.is_empty() {
+                grainy_service::export::export_folder(
+                    &root_folder,
+                    Some(&Value::String(spec.subfolder.clone())),
+                    &own,
+                    !dry_run,
+                )?
+            } else {
+                root_folder.clone()
+            };
+            let mut opts =
+                grainy_service::export::ExportOptions::from_spec(&spec, preset_name, protected_originals.clone());
+            opts.longest = size;
+            batches.push((batch_folder, opts));
+        }
+
         if dry_run {
             let plan = self.background(deadline, move || {
                 let mut outputs = Vec::new();
                 let mut failed = errors;
-                let plans = grainy_service::export::export_plans(&records, &folder, &options.format, &naming)?;
-                for (record, path) in plans {
-                    if Instant::now() > deadline {
-                        return Err(service_error("export dry run timed out"));
-                    }
-                    let mut probe = |r: &Value| crate::engine::probe(r);
-                    match grainy_service::export::planned_size(&record, &size, &mut probe) {
-                        Ok((w, h)) => outputs
-                            .push(json!({"photo_id": get(&record, "id"), "path": path, "size": [w, h],
-                                                          "bytes": null})),
-                        Err(error) => failed.push(json!({"id": get(&record, "id"),
-                            "error": reason(&error, get(&record, "path").as_str().unwrap_or(""))})),
+                for (folder, opts) in &batches {
+                    let plans = grainy_service::export::export_plans_with_options(&records, folder, opts)?;
+                    for item in plans {
+                        if Instant::now() > deadline {
+                            return Err(service_error("export dry run timed out"));
+                        }
+                        match item.action {
+                            grainy_service::export::PlanAction::Skip => continue,
+                            grainy_service::export::PlanAction::Refuse(msg) => {
+                                failed.push(json!({"id": get(&item.record, "id"), "error": msg}));
+                            }
+                            grainy_service::export::PlanAction::Write
+                            | grainy_service::export::PlanAction::Overwrite => {
+                                let mut probe = |r: &Value| crate::engine::probe(r);
+                                match grainy_service::export::planned_size(&item.record, &opts.longest, &mut probe) {
+                                    Ok((w, h)) => outputs.push(json!({
+                                        "photo_id": get(&item.record, "id"),
+                                        "path": item.destination,
+                                        "size": [w, h],
+                                        "bytes": null
+                                    })),
+                                    Err(error) => failed.push(json!({
+                                        "id": get(&item.record, "id"),
+                                        "error": reason(&error, get(&item.record, "path").as_str().unwrap_or(""))
+                                    })),
+                                }
+                            }
+                        }
                     }
                 }
                 let mut out = Map::new();
                 out.insert("dry_run".into(), true.into());
                 out.insert("planned".into(), outputs.len().into());
-                out.insert("folder".into(), path_text(&folder).into());
+                out.insert("folder".into(), path_text(&root_folder).into());
                 if let Value::Object(files) = grainy_service::export::output_files(&outputs, 100) {
                     out.extend(files);
                 }
@@ -1259,7 +1431,7 @@ impl GrainyTools {
             if host.catalog().directory() != library {
                 return Err(service_error("the open library changed before export"));
             }
-            Ok(service.start_export(host, records, folder, options, errors)?)
+            Ok(service.start_export_batches(host, records, root_folder, batches, errors)?)
         })?;
         self.job_reply(job)
     }

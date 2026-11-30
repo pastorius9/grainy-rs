@@ -381,20 +381,35 @@ impl Host for HeadlessHost {
         let records = export.records;
         self.export_running = true;
         self.events.push(json!(["export_started", records.len()]));
-        let ExportStart { folder, options, cancel, progress, on_done, on_error, .. } = export;
+        let ExportStart { folder, options, extra_batches, cancel, progress, on_done, on_error, .. } = export;
         let work: Work = Box::new(move || {
             let workers = grainy_library::quick_export::rs_export_concurrency_here(&records).unwrap_or(1).max(1);
             let report = move |n: usize| progress(n);
-            let result = grainy_service::export::export_records(
-                &records,
-                &folder,
-                &options,
-                Some(&cancel),
-                Some(&report),
-                &crate::engine::EngineExporter,
-                true,
-                workers,
-            );
+            let result = if extra_batches.is_empty() {
+                grainy_service::export::export_records(
+                    &records,
+                    &folder,
+                    &options,
+                    Some(&cancel),
+                    Some(&report),
+                    &crate::engine::EngineExporter,
+                    true,
+                    workers,
+                )
+            } else {
+                let mut batches = Vec::with_capacity(1 + extra_batches.len());
+                batches.push((folder, options));
+                batches.extend(extra_batches);
+                grainy_service::export::export_batches(
+                    &records,
+                    &batches,
+                    Some(&cancel),
+                    Some(&report),
+                    &crate::engine::EngineExporter,
+                    true,
+                    workers,
+                )
+            };
             Box::new(result.map_err(|e| crate::util::english(&e))) as Payload
         });
         let done: OwnDone = Box::new(move |host, payload| {

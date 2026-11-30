@@ -159,9 +159,14 @@ pub fn check_naming(naming: &Value) -> Result<()> {
 /// (`{custom}`, `{yyyymmdd}`, `{year}`, `{month}`, `{day}`, `{export_preset}`).
 pub fn check_export_naming(naming: &Value) -> Result<()> {
     let Some(naming) = naming.as_str() else {
-        return Err(service("naming template must be a string"));
+        return Err(service(NAMING_MESSAGE));
     };
-    grainy_core::export::validate_naming_template(naming).map_err(service)?;
+    if let Err(err) = grainy_core::export::validate_naming_template(naming) {
+        if err.contains("invalid filename character") {
+            return Err(service(NAMING_MESSAGE));
+        }
+        return Err(service(err));
+    }
     let values = [
         ("film", "Film".to_owned()),
         ("preset", "Preset".to_owned()),
@@ -174,9 +179,9 @@ pub fn check_export_naming(naming: &Value) -> Result<()> {
         ("day", "01".to_owned()),
         ("export_preset", "Web".to_owned()),
     ];
-    let name = format_naming(naming, "photo", 1, &values).map_err(|_| service("invalid naming template"))?;
+    let name = format_naming(naming, "photo", 1, &values).map_err(|_| service(NAMING_MESSAGE))?;
     if strip(&name).is_empty() || crate::pyutil::name(&name) != name || is_device(&device_part(&name)) {
-        return Err(service("naming template produces an invalid filename"));
+        return Err(service(NAMING_MESSAGE));
     }
     Ok(())
 }
@@ -1129,6 +1134,64 @@ pub fn export_records(
     let outputs: Vec<Value> = results.iter().filter_map(|(o, _)| o.clone()).collect();
     let failures: Vec<Value> = results.iter().filter_map(|(_, f)| f.clone().map(Value::String)).collect();
     Ok(json!({"outputs": outputs, "failures": failures, "skipped": skipped}))
+}
+
+/// Run one or more `(folder, ExportOptions)` batches over `records` in a single export run
+/// (multi-preset export), reporting cumulative progress across all batches.
+#[allow(clippy::too_many_arguments)]
+pub fn export_batches(
+    records: &[Value],
+    batches: &[(PathBuf, ExportOptions)],
+    cancel: Option<&AtomicBool>,
+    progress: Option<&(dyn Fn(usize) + Sync)>,
+    exporter: &dyn Exporter,
+    english: bool,
+    workers: usize,
+) -> Result<Value> {
+    if batches.is_empty() {
+        return Ok(json!({"outputs": [], "failures": [], "skipped": 0}));
+    }
+    if batches.len() == 1 {
+        let (folder, options) = &batches[0];
+        return export_records(records, folder, options, cancel, progress, exporter, english, workers);
+    }
+    let mut all_outputs: Vec<Value> = Vec::new();
+    let mut all_failures: Vec<Value> = Vec::new();
+    let mut total_skipped = 0usize;
+    for (idx, (folder, options)) in batches.iter().enumerate() {
+        let base = idx * records.len();
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            total_skipped += records.len();
+            if let Some(p) = progress {
+                p(base + records.len());
+            }
+            continue;
+        }
+        std::fs::create_dir_all(folder).map_err(|e| Error::Failed(Failure::io(&e)))?;
+        let step = move |done: usize| {
+            if let Some(p) = progress {
+                p(base + done);
+            }
+        };
+        let sub = export_records(
+            records,
+            folder,
+            options,
+            cancel,
+            progress.map(|_| &step as &(dyn Fn(usize) + Sync)),
+            exporter,
+            english,
+            workers,
+        )?;
+        if let Some(arr) = sub.get("outputs").and_then(Value::as_array) {
+            all_outputs.extend(arr.iter().cloned());
+        }
+        if let Some(arr) = sub.get("failures").and_then(Value::as_array) {
+            all_failures.extend(arr.iter().cloned());
+        }
+        total_skipped += sub.get("skipped").and_then(Value::as_u64).unwrap_or(0) as usize;
+    }
+    Ok(json!({"outputs": all_outputs, "failures": all_failures, "skipped": total_skipped}))
 }
 
 fn failure_text(record: &Value, failure: &Failure, english: bool) -> String {
