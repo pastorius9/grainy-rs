@@ -134,7 +134,8 @@ fn cli_export_settings_and_flags_match_engine_byte_for_byte() {
     // against the reference P3 profile and reuse those exact bytes in the other processes.
     let decoded = grainy_codecs::decode_bitmap(&cli_out, &Default::default()).unwrap();
     let Some(grainy_codecs::Profile::Embedded(icc)) = decoded.profile else { panic!("missing JPEG ICC profile") };
-    let mut reference = std::fs::read(grainy_testkit::root().join("golden/app/display_inputs/Display_P3.icc")).unwrap();
+    let golden = std::fs::read(grainy_testkit::root().join("golden/app/display_inputs/Display_P3.icc")).unwrap();
+    let mut reference = grainy_testkit::lcms_created(&golden);
     reference[24..36].copy_from_slice(&icc[24..36]);
     assert_eq!(icc, reference);
     let profile_file = dir.path().join("output.icc");
