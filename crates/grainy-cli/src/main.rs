@@ -441,6 +441,21 @@ impl Exporter for CliExporter {
     }
 }
 
+fn export_record(id: usize, source: &str, settings: &Map<String, Value>, ov: &CliOverrides) -> Value {
+    let path = Path::new(source);
+    json!({
+        "id": id,
+        "name": path.file_name().and_then(|name| name.to_str()).unwrap_or(source),
+        "path": source,
+        "settings": settings,
+        "info": photo_info(path).unwrap_or_default(),
+        "user_metadata": ov.user_metadata,
+        "keywords": ov.keywords,
+        "rating": 0,
+        "label": "",
+    })
+}
+
 fn render(args: &[String]) -> Result<(), String> {
     let mut sources: Vec<String> = Vec::new();
     let mut output: Option<PathBuf> = None;
@@ -662,17 +677,7 @@ fn render(args: &[String]) -> Result<(), String> {
         for (i, src) in sources.iter().enumerate() {
             let p = Path::new(src);
             protected.insert(original_path_key(p));
-            let info = photo_info(p).unwrap_or_default();
-            let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| src.clone());
-            records.push(json!({
-                "id": (i + 1) as i64,
-                "name": name,
-                "path": src,
-                "settings": settings,
-                "info": Value::Object(info),
-                "user_metadata": Value::Object(ov.user_metadata.clone()),
-                "keywords": ov.keywords,
-            }));
+            records.push(export_record(i + 1, src, &settings, &ov));
         }
 
         let specs: Vec<(String, ExportSpec)> = if !preset_names.is_empty() {
@@ -751,15 +756,7 @@ fn render(args: &[String]) -> Result<(), String> {
         };
         let spec = ov.apply_to_spec(&base)?;
         if spec.format == "Original" {
-            let p = Path::new(source);
-            let info = photo_info(p).unwrap_or_default();
-            let rec = json!({
-                "path": source,
-                "settings": settings,
-                "info": Value::Object(info),
-                "user_metadata": Value::Object(ov.user_metadata),
-                "keywords": ov.keywords,
-            });
+            let rec = export_record(1, source, &settings, &ov);
             let (w, h) = grainy_library::quick_export::copy_original_with_guard(
                 &rec,
                 &output,
@@ -780,15 +777,7 @@ fn render(args: &[String]) -> Result<(), String> {
         // Exact v0.6.0 defaults when neither --export-settings nor --export-preset is given.
         if ov.format_name.as_deref() == Some("Original") {
             ov.apply_to_spec(&ExportSpec::default())?;
-            let p = Path::new(source);
-            let info = photo_info(p).unwrap_or_default();
-            let rec = json!({
-                "path": source,
-                "settings": settings,
-                "info": Value::Object(info),
-                "user_metadata": Value::Object(ov.user_metadata),
-                "keywords": ov.keywords,
-            });
+            let rec = export_record(1, source, &settings, &ov);
             let (w, h) = grainy_library::quick_export::copy_original_with_guard(
                 &rec,
                 &output,

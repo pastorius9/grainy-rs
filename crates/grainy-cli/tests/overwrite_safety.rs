@@ -188,3 +188,28 @@ fn cli_rejects_escaping_and_reserved_subfolders_and_custom_text() {
         assert!(!res.status.success(), "CLI must reject custom-text {bad_custom:?}");
     }
 }
+
+#[test]
+fn cli_original_writes_copy_and_xmp_in_all_modes() {
+    let dir = TempDir::new();
+    let src = dir.path().join("garden.png");
+    std::fs::copy(sample_fixture(), &src).unwrap();
+    let settings = dir.path().join("original.json");
+    std::fs::write(&settings, br#"{"format":"Original"}"#).unwrap();
+    for mode in ["direct", "settings", "batch"] {
+        let folder = dir.path().join(mode);
+        std::fs::create_dir(&folder).unwrap();
+        let copy = folder.join("copy.png");
+        let mut cmd = cli();
+        cmd.arg("render").arg(&src);
+        match mode {
+            "direct" => cmd.arg("-o").arg(&copy).args(["--format", "Original"]),
+            "settings" => cmd.arg("-o").arg(&copy).arg("--export-settings").arg(&settings),
+            _ => cmd.arg("--output-dir").arg(&folder).args(["--format", "Original", "--naming", "copy"]),
+        };
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{mode}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&src).unwrap());
+        assert!(std::fs::read_to_string(copy.with_extension("xmp")).unwrap().contains("Rating="));
+    }
+}
