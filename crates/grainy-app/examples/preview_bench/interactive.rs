@@ -205,6 +205,37 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
             }
             report("pan to sharp tile", times);
         }
+    } else if case == "tile-check" {
+        // Compare a tight 1:1 tile against the same original pixels in the wider tile, including its edges.
+        let (w, h) = fit.original;
+        job.resolution = Resolution::Full;
+        let (dx, dy) = (640.min(w / 4), 448.min(h / 4));
+        let tight = [w / 2 - dx, h / 2 - dy, w / 2 + dx, h / 2 + dy];
+        let inner = [
+            tight[0] as f32 / w as f32,
+            tight[1] as f32 / h as f32,
+            tight[2] as f32 / w as f32,
+            tight[3] as f32 / h as f32,
+        ];
+        let outer = [inner[0] - 0.05, inner[1] - 0.05, inner[2] + 0.05, inner[3] + 0.05];
+        let (_, wide) = request(&mut job, Some(outer), false);
+        let (_, narrow) = request(&mut job, Some(inner), false);
+        let origin = |f: &grainy_app::render::Frame| {
+            let uv = f.tile_uv.expect("expected GPU tile");
+            ((uv[0] * w as f32).round() as usize, (uv[1] * h as f32).round() as usize)
+        };
+        let (left, top) = origin(&wide);
+        let (x, y) = origin(&narrow);
+        let a = wide.rgba();
+        let b = narrow.rgba();
+        for row in 0..narrow.preview.height {
+            let offset = 4 * ((y - top + row) * wide.preview.width + x - left);
+            let stride = 4 * narrow.preview.width;
+            assert!(a[offset..offset + stride] == b[row * stride..(row + 1) * stride], "tile row {row} differs");
+        }
+        assert_eq!(wide.bins, narrow.bins);
+        assert_eq!(wide.channels, narrow.channels);
+        println!("identical tile RGBA bytes,{}", b.len());
     } else if case == "pixel-check" {
         let exposure = job.settings.f64("exposure");
         for delta in [0., -1.5, 0.37, 2.0] {
@@ -422,7 +453,7 @@ fn view_latency(
     };
     let fit = app.frame().unwrap();
     assert_eq!(fit.photo, imported.added[0] as u64);
-    assert!(fit.gpu.is_some());
+    assert_eq!(fit.gpu.is_some(), std::env::var("GRAINY_GPU").as_deref() != Ok("0"));
     assert_eq!(app.settings(), &settings, "the catalog must use the fresh RAW import settings");
     println!("# fit {}x{}", fit.preview.width, fit.preview.height);
     if matches!(case, "view-step" | "view-click" | "view-stroke") {
@@ -558,6 +589,9 @@ fn view_latency(
             };
             if ready {
                 let ready_ms = elapsed(start);
+                if case != "view-switch" {
+                    assert_eq!(f.scale, 1.0, "expected original photo pixels");
+                }
                 println!(
                     "# accepted {}x{}, gpu={} tile={:?}, worker={:.2} ms",
                     f.preview.width,

@@ -407,6 +407,7 @@ fn main() {
             | "zoom-after-fallback"
             | "drag"
             | "pixel-check"
+            | "tile-check"
             | "view-zoom"
             | "view-key"
             | "view-button"

@@ -58,17 +58,16 @@ pub struct Resident {
 impl Resident {
     /// Port of `native_gpu.develop_resident`'s geometry upload; the caller owns the lifetime of its cache.
     pub fn new(gpu: &Gpu, image: &Image) -> Result<Self> {
-        Ok(Self {
-            frame: gpu.upload(image)?,
-            source: image.clone(),
-            tone: None,
-            color: None,
-            detail: None,
-            finish: None,
-            grain: None,
-            base: None,
-            runs: StageRuns { uploads: 1, ..Default::default() },
-        })
+        let mut resident = Self::from_frame(gpu.upload(image)?, image.clone());
+        resident.runs.uploads = 1;
+        Ok(resident)
+    }
+
+    /// Upload a newly extracted tile, retaining its allocation for local tone analysis.
+    pub fn from_tile(gpu: &Gpu, pixels: Image, previous_uploads: u64) -> Result<Self> {
+        let mut resident = Self::from_frame(gpu.upload(&pixels)?, pixels);
+        resident.runs.uploads = previous_uploads + 1;
+        Ok(resident)
     }
     /// Wrap an already GPU-resident linear frame (e.g. produced by [`Gpu::warp_geometry`]) without
     /// a host readback or re-upload. `analysis_source` may be a downscaled linear frame when `ToneBase`
