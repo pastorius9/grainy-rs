@@ -1119,8 +1119,29 @@ pub fn all_presets(user: &[ExportPreset]) -> Vec<ExportPreset> {
 
 /// Find a preset by name or ID (case-insensitive) among built-in and user presets.
 pub fn find_preset(user: &[ExportPreset], query: &str) -> Option<ExportPreset> {
+    let presets = all_presets(user);
+    preset_index(&presets, query).map(|i| presets[i].clone())
+}
+
+fn preset_index(presets: &[ExportPreset], query: &str) -> Option<usize> {
     let key = preset_key(query);
-    all_presets(user).into_iter().find(|p| preset_key(&p.name) == key || preset_key(&p.id) == key)
+    presets
+        .iter()
+        .position(|p| preset_key(&p.id) == key)
+        .or_else(|| presets.iter().position(|p| preset_key(&p.name) == key))
+}
+
+// Names and IDs share a lookup field in the dialog, CLI and MCP. Keep both unambiguous.
+fn check_preset_keys(presets: &[ExportPreset], name: &str, id: &str, skip: Option<usize>) -> Result<(), String> {
+    let keys = [preset_key(name), preset_key(id)];
+    if presets
+        .iter()
+        .enumerate()
+        .any(|(i, p)| Some(i) != skip && (keys.contains(&preset_key(&p.name)) || keys.contains(&preset_key(&p.id))))
+    {
+        return Err("preset name conflicts with another preset name or ID".into());
+    }
+    Ok(())
 }
 
 /// Save a new user preset or update an existing one with the same name.
@@ -1138,7 +1159,9 @@ pub fn upsert_user_preset(
         existing.spec = spec;
         return Ok(existing.clone());
     }
-    let created = ExportPreset { id: format!("user.{clean}"), name: clean, builtin: false, spec };
+    let id = format!("user.{clean}");
+    check_preset_keys(presets, &clean, &id, None)?;
+    let created = ExportPreset { id, name: clean, builtin: false, spec };
     presets.push(created.clone());
     Ok(created)
 }
@@ -1150,27 +1173,23 @@ pub fn rename_user_preset(
     new_name: &str,
 ) -> Result<ExportPreset, String> {
     let clean_new = validate_preset_name(new_name)?;
-    let old_key = preset_key(old_name);
     let new_key = preset_key(&clean_new);
-    let Some(index) =
-        presets.iter().position(|p| !p.builtin && (preset_key(&p.name) == old_key || preset_key(&p.id) == old_key))
-    else {
+    let Some(index) = preset_index(presets, old_name).filter(|&i| !presets[i].builtin) else {
         return Err(format!("user preset {old_name:?} not found"));
     };
     if presets.iter().enumerate().any(|(i, p)| i != index && !p.builtin && preset_key(&p.name) == new_key) {
         return Err(format!("a preset named {clean_new:?} already exists"));
     }
-    presets[index].name = clean_new.clone();
-    presets[index].id = format!("user.{clean_new}");
+    let id = format!("user.{clean_new}");
+    check_preset_keys(presets, &clean_new, &id, Some(index))?;
+    presets[index].name = clean_new;
+    presets[index].id = id;
     Ok(presets[index].clone())
 }
 
 /// Delete a user preset by name or ID. Only removes the preset definition; never touches exported files.
 pub fn delete_user_preset(presets: &mut Vec<ExportPreset>, name: &str) -> Result<(), String> {
-    let key = preset_key(name);
-    let Some(index) =
-        presets.iter().position(|p| !p.builtin && (preset_key(&p.name) == key || preset_key(&p.id) == key))
-    else {
+    let Some(index) = preset_index(presets, name).filter(|&i| !presets[i].builtin) else {
         return Err(format!("user preset {name:?} not found"));
     };
     presets.remove(index);
@@ -1180,6 +1199,19 @@ pub fn delete_user_preset(presets: &mut Vec<ExportPreset>, name: &str) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_or_renamed_preset_cannot_mask_another_presets_id() {
+        for (first, second) in [("Print", "user.Print"), ("user.Print", "Print")] {
+            let mut items = Vec::new();
+            upsert_user_preset(&mut items, first, Default::default(), true).unwrap();
+            assert!(upsert_user_preset(&mut items, second, Default::default(), true).is_err());
+            let safe = upsert_user_preset(&mut items, "Other", Default::default(), true).unwrap();
+            assert!(rename_user_preset(&mut items, &safe.id, second).is_err());
+            assert_eq!(items[0].name, first);
+            assert_eq!(items[1].name, "Other");
+        }
+    }
 
     #[test]
     fn incompatible_user_preset_cannot_be_saved_or_executed() {

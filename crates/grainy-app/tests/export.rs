@@ -983,6 +983,33 @@ fn export_presets_save_apply_update_rename_delete_and_multi_preset_run() {
 }
 
 #[test]
+fn saving_a_name_that_matches_an_id_preserves_the_stored_preset() {
+    use grainy_core::export::{ExportSpec, EXPORT_PRESETS_PREFERENCE as KEY};
+    let _turn = korean();
+    let mut l = library("preset-id-conflict");
+    commands::save_user_preset(&mut l.cx, "Print", ExportSpec::default()).unwrap();
+    let before = l.cx.doc.preference(KEY).unwrap();
+    assert!(commands::save_user_preset(&mut l.cx, "user.Print", ExportSpec::default()).is_err());
+    assert_eq!(l.cx.doc.preference(KEY).unwrap(), before);
+
+    // A catalog written by an earlier build can already contain an ambiguous display name.
+    l.cx.doc
+        .save_preference(
+            KEY,
+            &json!([
+                {"name":"user.Print","settings":{"quality":70}},
+                {"name":"Print","settings":{"quality":80}}
+            ]),
+        )
+        .unwrap();
+    commands::rename_user_preset(&mut l.cx, "user.Print", "Paper").unwrap();
+    let stored = l.cx.doc.preference(KEY).unwrap();
+    assert_eq!(stored[0]["name"], "user.Print");
+    assert_eq!(stored[1]["name"], "Paper");
+    assert_eq!(stored[1]["settings"]["quality"], 80);
+}
+
+#[test]
 fn editing_presets_preserves_unrecognized_library_data() {
     use grainy_core::export::{ExportSpec, EXPORT_PRESETS_PREFERENCE as KEY};
     let _turn = korean();

@@ -663,6 +663,10 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("워터마크 문구", "Watermark text"),
     ("예: © 2026 이름", "e.g. © 2026 Name"),
     ("글꼴", "Font"),
+    ("다른 프리셋의 이름이나 ID와 겹치지 않는 이름을 입력해 주세요.", "Choose a name that differs from other preset names and IDs."),
+    ("프리셋 이름을 입력해 주세요.", "Enter a preset name."),
+    ("프리셋 이름은 80자 이내로 입력해 주세요.", "Use at most 80 characters for the preset name."),
+    ("프리셋 이름에 제어 문자를 사용할 수 없습니다.", "Preset names cannot contain control characters."),
     ("워터마크 색상을 #RRGGBB 형식으로 입력해 주세요.", "Enter the watermark color as #RRGGBB."),
     ("대체 글꼴은 기기마다 다릅니다.", "Fallback fonts vary by device."),
     ("밝은 회색", "Light gray"),
@@ -710,6 +714,18 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("선택한 워터마크 PNG 파일을 찾을 수 없습니다.", "The selected watermark PNG file could not be found."),
     ("워터마크 이미지는 올바른 PNG 파일이어야 합니다.", "The watermark image must be a valid PNG file."),
 ];
+
+pub(crate) fn preset_error(message: String) -> String {
+    match message.as_str() {
+        "preset name conflicts with another preset name or ID" => {
+            tr("다른 프리셋의 이름이나 ID와 겹치지 않는 이름을 입력해 주세요.")
+        }
+        "preset name must not be empty" => tr("프리셋 이름을 입력해 주세요."),
+        "preset name must be at most 80 characters" => tr("프리셋 이름은 80자 이내로 입력해 주세요."),
+        "preset name must not contain control characters" => tr("프리셋 이름에 제어 문자를 사용할 수 없습니다."),
+        _ => message,
+    }
+}
 
 /// Returns `true` if `text` contains any Korean Hangul syllable or Jamo character.
 pub fn contains_hangul(text: &str) -> bool {

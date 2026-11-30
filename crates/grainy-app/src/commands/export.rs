@@ -103,10 +103,14 @@ fn persist_user_presets(
     let mut raw = catalog.preference(EXPORT_PRESETS_PREFERENCE, json!([])).map_err(|e| e.to_string())?;
     let entries = raw.as_array_mut().ok_or_else(|| tr("저장된 내보내기 프리셋 형식을 읽을 수 없습니다."))?;
     let key = target.trim().to_lowercase();
-    let original = entries.iter().enumerate().find_map(|(i, entry)| {
-        let p = parse_user_preset(entry, crate::hdr::enabled())?;
-        (p.id.to_lowercase() == key || p.name.to_lowercase() == key).then_some((i, p))
-    });
+    let mut candidates = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, entry)| parse_user_preset(entry, crate::hdr::enabled()).map(|preset| (i, preset)));
+    let original = candidates
+        .clone()
+        .find(|(_, p)| p.id.to_lowercase() == key)
+        .or_else(|| candidates.find(|(_, p)| p.name.to_lowercase() == key));
     match (original, replacement) {
         (Some((i, old)), Some(new)) => {
             let entry = &mut entries[i];
@@ -136,15 +140,16 @@ fn persist_user_presets(
 /// Save or update a user export preset under `name`.
 pub fn save_user_preset(cx: &mut AppContext, name: &str, spec: ExportSpec) -> Result<ExportPreset, String> {
     let mut presets = user_presets(cx);
-    let saved = upsert_user_preset(&mut presets, name, spec, crate::hdr::enabled())?;
-    persist_user_presets(cx, presets, name, Some(&saved))?;
+    let saved =
+        upsert_user_preset(&mut presets, name, spec, crate::hdr::enabled()).map_err(crate::text::preset_error)?;
+    persist_user_presets(cx, presets, &saved.id, Some(&saved))?;
     Ok(saved)
 }
 
 /// Rename an existing user export preset (built-ins cannot be renamed).
 pub fn rename_user_preset(cx: &mut AppContext, id: &str, new_name: &str) -> Result<ExportPreset, String> {
     let mut presets = user_presets(cx);
-    let renamed = rename_preset_in_list(&mut presets, id, new_name)?;
+    let renamed = rename_preset_in_list(&mut presets, id, new_name).map_err(crate::text::preset_error)?;
     persist_user_presets(cx, presets, id, Some(&renamed))?;
     Ok(renamed)
 }
