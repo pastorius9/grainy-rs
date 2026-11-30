@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use grainy_app::worker::Worker;
 use grainy_cms::Profile;
-use grainy_core::Settings;
+use grainy_core::{timing::preview_event, Settings};
 use grainy_engine::Crop;
 
 use super::{draw, elapsed, report};
@@ -352,7 +352,12 @@ fn view_latency(
             ..Default::default()
         };
         let ui_span = pointer.map(grainy_core::timing::Span::new);
+        if !input.events.is_empty() {
+            preview_event("ui_input", app.frame().map_or(0, |f| f.id));
+        }
+        let old_id = app.frame().map(|f| f.id);
         let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        let updated = app.frame().filter(|f| Some(f.id) != old_id).map(|f| f.id);
         drop(ui_span);
         let zoom_button = (case == "view-button")
             .then(|| {
@@ -378,6 +383,9 @@ fn view_latency(
                 size_in_pixels: [1920, 1080],
                 pixels_per_point: output.pixels_per_point,
             };
+            if let Some(id) = updated {
+                preview_event("draw", id);
+            }
             draw(&state.device, &state.queue, &mut renderer, &view, &jobs, &screen, |encoder| {
                 if let Some(index) = slot.take() {
                     let center = app.photo_rect().expect("visible photo").center();
@@ -394,6 +402,9 @@ fn view_latency(
                     );
                 }
             });
+            if let Some(id) = updated {
+                preview_event("draw_fenced", id);
+            }
             for id in &output.textures_delta.free {
                 renderer.free_texture(id);
             }
@@ -435,6 +446,7 @@ fn view_latency(
                 let previous = app.settings().f64("exposure");
                 slot.set(Some(2 * i + 1));
                 let start = Instant::now();
+                preview_event("input_press", id);
                 frame(&mut app, vec![button(pos, true)]);
                 assert_ne!(previous, app.settings().f64("exposure"));
                 let mut held = true;
@@ -468,14 +480,32 @@ fn view_latency(
             let start = Instant::now();
             let mut previous = app.frame().unwrap().id;
             let mut updates = 0;
+            let mut last_move = start;
             for i in 1..=120 {
                 slot.set(Some(i));
+                last_move = Instant::now();
                 frame(&mut app, vec![egui::Event::PointerMoved(point(0.15 + 0.7 * i as f32 / 120.))]);
                 let id = app.frame().unwrap().id;
                 updates += usize::from(id != previous);
                 previous = id;
             }
             let secs = start.elapsed().as_secs_f64();
+            // Wait while still held. Releasing can trigger thumbnail and journal work.
+            let mut settle = elapsed(last_move);
+            let mut quiet = 0;
+            while quiet < 3 {
+                frame(&mut app, vec![]);
+                let id = app.frame().unwrap().id;
+                if id != previous {
+                    settle = elapsed(last_move);
+                    previous = id;
+                    quiet = 0;
+                } else if app.renderer.idle() {
+                    quiet += 1;
+                }
+                assert!(elapsed(last_move) < 30_000.);
+            }
+            report("last move to final fenced update", vec![settle]);
             let changed = changed_strips(121, 1);
             println!("fenced drag updates/s,{:.2},{}", updates as f64 / secs, updates);
             println!("picture changes/s,{:.2},{}", changed as f64 / secs, changed);
@@ -513,6 +543,7 @@ fn view_latency(
         app.run("view.zoom_toggle");
     }
     let mut first_picture = None;
+    let mut visit = 0;
     loop {
         let output = frame(&mut app, std::mem::take(&mut events));
         if first_picture.is_none() && output.1 {
@@ -535,7 +566,12 @@ fn view_latency(
                     f.tile_uv,
                     f.millis
                 );
-                report(case, vec![ready_ms]);
+                let label = match visit {
+                    1 => "repeat key",
+                    2 => "return to photo key",
+                    _ => case,
+                };
+                report(label, vec![ready_ms]);
                 if case == "view-switch" {
                     report("switch first picture", vec![first_picture.expect("selected photo drawn")]);
                 }
@@ -564,7 +600,51 @@ fn view_latency(
                         println!("# full photo, statistics and clipping {}", gpu_digest(f));
                     }
                 }
-                return;
+                if case == "view-key" && (visit == 0 || (visit == 1 && indices.len() == 2)) {
+                    visit += 1;
+                    frame(
+                        &mut app,
+                        vec![egui::Event::Key {
+                            key: egui::Key::Z,
+                            physical_key: Some(egui::Key::Z),
+                            pressed: false,
+                            repeat: false,
+                            modifiers: Default::default(),
+                        }],
+                    );
+                    app.run("view.fit");
+                    while {
+                        frame(&mut app, vec![]);
+                        app.frame().unwrap().resolution != Resolution::Fit || !app.idle()
+                    } {
+                        assert!(elapsed(start) < 180_000.);
+                    }
+                    if visit == 2 {
+                        for index in [indices[1], indices[0]] {
+                            app.select_photo(index);
+                            while {
+                                frame(&mut app, vec![]);
+                                !app.idle()
+                            } {
+                                assert!(elapsed(start) < 180_000.);
+                            }
+                            if index == indices[1] {
+                                std::thread::sleep(Duration::from_millis(dwell));
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(dwell));
+                    events.push(egui::Event::Key {
+                        key: egui::Key::Z,
+                        physical_key: Some(egui::Key::Z),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    });
+                    start = Instant::now();
+                } else {
+                    return;
+                }
             }
         }
     }

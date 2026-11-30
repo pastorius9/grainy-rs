@@ -218,6 +218,7 @@ impl Gpu {
             .map_err(|e| Error::Device(e.to_string()))?;
 
         let mapped = staging.slice(..).get_mapped_range().map_err(|e| Error::Device(e.to_string()))?;
+        grainy_core::timing::preview_event("stats_mapped", 0);
         let words: Vec<u32> = mapped.as_chunks::<4>().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
         drop(mapped);
         staging.unmap();

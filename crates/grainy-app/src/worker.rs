@@ -600,6 +600,7 @@ impl PreviewState {
             // Most recently used last.
             let source = self.sources.remove(at);
             self.sources.push(source);
+            grainy_core::timing::preview_event("source_hit", job.id);
             return Ok(self.sources.len() - 1);
         }
         let max = match job.resolution {
@@ -635,9 +636,13 @@ impl PreviewState {
                 .and_then(|decoded| decoded.take_matching(&job.path, &job.settings));
             match prepared {
                 Some((photo, metadata)) => {
+                    grainy_core::timing::preview_event("prepared_hit", job.id);
                     loaded_source(&job.path, key, self.tokens, job.resolution, usize::MAX, photo, metadata)
                 }
-                None => load(&job.path, None, &job.settings, self.tokens, job.resolution, None)?,
+                None => {
+                    grainy_core::timing::preview_event("foreground_decode", job.id);
+                    load(&job.path, None, &job.settings, self.tokens, job.resolution, None)?
+                }
             }
         } else {
             load(&job.path, max, &job.settings, self.tokens, job.resolution, offline)?
@@ -890,6 +895,7 @@ impl PreviewState {
             }
             Some(Err(err)) => return Err(err),
             None => {
+                grainy_core::timing::preview_event("cpu_develop", job.id);
                 let image = grainy_engine::preview_working(
                     source.photo.source(),
                     &job.settings.0,
@@ -1105,6 +1111,7 @@ fn preview_loop(shared: &Shared) {
             }
         }
         let mut zoom_candidate = None;
+        grainy_core::timing::preview_event(if tile_roi.is_some() { "worker_tile" } else { "worker_whole" }, job.id);
         let reply = match caught(|| state.render(&job, monitor.as_ref(), &soft_proof, hdr_view, view, tile_roi)) {
             Ok(mut frame) => {
                 if view.is_some() && frame.gpu.is_some() {
@@ -1150,6 +1157,7 @@ fn preview_loop(shared: &Shared) {
         if let Some(seed) = state.analysis_seed.take() {
             *lock(&shared.analysis_seed) = Some(seed);
         }
+        grainy_core::timing::preview_event("answer", job.id);
         shared.answer(reply);
         if zoom_candidate.is_some_and(|original| state.prepare_zoom(&job, original)) {
             prepare_at = Some(Instant::now() + Duration::from_millis(750));

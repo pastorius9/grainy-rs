@@ -1007,6 +1007,7 @@ impl AppContext {
                         self.base_wanted = self.wanted;
                     }
                     self.show_frame(frame);
+                    grainy_core::timing::preview_event("bound", self.requests);
                     self.frame_presented = true;
                     if crate::session_state::has_pending_save(self) {
                         self.egui.request_repaint();
@@ -1133,6 +1134,7 @@ impl AppContext {
             PreviewJob { id: self.requests, photo: wanted.photo, path, settings, resolution: wanted.resolution, crop };
         self.renderer.set_view_size(wanted.view);
         self.renderer.set_tile_roi(wanted.tile.map(|t| t.map(f32::from_bits)));
+        grainy_core::timing::preview_event("request", job.id);
         self.renderer.preview(job);
     }
 
