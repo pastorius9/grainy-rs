@@ -882,6 +882,9 @@ impl ExportDialog {
             }
             PresetOp::Rename(id, new_name) => match cmd::rename_user_preset(cx, &id, &new_name) {
                 Ok(renamed) => {
+                    if self.selected_presets.remove(&id) {
+                        self.selected_presets.insert(renamed.id.clone());
+                    }
                     self.active_preset = Some(renamed.id);
                     self.options.export_preset_name = renamed.name;
                     self.message = Some(tr("프리셋 이름을 변경했습니다."));
@@ -1266,5 +1269,15 @@ mod tests {
         assert!(dlg.message.is_some());
         dlg.watermark_hex = "#+1FFFF".into();
         assert!(dlg.validate_ink().is_err());
+    }
+
+    #[test]
+    fn renaming_a_checked_preset_keeps_it_in_the_batch() {
+        let mut cx = AppContext::new(&egui::Context::default(), Box::<TestCard>::default(), memory_document());
+        let preset = cmd::save_user_preset(&mut cx, "Print", Default::default()).unwrap();
+        let mut dlg = ExportDialog::new(ExportOptions::default(), 1, SamplePhoto::fallback());
+        dlg.selected_presets.insert(preset.id.clone());
+        dlg.handle_preset_op(&mut cx, PresetOp::Rename(preset.id, "Paper".into()));
+        assert_eq!(dlg.selected_presets, HashSet::from([cmd::user_presets(&cx)[0].id.clone()]));
     }
 }
