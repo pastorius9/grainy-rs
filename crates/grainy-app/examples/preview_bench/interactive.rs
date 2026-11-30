@@ -226,16 +226,26 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
         };
         let (left, top) = origin(&wide);
         let (x, y) = origin(&narrow);
-        let a = wide.rgba();
-        let b = narrow.rgba();
-        for row in 0..narrow.preview.height {
-            let offset = 4 * ((y - top + row) * wide.preview.width + x - left);
-            let stride = 4 * narrow.preview.width;
-            assert!(a[offset..offset + stride] == b[row * stride..(row + 1) * stride], "tile row {row} differs");
+        let same_pixels = |a: &[u8], b: &[u8]| {
+            for row in 0..narrow.preview.height {
+                let offset = 4 * ((y - top + row) * wide.preview.width + x - left);
+                let stride = 4 * narrow.preview.width;
+                assert!(a[offset..offset + stride] == b[row * stride..(row + 1) * stride], "tile row {row} differs");
+            }
+        };
+        same_pixels(&wide.rgba(), &narrow.rgba());
+        for (low, high) in [(true, false), (false, true)] {
+            let overlay = |f: &grainy_app::render::Frame| {
+                let gp = f.gpu.as_ref().unwrap();
+                let p = &gp.presented;
+                let (mask, _) = gp.gpu.render_clip_overlay(&p.clip_bits, p.width, p.height, low, high).unwrap();
+                gp.gpu.readback_texture_rgba(&mask, p.width, p.height).unwrap()
+            };
+            same_pixels(&overlay(&wide), &overlay(&narrow));
         }
         assert_eq!(wide.bins, narrow.bins);
         assert_eq!(wide.channels, narrow.channels);
-        println!("identical tile RGBA bytes,{}", b.len());
+        println!("identical tile pixels and both clipping overlays,{}", narrow.preview.width * narrow.preview.height);
     } else if case == "pixel-check" {
         let exposure = job.settings.f64("exposure");
         for delta in [0., -1.5, 0.37, 2.0] {
@@ -540,7 +550,17 @@ fn view_latency(
             let changed = changed_strips(121, 1);
             println!("fenced drag updates/s,{:.2},{}", updates as f64 / secs, updates);
             println!("picture changes/s,{:.2},{}", changed as f64 / secs, changed);
+            let held = std::env::var_os("GRAINY_BENCH_HASH").map(|_| gpu_digest(app.frame().unwrap()));
             frame(&mut app, vec![button(point(0.85), false)]);
+            if let Some(held) = held {
+                let released = Instant::now();
+                while !app.idle() {
+                    frame(&mut app, vec![]);
+                    assert!(elapsed(released) < 180_000.);
+                }
+                assert_eq!(gpu_digest(app.frame().unwrap()), held, "release changed settled pixels or statistics");
+                println!("settled drag pixels, clipping and statistics {held}");
+            }
         }
         return;
     }
@@ -575,6 +595,7 @@ fn view_latency(
     }
     let mut first_picture = None;
     let mut visit = 0;
+    let last_visit = if indices.len() == 2 { 3 } else { 1 };
     loop {
         let output = frame(&mut app, std::mem::take(&mut events));
         if first_picture.is_none() && output.1 {
@@ -600,9 +621,13 @@ fn view_latency(
                     f.tile_uv,
                     f.millis
                 );
+                if let Some(status) = app.renderer.gpu_status().filter(|_| f.gpu.is_none()) {
+                    println!("# GPU status {}", status.text);
+                }
                 let label = match visit {
                     1 => "repeat key",
-                    2 => "return to photo key",
+                    2 => "neighbour key",
+                    3 => "return to photo key",
                     _ => case,
                 };
                 report(label, vec![ready_ms]);
@@ -634,7 +659,7 @@ fn view_latency(
                         println!("# full photo, statistics and clipping {}", gpu_digest(f));
                     }
                 }
-                if case == "view-key" && (visit == 0 || (visit == 1 && indices.len() == 2)) {
+                if case == "view-key" && visit < last_visit {
                     visit += 1;
                     frame(
                         &mut app,
@@ -653,18 +678,13 @@ fn view_latency(
                     } {
                         assert!(elapsed(start) < 180_000.);
                     }
-                    if visit == 2 {
-                        for index in [indices[1], indices[0]] {
-                            app.select_photo(index);
-                            while {
-                                frame(&mut app, vec![]);
-                                !app.idle()
-                            } {
-                                assert!(elapsed(start) < 180_000.);
-                            }
-                            if index == indices[1] {
-                                std::thread::sleep(Duration::from_millis(dwell));
-                            }
+                    if visit >= 2 {
+                        app.select_photo(indices[usize::from(visit == 2)]);
+                        while {
+                            frame(&mut app, vec![]);
+                            !app.idle()
+                        } {
+                            assert!(elapsed(start) < 180_000.);
                         }
                     }
                     std::thread::sleep(Duration::from_millis(dwell));
