@@ -1,9 +1,13 @@
 """Offline regression checks for publication gates."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
 import layout
+import make_macos
 import make_public
 import notices
 import publish_release
@@ -68,3 +72,74 @@ class PublicationTests(unittest.TestCase):
         flags = layout.release_env(True)['CARGO_ENCODED_RUSTFLAGS'].split('\x1f')
         self.assertIn('target-feature=+crt-static', flags)
         self.assertIn(f'--remap-path-prefix={layout.REPO}=/build/grainy', flags)
+
+    def test_hdiutil_retries_only_resource_busy_with_growing_delay(self):
+        with TemporaryDirectory() as tmp:
+            stage = Path(tmp) / 'stage'
+            stage.mkdir()
+            image = Path(tmp) / 'out.dmg'
+
+            # Succeeds after two transient Resource busy failures.
+            outcomes = iter([
+                subprocess.CompletedProcess([], 1, stdout='', stderr='hdiutil: create failed - Resource busy\n'),
+                subprocess.CompletedProcess([], 1, stdout='', stderr='hdiutil: create failed - Resource busy\n'),
+                subprocess.CompletedProcess([], 0, stdout='created: out.dmg\n', stderr=''),
+            ])
+            sleeps = []
+            calls = []
+
+            def fake_runner(cmd, **_kwargs):
+                calls.append(cmd)
+                image.write_bytes(b'partial')
+                return next(outcomes)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                make_macos.hdiutil_create(
+                    'Grainy RS', stage, image, runner=fake_runner, sleep=sleeps.append, attempts=5, base_delay=2.0
+                )
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(sleeps, [2.0, 4.0])
+            output = buf.getvalue()
+            self.assertIn('attempt 1/5', output)
+            self.assertIn('attempt 2/5', output)
+            self.assertIn('retrying in 2s', output)
+            self.assertIn('retrying in 4s', output)
+
+            # Non-busy failure fails immediately without retrying.
+            sleeps.clear()
+            calls.clear()
+
+            def non_busy_runner(cmd, **_kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess([], 1, stdout='', stderr='hdiutil: create failed - No space left\n')
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    make_macos.hdiutil_create(
+                        'Grainy RS', stage, image, runner=non_busy_runner, sleep=sleeps.append, attempts=5
+                    )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(sleeps, [])
+
+            # Persistent Resource busy retries and still fails at the end.
+            sleeps.clear()
+            calls.clear()
+
+            def always_busy_runner(cmd, **_kwargs):
+                calls.append(cmd)
+                return subprocess.CompletedProcess([], 1, stdout='', stderr='hdiutil: create failed - Resource busy\n')
+
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    make_macos.hdiutil_create(
+                        'Grainy RS',
+                        stage,
+                        image,
+                        runner=always_busy_runner,
+                        sleep=sleeps.append,
+                        attempts=4,
+                        base_delay=1.5,
+                    )
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(sleeps, [1.5, 3.0, 6.0])
