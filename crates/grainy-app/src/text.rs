@@ -222,6 +222,10 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("소프트 프루핑 켜기·끄기", "Toggle Soft Proofing"),
     ("흑백 · 컬러 전환", "Toggle Black & White"),
     ("현재 보정 → 선택 사진 동기화", "Sync settings to selected photos"),
+    (
+        "마스크나 복구를 선택하면 대상 사진의 기존 마스크나 복구를 덮어씁니다.",
+        "Checking Masks or Healing replaces the target photo's own masks or healing.",
+    ),
     ("새 컬렉션 만들기", "New collection"),
     ("탐색기·Finder에서 폴더 열기", "Show folder in Explorer / Finder"),
     (

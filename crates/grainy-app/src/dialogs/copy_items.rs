@@ -191,6 +191,8 @@ impl Dialog for CopyItems {
                 }
                 widgets::checkbox(ui, on, &tr(title));
             }
+            ui.add_space(6.0);
+            widgets::muted(ui, &tr("마스크나 복구를 선택하면 대상 사진의 기존 마스크나 복구를 덮어씁니다."));
             ui.add_space(10.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if widgets::button(ui, &tr("취소")).clicked() {
