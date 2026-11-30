@@ -12,7 +12,8 @@
 //! `view-click` releases it on the next tick, and `view-stroke` counts distinct photo strips during a drag.
 //! `GRAINY_BENCH_DWELL_MS` sets the time spent in Fit before zooming or switching.
 //! `fallback-replay` overlaps the whole and viewport requests on an already warm CPU fallback.
-//! `view-key` sends an egui Z key press through the editing view's shortcut handler.
+//! `view-key [second RAW]` sends Z twice from Fit. With a neighbour, it also zooms that photo and revisits the first.
+//! `tile-check` compares overlapping GPU pixels, clipping overlays and the full-photo histogram.
 //! `source-check` compares every f32 channel in the foreground and read-ahead originals.
 //! `pan` fences nine distinct 1:1 tiles after the original has been loaded.
 //! `zoom-after-fallback <second RAW>` measures the second photo on the same worker after a whole-frame zoom.
