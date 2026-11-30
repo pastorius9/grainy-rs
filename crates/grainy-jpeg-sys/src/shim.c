@@ -194,8 +194,8 @@ int grainy_jpeg_encode(const unsigned char *pixels, unsigned int width, unsigned
         GrainyJpegError error;
         unsigned char *output;
         unsigned long output_len;
-        CountDestination count;
     } Context;
+    CountDestination count;
     Context *ctx = (Context *)calloc(1, sizeof(Context));
     unsigned int i;
     size_t stride = (size_t)width * channels;
@@ -220,11 +220,12 @@ int grainy_jpeg_encode(const unsigned char *pixels, unsigned int width, unsigned
     if (budget == SIZE_MAX) {
         jpeg_mem_dest(&ctx->info, &ctx->output, &ctx->output_len);
     } else {
-        ctx->count.limit = budget;
-        ctx->count.manager.init_destination = count_init;
-        ctx->count.manager.empty_output_buffer = count_full;
-        ctx->count.manager.term_destination = count_finish;
-        ctx->info.dest = &ctx->count.manager;
+        count.written = 0;
+        count.limit = budget;
+        count.manager.init_destination = count_init;
+        count.manager.empty_output_buffer = count_full;
+        count.manager.term_destination = count_finish;
+        ctx->info.dest = &count.manager;
     }
     ctx->info.image_width = width;
     ctx->info.image_height = height;
@@ -254,7 +255,7 @@ int grainy_jpeg_encode(const unsigned char *pixels, unsigned int width, unsigned
     jpeg_finish_compress(&ctx->info);
     jpeg_destroy_compress(&ctx->info);
     result->data = ctx->output;
-    result->len = budget == SIZE_MAX ? ctx->output_len : ctx->count.written;
+    result->len = budget == SIZE_MAX ? ctx->output_len : count.written;
     free(ctx);
     return 1;
 }

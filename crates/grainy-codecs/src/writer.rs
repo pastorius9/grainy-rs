@@ -232,7 +232,7 @@ fn resolve_path(path: &Path) -> PathBuf {
 
 #[allow(clippy::too_many_arguments)]
 fn encode_jpeg_with_options(
-    pixels: &[u8],
+    pixels: Vec<u8>,
     width: u32,
     height: u32,
     gray: bool,
@@ -278,8 +278,8 @@ fn encode_jpeg_with_options(
             // A failed trial counts into a scratch buffer and stops once it exceeds the budget.
             for quality in (min_quality..=100).rev() {
                 trial.quality = quality as i32;
-                if grainy_jpeg_sys::fits(pixels, &trial, budget).map_err(codec)? {
-                    best = Some(grainy_jpeg_sys::encode(pixels, &trial).map_err(codec)?);
+                if grainy_jpeg_sys::fits(&pixels, &trial, budget).map_err(codec)? {
+                    best = Some(grainy_jpeg_sys::encode(&pixels, &trial).map_err(codec)?);
                     break;
                 }
             }
@@ -288,8 +288,10 @@ fn encode_jpeg_with_options(
             invalid(format!("JPEG file-size limit ({limit_kb} KB) cannot be met at quality {min_quality} or higher"))
         })?
     } else {
-        encode_jpeg(pixels, width, height, gray, options.quality, icc, exif)?
+        encode_jpeg(&pixels, width, height, gray, options.quality, icc, exif)?
     };
+
+    drop(pixels);
 
     if need_meta_wrap {
         if !encoded.starts_with(b"\xff\xd8") {
@@ -667,7 +669,7 @@ pub fn export_image(
         ExportFormat::Jpeg => {
             let pixels = eight(frame);
             encode_jpeg_with_options(
-                &pixels,
+                pixels,
                 width,
                 height,
                 gray.is_some(),
@@ -741,9 +743,9 @@ mod tests {
         let pixels: Vec<u8> = (0..8 * 8 * 3).map(|i| ((i / 3 % 2) * 7) as u8).collect();
         let xmp = vec![b' '; 1024 - 634 - 33];
         let options = ExportOptions { max_file_size_kb: Some(1), keep_metadata: false, ..ExportOptions::default() };
-        let limited = encode_jpeg_with_options(&pixels, 8, 8, false, &[], None, Some(&xmp), &options).unwrap();
+        let limited = encode_jpeg_with_options(pixels.clone(), 8, 8, false, &[], None, Some(&xmp), &options).unwrap();
         let plain = ExportOptions { quality: 91.0, max_file_size_kb: None, ..options };
-        let best = encode_jpeg_with_options(&pixels, 8, 8, false, &[], None, Some(&xmp), &plain).unwrap();
+        let best = encode_jpeg_with_options(pixels, 8, 8, false, &[], None, Some(&xmp), &plain).unwrap();
         assert_eq!(best.len(), 1024);
         assert_eq!(limited, best);
     }
