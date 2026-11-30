@@ -5,13 +5,16 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use grainy_catalog::export_receipts::SqliteReceiptStore;
 use grainy_catalog::Catalog;
 use grainy_core::export::{
     all_presets as combine_presets, delete_user_preset as remove_user_preset, load_user_presets,
-    rename_user_preset as rename_preset_in_list, save_user_presets_value, upsert_user_preset, ExportPreset, ExportSpec,
-    EXPORT_PRESETS_PREFERENCE,
+    rename_user_preset as rename_preset_in_list, save_user_presets_value, upsert_user_preset, CollisionPolicy,
+    ExportPreset, ExportSpec, EXPORT_PRESETS_PREFERENCE,
 };
+use grainy_platform::export_safety::{insert_protected_path, ReceiptStore};
 use serde_json::{json, Map, Value};
 
 use super::{always, Command, Invocation};
@@ -286,8 +289,14 @@ pub fn start_export(cx: &mut AppContext, options: ExportOptions) {
         .map(|i| cx.doc.settings_of(i))
         .collect();
     let catalog_folder = cx.doc.metadata_catalog().map(|c| c.directory().to_path_buf());
+    let read_only = cx.doc.read_only();
     let library = cx.doc.library_folder();
+    let mut session_protected = HashSet::new();
+    let session_receipts: Arc<dyn ReceiptStore> = cx.export_receipts.clone();
     let session: Vec<Value> = if catalog_folder.is_none() {
+        for photo in cx.doc.photos() {
+            insert_protected_path(&mut session_protected, &photo.path);
+        }
         ids.iter()
             .zip(&settings)
             .filter_map(|(id, settings)| {
@@ -305,22 +314,30 @@ pub fn start_export(cx: &mut AppContext, options: ExportOptions) {
         "export",
         tr("내보내기"),
         move |handle| {
-            let (records, protected) = match &catalog_folder {
-                Some(folder) => {
-                    let reader = Catalog::open_reader(folder).map_err(|e| e.to_string())?;
-                    let protected = export::protected_originals_of(&reader);
-                    let records = export::catalog_records(&reader, &ids, &settings)?;
-                    (records, protected)
-                }
-                None => (session, HashSet::new()),
-            };
+            let uses_overwrite = work_options.collision == CollisionPolicy::Overwrite;
+            let (records, protected, receipts): (Vec<Value>, HashSet<String>, Option<Arc<dyn ReceiptStore>>) =
+                match &catalog_folder {
+                    Some(folder) => {
+                        let reader = Catalog::open_reader(folder).map_err(|e| e.to_string())?;
+                        let protected = match export::protected_originals_of(&reader) {
+                            Ok(set) => set,
+                            Err(err) if uses_overwrite => return Err(err),
+                            Err(_) => HashSet::new(),
+                        };
+                        let records = export::catalog_records(&reader, &ids, &settings)?;
+                        let store: Arc<dyn ReceiptStore> = Arc::new(SqliteReceiptStore::open_lazy(folder, read_only));
+                        (records, protected, Some(store))
+                    }
+                    None => (session, session_protected, Some(session_receipts)),
+                };
             let progress = |done: usize, total: usize| {
                 handle.progress(done, total, tr_with("내보내는 중… {0}/{1}", &[&done.to_string(), &total.to_string()]));
             };
-            export::run_records_with_protected(
+            export::run_records_with_safety(
                 &records,
                 &work_options,
                 protected,
+                receipts,
                 &progress,
                 handle.cancel_flag(),
                 enabled,
@@ -354,8 +371,14 @@ pub fn start_multi_export(cx: &mut AppContext, folder: String, presets: Vec<Expo
         .map(|i| cx.doc.settings_of(i))
         .collect();
     let catalog_folder = cx.doc.metadata_catalog().map(|c| c.directory().to_path_buf());
+    let read_only = cx.doc.read_only();
     let library = cx.doc.library_folder();
+    let mut session_protected = HashSet::new();
+    let session_receipts: Arc<dyn ReceiptStore> = cx.export_receipts.clone();
     let session: Vec<Value> = if catalog_folder.is_none() {
+        for photo in cx.doc.photos() {
+            insert_protected_path(&mut session_protected, &photo.path);
+        }
         ids.iter()
             .zip(&settings)
             .filter_map(|(id, settings)| {
@@ -374,19 +397,34 @@ pub fn start_multi_export(cx: &mut AppContext, folder: String, presets: Vec<Expo
         "export",
         tr("내보내기"),
         move |handle| {
-            let (records, protected) = match &catalog_folder {
-                Some(folder) => {
-                    let reader = Catalog::open_reader(folder).map_err(|e| e.to_string())?;
-                    let protected = export::protected_originals_of(&reader);
-                    let records = export::catalog_records(&reader, &ids, &settings)?;
-                    (records, protected)
-                }
-                None => (session, HashSet::new()),
-            };
+            let uses_overwrite = batches.iter().any(|b| b.collision == CollisionPolicy::Overwrite);
+            let (records, protected, receipts): (Vec<Value>, HashSet<String>, Option<Arc<dyn ReceiptStore>>) =
+                match &catalog_folder {
+                    Some(folder) => {
+                        let reader = Catalog::open_reader(folder).map_err(|e| e.to_string())?;
+                        let protected = match export::protected_originals_of(&reader) {
+                            Ok(set) => set,
+                            Err(err) if uses_overwrite => return Err(err),
+                            Err(_) => HashSet::new(),
+                        };
+                        let records = export::catalog_records(&reader, &ids, &settings)?;
+                        let store: Arc<dyn ReceiptStore> = Arc::new(SqliteReceiptStore::open_lazy(folder, read_only));
+                        (records, protected, Some(store))
+                    }
+                    None => (session, session_protected, Some(session_receipts)),
+                };
             let progress = |done: usize, total: usize| {
                 handle.progress(done, total, tr_with("내보내는 중… {0}/{1}", &[&done.to_string(), &total.to_string()]));
             };
-            export::run_batches_with_protected(&records, &batches, protected, &progress, handle.cancel_flag(), enabled)
+            export::run_batches_with_safety(
+                &records,
+                &batches,
+                protected,
+                receipts,
+                &progress,
+                handle.cancel_flag(),
+                enabled,
+            )
         },
         move |cx: &mut AppContext, result: Result<Outcome, String>| finished(cx, &remember_options, library, result),
     );

@@ -403,7 +403,13 @@ impl Dialog for ExportDialog {
                     if self.options.collision == CollisionPolicy::Overwrite {
                         ui.horizontal(|ui| {
                             ui.add_space(LABEL_WIDTH + 6.0);
-                            widgets::muted(ui, &tr("이전 내보내기 파일만 덮어쓰며 원본 사진은 절대 덮어쓰지 않습니다."));
+                            ui.vertical(|ui| {
+                                ui.set_max_width(FIELD_WIDTH);
+                                widgets::muted(
+                                    ui,
+                                    &tr("Grainy가 내보낸 뒤 변경되지 않은 파일만 덮어씁니다. 원본·외부 수정·다른 파일은 유지됩니다."),
+                                );
+                            });
                         });
                     }
 
@@ -866,6 +872,9 @@ impl ExportDialog {
             }
             PresetOp::Rename(id, new_name) => match cmd::rename_user_preset(cx, &id, &new_name) {
                 Ok(renamed) => {
+                    if self.selected_presets.remove(&id) {
+                        self.selected_presets.insert(renamed.id.clone());
+                    }
                     self.active_preset = Some(renamed.id);
                     self.options.export_preset_name = renamed.name;
                     self.message = Some(tr("프리셋 이름을 변경했습니다."));

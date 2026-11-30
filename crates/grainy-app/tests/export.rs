@@ -1093,19 +1093,33 @@ fn app_export_matches_engine_byte_for_byte_and_protects_originals_on_overwrite()
     grainy_engine::files::export_photo(&src_path, &eng_file, &photo_settings, &req).unwrap();
     assert_eq!(std::fs::read(&app_file).unwrap(), std::fs::read(&eng_file).unwrap());
 
-    // 2. Collision Skip vs Overwrite on earlier export, AND refusal to overwrite library original.
-    std::fs::write(&app_file, b"PREVIOUS_EXPORT").unwrap();
+    // 2. Collision Skip vs verified Overwrite on unchanged earlier export, refusal on external edit,
+    //    AND refusal to overwrite library original.
+    let first_app_bytes = std::fs::read(&app_file).unwrap();
     let mut skip_opts = opts.clone();
+    skip_opts.quality = 60;
     skip_opts.collision = CollisionPolicy::Skip;
     commands::start_export(&mut l.cx, skip_opts);
     wait(&mut l.cx, "export");
-    assert_eq!(std::fs::read(&app_file).unwrap(), b"PREVIOUS_EXPORT");
+    assert_eq!(std::fs::read(&app_file).unwrap(), first_app_bytes);
 
+    // Unchanged earlier Grainy export MUST be replaced cleanly under Overwrite.
     let mut overwrite_opts = opts.clone();
+    overwrite_opts.quality = 70;
+    overwrite_opts.max_file_size_kb = None;
     overwrite_opts.collision = CollisionPolicy::Overwrite;
+    commands::start_export(&mut l.cx, overwrite_opts.clone());
+    wait(&mut l.cx, "export");
+    let replaced_bytes = std::fs::read(&app_file).unwrap();
+    assert_ne!(replaced_bytes, first_app_bytes, "unchanged earlier Grainy export should be replaced");
+
+    // Once modified externally, Overwrite MUST refuse and keep the user's edited bytes intact.
+    std::fs::write(&app_file, b"USER_EDITED_OUTSIDE_GRAINY").unwrap();
     commands::start_export(&mut l.cx, overwrite_opts);
     wait(&mut l.cx, "export");
-    assert_eq!(std::fs::read(&app_file).unwrap(), std::fs::read(&eng_file).unwrap());
+    assert_eq!(std::fs::read(&app_file).unwrap(), b"USER_EDITED_OUTSIDE_GRAINY");
+    assert!(l.cx.dialog_open("export_failures"), "modified export refusal must be reported");
+    l.cx.dialogs.clear();
 
     // Attempting to export onto the original photo's own folder with naming `{stem}` + Overwrite MUST fail!
     let danger_opts = ExportOptions {

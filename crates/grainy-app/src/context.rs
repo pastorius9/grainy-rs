@@ -174,6 +174,8 @@ pub struct AppContext {
     pub(crate) export_options: ExportOptions,
     /// User-saved export presets in session mode (catalog mode persists them in preferences).
     pub(crate) export_presets: Vec<grainy_core::export::ExportPreset>,
+    /// In-memory export receipts for session mode (`--memory`), never written to disk.
+    pub(crate) export_receipts: Arc<grainy_platform::export_safety::InMemoryReceiptStore>,
     pub(crate) mode: Mode,
     pub(crate) tool: Tool,
     /// Expanded panels (the oracle starts with Basic open, solo mode on).
@@ -278,6 +280,7 @@ impl AppContext {
             dialogs: Vec::new(),
             export_options: ExportOptions::default(),
             export_presets: Vec::new(),
+            export_receipts: Arc::new(grainy_platform::export_safety::InMemoryReceiptStore::new()),
             mode: Mode::Develop,
             tool: Tool::Edit,
             expanded: vec!["basic"],

@@ -617,8 +617,85 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("건너뛰기", "Skip existing"),
     ("이전 내보내기 덮어쓰기", "Overwrite earlier export"),
     (
-        "이전 내보내기 파일만 덮어쓰며 원본 사진은 절대 덮어쓰지 않습니다.",
-        "Replaces earlier exports only; original photos are never overwritten.",
+        "Grainy가 내보낸 뒤 변경되지 않은 파일만 덮어씁니다. 원본·외부 수정·다른 파일은 유지됩니다.",
+        "Replaces only unchanged files recorded as Grainy exports. Originals, edited files, and other files are left untouched.",
+    ),
+    (
+        "원본 사진 목록을 확인할 수 없어 덮어쓰기를 중단했습니다: {0}",
+        "Stopped overwrite export because the list of original photos could not be read: {0}",
+    ),
+    (
+        "원본 사진 목록에 올바르지 않은 경로가 있어 덮어쓰기를 중단했습니다.",
+        "Stopped overwrite export because the catalog contains an invalid original photo path.",
+    ),
+    ("원본 사진에는 덮어쓸 수 없습니다.", "Cannot overwrite an original photo."),
+    ("원본 사진의 XMP 파일에는 덮어쓸 수 없습니다.", "Cannot overwrite an original photo's .xmp sidecar."),
+    ("내보내기에 사용하는 입력 파일에는 덮어쓸 수 없습니다.", "Cannot overwrite an input file used by this export."),
+    ("기존 파일에는 덮어쓸 수 없습니다.", "Cannot overwrite an existing file."),
+    (
+        "Grainy가 내보낸 기록이 없는 파일이라 덮어쓰지 않았습니다.",
+        "Not overwritten: file has no Grainy export record.",
+    ),
+    (
+        "내보내기 확인 기록을 읽을 수 없어 덮어쓰지 않았습니다.",
+        "Not overwritten: export record could not be read.",
+    ),
+    (
+        "대상이 일반 파일이 아니어서 덮어쓰지 않았습니다.",
+        "Not overwritten: destination is not a regular file.",
+    ),
+    (
+        "대상이 심볼릭 링크여서 덮어쓰지 않았습니다.",
+        "Not overwritten: destination is a symbolic link.",
+    ),
+    (
+        "대상에 다른 하드 링크가 연결되어 있어 덮어쓰지 않았습니다.",
+        "Not overwritten: destination has multiple hard links.",
+    ),
+    (
+        "대상 경로가 기록된 내보내기 파일과 일치하지 않아 덮어쓰지 않았습니다.",
+        "Not overwritten: destination path does not match the recorded export.",
+    ),
+    (
+        "내보낸 뒤 파일이 변경되어 덮어쓰지 않았습니다.",
+        "Not overwritten: file changed after Grainy exported it.",
+    ),
+    (
+        "함께 있는 XMP 파일에 Grainy 내보내기 기록이 없어 덮어쓰지 않았습니다.",
+        "Not overwritten: .xmp sidecar has no Grainy export record.",
+    ),
+    (
+        "함께 있는 XMP 파일이 내보낸 뒤 변경되어 덮어쓰지 않았습니다.",
+        "Not overwritten: .xmp sidecar changed after Grainy exported it.",
+    ),
+    (
+        "함께 있는 XMP 파일이 안전한 일반 파일이 아니어서 덮어쓰지 않았습니다.",
+        "Not overwritten: .xmp sidecar is not a safe regular file.",
+    ),
+    (
+        "대상 파일을 확인할 수 없어 덮어쓰지 않았습니다.",
+        "Not overwritten: could not verify destination file.",
+    ),
+    (
+        "두 사진의 내보내기 파일 이름이 겹칩니다. 파일 이름 규칙에 {stem} 또는 {n}을 넣어 주세요.",
+        "Two exported photos resolved to the same filename. Include {stem} or {n} in the naming pattern.",
+    ),
+    (
+        "여러 프리셋의 내보내기 파일 이름이 겹칩니다. 프리셋마다 다른 파일 이름 규칙이나 하위 폴더를 지정해 주세요.",
+        "Multiple presets resolved to the same filename. Use distinct naming patterns or subfolders.",
+    ),
+    (
+        "선택한 내보내기 폴더 바깥으로는 저장할 수 없습니다.",
+        "Cannot export outside the chosen export folder.",
+    ),
+    ("하위 폴더에는 심볼릭 링크를 사용할 수 없습니다.", "Subfolder cannot be a symbolic link or junction."),
+    (
+        "하위 폴더 경로에 이미 같은 이름의 파일이 있습니다.",
+        "A file with the same name as the subfolder already exists.",
+    ),
+    (
+        "하위 폴더는 선택한 내보내기 폴더 안에 있어야 합니다.",
+        "Subfolder must stay inside the chosen export folder.",
     ),
     ("이름 세부 설정", "Naming options"),
     ("설정됨", "Configured"),

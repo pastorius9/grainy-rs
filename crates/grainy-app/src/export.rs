@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
 
 use grainy_codecs::SizeLimit;
 use grainy_core::export::{
@@ -16,14 +17,15 @@ use grainy_core::export::{
     MIN_SIZE_LIMIT_KB,
 };
 use grainy_core::Settings;
-use grainy_engine::files::{export_photo, parse_format, ExportRequest};
+use grainy_engine::files::{export_photo_with_cancel, parse_format, ExportRequest};
 use grainy_library::pyformat::{self, Arg};
-use grainy_service::export::{original_path_key, ExportJob, Exporter, Longest};
+use grainy_platform::export_safety::{insert_protected_path, resolve_safe_subfolder, OverwriteGuard, ReceiptStore};
+use grainy_service::export::{ExportJob, Exporter, Longest};
 use grainy_service::Failure;
 use serde_json::{json, Map, Value};
 
 use crate::render::Waker;
-use crate::text::tr;
+use crate::text::{tr, tr_dynamic, tr_with};
 
 /// Stable format indices; append new formats so existing selections keep their meaning.
 /// "Original" copies the source and writes a Grainy XMP.
@@ -645,8 +647,26 @@ impl AppExporter {
 fn failure_of(error: &grainy_engine::files::Error) -> Failure {
     use grainy_engine::files::Error as E;
     match error {
+        E::Cancelled => Failure::new("Cancelled", "cancelled"),
+        E::OverwriteRefused(refusal) => Failure::new("OverwriteRefused", refusal.korean_message()),
         E::Io(e) | E::Codecs(grainy_codecs::Error::Io(e)) => Failure::io(e),
         _ => Failure::new("ValueError", error.to_string()),
+    }
+}
+
+fn library_failure_of(error: &grainy_library::Error) -> Failure {
+    match error {
+        grainy_library::Error::Cancelled => Failure::new("Cancelled", "cancelled"),
+        grainy_library::Error::OverwriteRefused(refusal) => Failure::new("OverwriteRefused", refusal.korean_message()),
+        other => Failure::new("OSError", other.to_string()),
+    }
+}
+
+fn localize_failure_line(line: &str) -> String {
+    if let Some((name, detail)) = line.split_once(": ") {
+        format!("{name}: {}", tr_dynamic(detail))
+    } else {
+        tr_dynamic(line)
     }
 }
 
@@ -683,32 +703,39 @@ impl Exporter for AppExporter {
             max_file_size_kb: options.max_file_size_kb,
             output_sharpen: options.output_sharpen,
             watermark: options.watermark.clone(),
-            overwrite: job.overwrite,
+            overwrite_guard: Some(job.guard.clone()),
         };
         let path = get("path");
         let settings = get("settings").as_object().cloned().unwrap_or_default();
-        let (w, h) = export_photo(path.as_str().unwrap_or_default(), job.destination, &settings, &request)
-            .map_err(|e| failure_of(&e))?;
+        let (w, h) = export_photo_with_cancel(
+            path.as_str().unwrap_or_default(),
+            job.destination,
+            &settings,
+            &request,
+            job.cancel,
+        )
+        .map_err(|e| failure_of(&e))?;
         Ok(json!([w, h]))
     }
 
     fn copy_original(&self, record: &Value, destination: &Path) -> Result<Value, Failure> {
-        self.copy_original_with_overwrite(record, destination, false)
+        self.copy_original_with_guard(record, destination, &OverwriteGuard::disallow(None), None)
     }
 
-    fn copy_original_with_overwrite(
+    fn copy_original_with_guard(
         &self,
         record: &Value,
         destination: &Path,
-        overwrite: bool,
+        guard: &OverwriteGuard,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Value, Failure> {
         // The sidecar writes the settings as they are given: in the oracle's key order, as `normalized()` has them.
         let mut record = record.clone();
         if let Some(settings) = record.get("settings").and_then(Value::as_object) {
             record["settings"] = Value::Object(python_order(settings));
         }
-        let (w, h) = grainy_library::quick_export::copy_original_with_overwrite(&record, destination, overwrite)
-            .map_err(|e| Failure::new("OSError", e.to_string()))?;
+        let (w, h) = grainy_library::quick_export::copy_original_with_guard(&record, destination, guard, cancel)
+            .map_err(|e| library_failure_of(&e))?;
         Ok(json!([w, h]))
     }
 
@@ -743,28 +770,41 @@ impl Outcome {
     }
 }
 
-/// Collect canonical platform path keys for every original photo in `catalog`.
-pub fn protected_originals_of(catalog: &grainy_catalog::Catalog) -> HashSet<String> {
-    let mut set = HashSet::new();
-    if let Ok(rows) = catalog.rows("SELECT path FROM photos WHERE virtual_source IS NULL", []) {
-        for row in rows {
-            if let Some(p) = row.get("path").and_then(Value::as_str) {
-                set.insert(original_path_key(Path::new(p)));
-            }
+/// Collect canonical platform path keys for every photo recorded in `catalog`.
+/// Fails closed (`Err`) if the catalogue cannot be queried or contains an invalid path.
+pub fn protected_originals_of(catalog: &grainy_catalog::Catalog) -> Result<HashSet<String>, String> {
+    let rows = catalog
+        .rows("SELECT DISTINCT path FROM photos", [])
+        .map_err(|e| tr_with("원본 사진 목록을 확인할 수 없어 덮어쓰기를 중단했습니다: {0}", &[&e.to_string()]))?;
+    let mut set = HashSet::with_capacity(rows.len() * 2);
+    for row in rows {
+        match row.get("path").and_then(Value::as_str) {
+            Some(p) if !p.is_empty() => insert_protected_path(&mut set, Path::new(p)),
+            _ => return Err(tr("원본 사진 목록에 올바르지 않은 경로가 있어 덮어쓰기를 중단했습니다.")),
         }
     }
-    set
+    Ok(set)
 }
 
 fn target_folder_of(options: &ExportOptions) -> Result<PathBuf, String> {
     let base = PathBuf::from(&options.folder);
     crate::paths::writable(&base).map_err(|e| e.to_string())?;
-    let sub = options.subfolder.trim();
-    if sub.is_empty() {
+    if options.subfolder.is_empty() {
         return Ok(base);
     }
-    validate_subfolder(sub)?;
-    let child = base.join(sub);
+    validate_subfolder(&options.subfolder)
+        .map_err(|_| tr("하위 폴더는 경로 구분자 없는 한 단계 폴더 이름만 입력할 수 있습니다."))?;
+    let child = resolve_safe_subfolder(&base, &options.subfolder).map_err(|msg| {
+        if msg.contains("symbolic link") {
+            tr("하위 폴더에는 심볼릭 링크를 사용할 수 없습니다.")
+        } else if msg.contains("exists as a file") {
+            tr("하위 폴더 경로에 이미 같은 이름의 파일이 있습니다.")
+        } else if msg.contains("stay directly inside") {
+            tr("하위 폴더는 선택한 내보내기 폴더 안에 있어야 합니다.")
+        } else {
+            tr("하위 폴더는 경로 구분자 없는 한 단계 폴더 이름만 입력할 수 있습니다.")
+        }
+    })?;
     crate::paths::writable(&child).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&child).map_err(|e| e.to_string())?;
     Ok(child)
@@ -772,14 +812,15 @@ fn target_folder_of(options: &ExportOptions) -> Result<PathBuf, String> {
 
 /// Port of `photo_service.export_records` for the dialog's values: `progress(done, total)` after each photo; a
 /// cancel skips the photos not started. An existing file is never overwritten unless explicitly requested
-/// (`CollisionPolicy::Overwrite`), and original photos are never overwritten under any policy.
+/// (`CollisionPolicy::Overwrite`) and proven unchanged via a Grainy export receipt, and original photos are never
+/// overwritten under any policy.
 pub fn run_records(
     records: &[Value],
     options: &ExportOptions,
     progress: &(dyn Fn(usize, usize) + Sync),
     cancel: &AtomicBool,
 ) -> Result<Outcome, String> {
-    run_records_with_protected(records, options, HashSet::new(), progress, cancel, true)
+    run_records_with_safety(records, options, HashSet::new(), None, progress, cancel, true)
 }
 
 pub fn run_records_with_protected(
@@ -790,15 +831,29 @@ pub fn run_records_with_protected(
     cancel: &AtomicBool,
     enabled: bool,
 ) -> Result<Outcome, String> {
+    run_records_with_safety(records, options, protected_originals, None, progress, cancel, enabled)
+}
+
+pub fn run_records_with_safety(
+    records: &[Value],
+    options: &ExportOptions,
+    protected_originals: HashSet<String>,
+    receipts: Option<Arc<dyn ReceiptStore>>,
+    progress: &(dyn Fn(usize, usize) + Sync),
+    cancel: &AtomicBool,
+    enabled: bool,
+) -> Result<Outcome, String> {
     let folder = target_folder_of(options)?;
     let total = records.len();
     let workers = grainy_library::quick_export::rs_export_concurrency_here(records).map_err(|e| e.to_string())?;
     let report = |done: usize| progress(done, total);
     let exporter = AppExporter::with_gpu(enabled);
+    let mut service_opts = options.service_with_protected(protected_originals);
+    service_opts.receipts = receipts;
     let result = grainy_service::export::export_records(
         records,
         &folder,
-        &options.service_with_protected(protected_originals),
+        &service_opts,
         Some(cancel),
         Some(&report),
         &exporter,
@@ -809,7 +864,7 @@ pub fn run_records_with_protected(
     let list = |key: &str| result[key].as_array().cloned().unwrap_or_default();
     Ok(Outcome {
         outputs: list("outputs"),
-        failures: list("failures").iter().filter_map(|f| f.as_str().map(str::to_owned)).collect(),
+        failures: list("failures").iter().filter_map(|f| f.as_str().map(localize_failure_line)).collect(),
         skipped: result["skipped"].as_u64().unwrap_or(0) as usize,
     })
 }
@@ -823,10 +878,25 @@ pub fn run_batches_with_protected(
     cancel: &AtomicBool,
     enabled: bool,
 ) -> Result<Outcome, String> {
+    run_batches_with_safety(records, option_batches, protected_originals, None, progress, cancel, enabled)
+}
+
+/// Like [`run_batches_with_protected`], attaching a shared [`ReceiptStore`] across all batches.
+pub fn run_batches_with_safety(
+    records: &[Value],
+    option_batches: &[ExportOptions],
+    protected_originals: HashSet<String>,
+    receipts: Option<Arc<dyn ReceiptStore>>,
+    progress: &(dyn Fn(usize, usize) + Sync),
+    cancel: &AtomicBool,
+    enabled: bool,
+) -> Result<Outcome, String> {
     let mut batches = Vec::with_capacity(option_batches.len());
     for opts in option_batches {
         let folder = target_folder_of(opts)?;
-        batches.push((folder, opts.service_with_protected(protected_originals.clone())));
+        let mut service_opts = opts.service_with_protected(protected_originals.clone());
+        service_opts.receipts = receipts.clone();
+        batches.push((folder, service_opts));
     }
     let total = records.len() * batches.len();
     let workers = grainy_library::quick_export::rs_export_concurrency_here(records).map_err(|e| e.to_string())?;
@@ -845,7 +915,7 @@ pub fn run_batches_with_protected(
     let list = |key: &str| result[key].as_array().cloned().unwrap_or_default();
     Ok(Outcome {
         outputs: list("outputs"),
-        failures: list("failures").iter().filter_map(|f| f.as_str().map(str::to_owned)).collect(),
+        failures: list("failures").iter().filter_map(|f| f.as_str().map(localize_failure_line)).collect(),
         skipped: result["skipped"].as_u64().unwrap_or(0) as usize,
     })
 }
