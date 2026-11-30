@@ -291,8 +291,13 @@ impl Renderer for Worker {
         self.shared.preview_ready.notify_one();
     }
 
-    fn hint_actual(&mut self, hint: Option<crate::render::ActualHint>) {
+    fn hint_actual(&mut self, hint: Option<crate::render::ActualHint>, allow_start: bool) {
         let mut queues = lock(&self.shared.queues);
+        // Mouse zoom is recognized on release. A completed tile costs no work to hold
+        // through the press. An unfinished tile yields to any pointer action.
+        let hint = hint.filter(|&h| {
+            allow_start || queues.idle_tile.as_ref().is_some_and(|p| p.hint == h && lock(&p.ready).is_some())
+        });
         if queues.idle_tile.as_ref().map(|p| p.hint) == hint {
             return;
         }
@@ -349,12 +354,12 @@ impl Renderer for Worker {
     }
 
     fn set_monitor(&mut self, profile: Option<grainy_cms::Profile>) {
-        self.hint_actual(None);
+        self.hint_actual(None, false);
         *lock(&self.shared.monitor) = profile;
     }
 
     fn set_soft_proof(&mut self, proof: crate::render::SoftProof) {
-        self.hint_actual(None);
+        self.hint_actual(None, false);
         *lock(&self.shared.soft_proof) = proof;
         if let Some(job) = self.last_preview.clone() {
             self.preview(job);
@@ -362,7 +367,7 @@ impl Renderer for Worker {
     }
 
     fn set_hdr_view(&mut self, view: crate::hdr::View) {
-        self.hint_actual(None);
+        self.hint_actual(None, false);
         *lock(&self.shared.hdr_view) = view;
     }
 
@@ -392,7 +397,7 @@ impl Renderer for Worker {
     }
 
     fn set_gpu_enabled(&mut self, enabled: bool) {
-        self.hint_actual(None);
+        self.hint_actual(None, false);
         if let Some(control) = &self.shared.gpu {
             control.set_enabled(enabled);
             if let Some(job) = self.last_preview.clone() {
@@ -434,14 +439,20 @@ mod idle_tile_tests {
     }
 
     fn hint() -> ActualHint {
-        ActualHint { fit_id: 5, roi: [0.3, 0.3, 0.7, 0.7], viewport: [1000., 700., 1.], clipping: [false, false] }
+        ActualHint {
+            fit_id: 5,
+            window: None,
+            roi: [0.3, 0.3, 0.7, 0.7],
+            viewport: [1000., 700., 1.],
+            clipping: [false, false],
+        }
     }
 
     #[test]
     fn only_the_next_matching_foreground_request_can_join_a_preparation() {
         let mut worker = Worker::new();
         worker.last_preview = Some(fit());
-        worker.hint_actual(Some(hint()));
+        worker.hint_actual(Some(hint()), true);
         let plan = lock(&worker.shared.queues).idle_tile.clone().unwrap();
         let job = PreviewJob { resolution: Resolution::Full, id: 6, ..fit() };
         assert!(plan.matches(&job, Some(hint().roi)));
@@ -465,26 +476,47 @@ mod idle_tile_tests {
             assert!(!plan.matches(&changed, Some(hint().roi)));
         }
         assert!(!plan.matches(&job, Some([0., 0., 0.4, 0.4])));
-        worker.hint_actual(None);
+        worker.hint_actual(None, false);
         assert!(!plan.matches(&job, Some(hint().roi)));
+    }
+
+    #[test]
+    fn pointer_press_preserves_only_a_finished_matching_tile() {
+        let mut worker = Worker::new();
+        worker.last_preview = Some(fit());
+        worker.hint_actual(Some(hint()), true);
+        let first = lock(&worker.shared.queues).idle_tile.clone().unwrap();
+        worker.hint_actual(Some(hint()), false);
+        assert!(first.work.cancelled());
+
+        worker.hint_actual(Some(hint()), true);
+        let ready = lock(&worker.shared.queues).idle_tile.clone().unwrap();
+        *lock(&ready.ready) =
+            Some(WarmTile { source: std::sync::Weak::new(), token: 1, cache: grainy_engine::gpu::GpuCache::default() });
+        worker.hint_actual(Some(hint()), false);
+        assert!(!ready.work.cancelled());
+        worker.hint_actual(Some(ActualHint { clipping: [true, true], ..hint() }), false);
+        assert!(ready.work.cancelled());
+        assert!(lock(&worker.shared.queues).idle_tile.is_none());
     }
 
     #[test]
     fn repeated_views_arm_once_and_display_changes_cancel_in_flight_work() {
         let mut worker = Worker::new();
         worker.last_preview = Some(fit());
-        for change in 0..7 {
-            worker.hint_actual(Some(hint()));
+        for change in 0..8 {
+            worker.hint_actual(Some(hint()), true);
             let plan = lock(&worker.shared.queues).idle_tile.clone().unwrap();
-            worker.hint_actual(Some(hint()));
+            worker.hint_actual(Some(hint()), true);
             assert!(Arc::ptr_eq(&plan, lock(&worker.shared.queues).idle_tile.as_ref().unwrap()));
             match change {
-                0 => worker.hint_actual(Some(ActualHint { viewport: [999., 700., 1.], ..hint() })),
-                1 => worker.hint_actual(Some(ActualHint { viewport: [1000., 700., 2.], ..hint() })),
-                2 => worker.hint_actual(Some(ActualHint { clipping: [true, false], ..hint() })),
+                0 => worker.hint_actual(Some(ActualHint { viewport: [999., 700., 1.], ..hint() }), true),
+                1 => worker.hint_actual(Some(ActualHint { viewport: [1000., 700., 2.], ..hint() }), true),
+                2 => worker.hint_actual(Some(ActualHint { clipping: [true, false], ..hint() }), true),
                 3 => worker.set_monitor(None),
                 4 => worker.set_soft_proof(Default::default()),
                 5 => worker.set_hdr_view(Default::default()),
+                6 => worker.hint_actual(Some(ActualHint { window: Some(123), ..hint() }), true),
                 _ => worker.set_gpu_enabled(false),
             }
             assert!(plan.work.cancelled());
@@ -828,7 +860,7 @@ impl PreviewState {
         let slot = self.zoom_source.as_ref().filter(|s| s.path == job.path && s.key == key)?;
         let photo = slot.decoded.get()?.as_ref()?.pixels_for_preview().clone();
         let Photo::Linear(image) = photo.as_ref() else { return None };
-        let gpu = self.gpu.as_ref()?.idle_device()?;
+        let gpu = self.gpu.as_ref()?.idle_device(plan.hint.window)?;
         if plan.work.cancelled() {
             return None;
         }

@@ -534,8 +534,21 @@ API int32_t grainy_hdr_test_readback(uint16_t* samples) noexcept {
     }
 }
 
-API bool grainy_idle_tile_budget(unsigned, unsigned) {
+API uint64_t grainy_idle_window_number(intptr_t view) {
+    NSView *owner = (__bridge NSView *)(reinterpret_cast<void *>(view));
+    NSInteger number = owner.window.windowNumber;
+    return number > 0 ? static_cast<uint64_t>(number) : 0;
+}
+
+API bool grainy_idle_tile_budget(unsigned, unsigned, uint64_t window) {
     @autoreleasepool {
+        if (window) {
+            if (!NSRunningApplication.currentApplication.active) return false;
+            NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+                kCGWindowListOptionIncludingWindow, static_cast<CGWindowID>(window)));
+            NSDictionary *info = windows.firstObject;
+            if (![info[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]) return false;
+        }
         CFTypeRef sources = IOPSCopyPowerSourcesInfo();
         if (!sources) return false;
         CFStringRef source = IOPSGetProvidingPowerSourceType(sources);

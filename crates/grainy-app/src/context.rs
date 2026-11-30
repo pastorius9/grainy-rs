@@ -213,6 +213,8 @@ pub struct AppContext {
     /// The fitted photo's long side on screen in device pixels, rounded up (`None` when not fitted): the size the
     /// fit preview is developed at (`Renderer::set_view_size`).
     pub(crate) view_need: Option<usize>,
+    /// Window-system identity for the delayed activity check. Headless views have no native window.
+    pub(crate) actual_window: Option<u64>,
     /// Centre viewport predicted at Fit, plus canvas size and physical display scale.
     pub(crate) actual_hint: Option<([f32; 4], [f32; 3])>,
     /// Visible normalized `[u0, v0, u1, v1]` ROI for true 1:1 GPU tile rendering when zoomed in.
@@ -309,6 +311,7 @@ impl AppContext {
             scroll_to_current: false,
             photo_rect: None,
             view_need: None,
+            actual_window: None,
             actual_hint: None,
             tile_need: None,
             debug_overlay: false,
@@ -1127,15 +1130,16 @@ impl AppContext {
                 && self.jobs.jobs_idle()
                 && !self.doc.listing_pending()
                 && self.wanted.is_some_and(|w| w.preset_hover == 0 && w.crop == grainy_engine::Crop::Cropped)
-                && self.egui.input(|i| i.focused && i.viewport().minimized != Some(true) && !i.pointer.any_down()))
+                && self.egui.input(|i| i.focused && i.viewport().minimized != Some(true)))
             .then_some(crate::render::ActualHint {
                 fit_id: frame.id,
+                window: self.actual_window,
                 roi,
                 viewport,
                 clipping: [self.clip_shadows, self.clip_highlights],
             })
         });
-        self.renderer.hint_actual(hint);
+        self.renderer.hint_actual(hint, self.egui.input(|i| !i.pointer.any_down()));
     }
 
     pub(crate) fn request_preview(&mut self) {

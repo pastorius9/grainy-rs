@@ -275,7 +275,7 @@ pub trait Renderer {
     /// Normalized `[u0, v0, u1, v1]` viewport region for true 1:1 tile rendering when zoomed in (`None`: full frame).
     fn set_tile_roi(&mut self, _roi: Option<[f32; 4]>) {}
     /// Current settled Fit request and the viewport a centred actual-size zoom would use.
-    fn hint_actual(&mut self, _hint: Option<ActualHint>) {}
+    fn hint_actual(&mut self, _hint: Option<ActualHint>, _allow_start: bool) {}
     /// Asks the second preview lane for a picture; replaces a waiting request of the same slot.
     fn side(&mut self, _job: SideJob) {}
     /// The second lane's answers that are ready.
@@ -414,6 +414,7 @@ impl Renderer for TestCard {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActualHint {
     pub fit_id: u64,
+    pub window: Option<u64>,
     pub roi: [f32; 4],
     pub viewport: [f32; 3],
     pub clipping: [bool; 2],

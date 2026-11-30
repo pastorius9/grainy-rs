@@ -336,19 +336,24 @@ pub fn system_place(ctx: &eframe::egui::Context) -> Option<([f64; 4], Option<[f6
 /// a different monitor asks for its profile (`DisplayTarget.bind` / `screenChanged` -> `schedule`). Without a
 /// native window (tests, other systems) the screen keeps its name (empty: the system default).
 pub fn watch_window(cx: &mut AppContext, frame: &eframe::Frame) {
+    cx.actual_window.get_or_insert(0);
     let place = window_place(&cx.egui);
     if !cx.state::<ScreenWatch>().due(place, Instant::now()) {
         return;
     }
     let screen = match native_window(frame) {
         Some(Native::Windows(handle)) => {
+            cx.actual_window = Some(handle as u64);
             #[cfg(windows)]
             crate::native_hdr::bind(cx, handle);
             grainy_platform::monitor::screen_of_window(handle).unwrap_or_default()
         }
         Some(Native::Mac(_handle)) => {
             #[cfg(target_os = "macos")]
-            crate::native_hdr::bind(cx, _handle);
+            {
+                crate::native_hdr::bind(cx, _handle);
+                cx.actual_window = Some(crate::gpu_worker::idle_window_number(_handle));
+            }
             match system_place(&cx.egui) {
                 Some((window, monitor)) => {
                     grainy_platform::monitor::mac_screen_of_window(window, monitor).unwrap_or_default()
