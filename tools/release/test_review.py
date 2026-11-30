@@ -48,15 +48,53 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn('GrainyRS-${{ steps.version.outputs.version }}-windows-x64-unsigned', workflow)
 
     def test_release_notes_append_signing_policy_once(self):
-        body = publish_release.append_signing_policy('## Grainy RS 0.5.4\n\nFixes.', 'pastorius9/grainy-rs')
-        self.assertIn('### Code signing policy', body)
+        signed = publish_release.append_signing_policy('## Grainy RS 0.6.0\n\nFixes.', 'pastorius9/grainy-rs', signed=True)
+        self.assertIn('### Code signing policy', signed)
         self.assertIn(
             'Free code signing provided by [SignPath.io](https://about.signpath.io), '
             'certificate by [SignPath Foundation](https://signpath.org)',
-            body,
+            signed,
         )
-        self.assertIn('https://github.com/pastorius9/grainy-rs/blob/main/CODE_SIGNING_POLICY.md', body)
-        self.assertEqual(publish_release.append_signing_policy(body, 'pastorius9/grainy-rs'), body)
+        self.assertNotIn('not signed', signed.lower())
+        self.assertIn('https://github.com/pastorius9/grainy-rs/blob/main/CODE_SIGNING_POLICY.md', signed)
+        self.assertEqual(publish_release.append_signing_policy(signed, 'pastorius9/grainy-rs', signed=True), signed)
+
+        unsigned = publish_release.append_signing_policy(
+            '## Grainy RS 0.6.0\n\nFixes.', 'pastorius9/grainy-rs', signed=False
+        )
+        self.assertIn('### Code signing policy', unsigned)
+        self.assertIn(
+            'Free code signing provided by [SignPath.io](https://about.signpath.io), '
+            'certificate by [SignPath Foundation](https://signpath.org)',
+            unsigned,
+        )
+        self.assertIn('**Status:** This release is not signed.', unsigned)
+        self.assertIn('https://github.com/pastorius9/grainy-rs/blob/main/CODE_SIGNING_POLICY.md', unsigned)
+        self.assertEqual(
+            publish_release.append_signing_policy(unsigned, 'pastorius9/grainy-rs', signed=False), unsigned
+        )
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            note = root / '0.6.0.md'
+            note.write_text('## Grainy RS 0.6.0\n\nNotes.\n', encoding='utf-8')
+            (root / 'u').mkdir()
+            (root / 's').mkdir()
+            args_unsigned = publish_release.release_notes_args(note, 'pastorius9/grainy-rs', False, root / 'u')
+            self.assertEqual(args_unsigned[0], '--notes-file')
+            self.assertIn('**Status:** This release is not signed.', Path(args_unsigned[1]).read_text(encoding='utf-8'))
+
+            args_signed = publish_release.release_notes_args(note, 'pastorius9/grainy-rs', True, root / 's')
+            self.assertEqual(args_signed[0], '--notes-file')
+            signed_text = Path(args_signed[1]).read_text(encoding='utf-8')
+            self.assertIn('SignPath Foundation', signed_text)
+            self.assertNotIn('not signed', signed_text.lower())
+
+            missing = root / 'missing.md'
+            gen_unsigned = publish_release.release_notes_args(missing, 'pastorius9/grainy-rs', False, root / 'g')
+            self.assertEqual(gen_unsigned[:2], ['--generate-notes', '--notes'])
+            self.assertIn('**Status:** This release is not signed.', gen_unsigned[2])
+            self.assertIn('CODE_SIGNING_POLICY.md', gen_unsigned[2])
 
     def test_binary_path_check_handles_foreign_slashes_case_and_utf16(self):
         with TemporaryDirectory() as tmp:
