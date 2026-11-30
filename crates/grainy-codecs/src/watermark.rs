@@ -567,22 +567,6 @@ fn apply_image_watermark(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reject_oversized_watermark_before_reading_pixel_data() {
-        let mut header = Vec::new();
-        {
-            let encoder = png::Encoder::new(&mut header, 8001, 8000);
-            let _writer = encoder.write_header().unwrap();
-        }
-        let error = decode_watermark_png(&header).err().expect("oversized header accepted");
-        assert!(error.to_string().contains("watermark PNG has invalid dimensions"), "{error}");
-    }
-}
-
 /// Apply a configured text or PNG-with-alpha watermark to `image` in its exact output colour space.
 pub fn apply_watermark(
     image: &mut Image,
@@ -600,5 +584,21 @@ pub fn apply_watermark(
         WatermarkKind::None => Ok(()),
         WatermarkKind::Text => apply_text_watermark(image, wm, target_profile, hdr, cms),
         WatermarkKind::Image => apply_image_watermark(image, wm, target_profile, hdr, cms),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_oversized_watermark_before_reading_pixel_data() {
+        let mut header = Vec::new();
+        {
+            let encoder = png::Encoder::new(&mut header, 8001, 8000);
+            let _writer = encoder.write_header().unwrap();
+        }
+        let error = decode_watermark_png(&header).err().expect("oversized header accepted");
+        assert!(error.to_string().contains("watermark PNG has invalid dimensions"), "{error}");
     }
 }
