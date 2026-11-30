@@ -470,6 +470,15 @@ fn resize_premul_rgba(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -
     out
 }
 
+fn decode_watermark_png(bytes: &[u8]) -> Result<crate::DecodedBitmap> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    let info = decoder.read_header_info().map_err(codec)?;
+    if u64::from(info.width) * u64::from(info.height) > MAX_WATERMARK_PIXELS as u64 {
+        return Err(invalid("watermark PNG has invalid dimensions"));
+    }
+    crate::raster::decode_png(bytes)
+}
+
 fn apply_image_watermark(
     image: &mut Image,
     wm: &Watermark,
@@ -490,11 +499,8 @@ fn apply_image_watermark(
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(invalid("watermark image must be a valid PNG file"));
     }
-    let decoded = crate::raster::decode_png(&bytes)?;
+    let decoded = decode_watermark_png(&bytes)?;
     let (sh, sw, sc) = decoded.samples.dim();
-    if sh == 0 || sw == 0 || sw.saturating_mul(sh) > MAX_WATERMARK_PIXELS {
-        return Err(invalid("watermark PNG has invalid dimensions"));
-    }
     let inv_div = 1.0 / decoded.divisor.max(1.0);
     let has_alpha = matches!(sc, 2 | 4);
     let mut alpha = vec![1.0_f32; sh * sw];
@@ -557,6 +563,22 @@ fn apply_image_watermark(
         let p = (y * dw + x) * 4;
         std::array::from_fn(|i| resized[p + i] * opacity)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_oversized_watermark_before_reading_pixel_data() {
+        let mut header = Vec::new();
+        {
+            let encoder = png::Encoder::new(&mut header, 8001, 8000);
+            let _writer = encoder.write_header().unwrap();
+        }
+        let error = decode_watermark_png(&header).err().expect("oversized header accepted");
+        assert!(error.to_string().contains("watermark PNG has invalid dimensions"), "{error}");
+    }
 }
 
 /// Apply a configured text or PNG-with-alpha watermark to `image` in its exact output colour space.
