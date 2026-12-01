@@ -56,6 +56,7 @@ pub enum Error {
 
 /// Port of `engine.develop`'s worker-owned host cache and `native_gpu` resident slots.
 pub struct GpuCache {
+    tile_only: bool,
     cpu: DevelopmentCache,
     bound_token: Option<u64>,
     resident: Option<(String, Resident)>,
@@ -78,6 +79,7 @@ impl GpuCache {
     pub fn new(cpu: DevelopmentCache) -> Self {
         Self {
             cpu,
+            tile_only: false,
             bound_token: None,
             resident: None,
             raw_gpu: None,
@@ -86,6 +88,61 @@ impl GpuCache {
             gpu_masks: HashMap::new(),
             mask_uploads: 0,
             fallback: None,
+        }
+    }
+
+    /// Warm the same resident stages as a foreground zoom. Only simple linear originals
+    /// are eligible. The guard at the full-frame boundary also covers shader fallback.
+    pub fn prepare_tile(
+        image: &Image,
+        settings: &Map<String, Value>,
+        options: &Options<'_>,
+        gpu: &Gpu,
+        token: u64,
+        tile: TileRequest,
+    ) -> Option<Self> {
+        let s = working_settings(settings);
+        let defaults = grainy_core::defaults();
+        if !matches!(options.output, Output::Working | Output::Named("sRGB"))
+            || GEOMETRY_KEYS.iter().any(|key| s.value(key) != defaults.value(key))
+            || [
+                "negative",
+                "hdr",
+                "grain",
+                "masks",
+                "noise_luma",
+                "ai_denoise",
+                "dehaze",
+                "clarity",
+                "shadows",
+                "highlights",
+                "film_look",
+                "texture",
+            ]
+            .iter()
+            .any(|key| s.bool(key))
+            || s.str("working_space") != "sRGB"
+            || s.f64("sharpen_radius") > 3.
+            || s.f64("noise_color") > 50.
+        {
+            return None;
+        }
+        let (h, w, _) = image.dim();
+        let padded = |n: usize, lo: f32, hi: f32| {
+            ((hi * n as f32).ceil() as usize)
+                .saturating_sub((lo * n as f32).floor() as usize)
+                .saturating_add(tile.halo.saturating_mul(2))
+        };
+        if padded(w, tile.roi[0], tile.roi[2]).saturating_mul(padded(h, tile.roi[1], tile.roi[3])) > 2_500_000 {
+            return None;
+        }
+        let mut cache = Self { tile_only: true, ..Self::default() };
+        match develop_gpu_resident(image, settings, options, gpu, &mut cache, token, Some(tile)).ok()? {
+            GpuOutput::Resident { tile_uv: Some(_), .. } => {
+                cache.tile_only = false;
+                Some(cache)
+            }
+            _ => None,
         }
     }
 
@@ -432,7 +489,9 @@ pub fn develop_gpu_resident<'a>(
             let ph = py1 - py0;
             let tile_key = format!("tile|{token}|{version}|{geometry_key}|{px0},{py0},{pw},{ph}");
             if cache.resident.as_ref().is_none_or(|(key, _)| *key != tile_key) {
+                let extract = grainy_core::timing::Span::new("preview.tile_extract");
                 let sub = frame.slice(ndarray::s![py0..py1, px0..px1, ..]).to_owned();
+                drop(extract);
                 let uploads = cache.resident.as_ref().map_or(0, |(_, r)| r.runs().uploads);
                 let resident = Resident::from_tile(gpu, sub, uploads)?;
                 cache.resident = Some((tile_key, resident));
@@ -489,7 +548,9 @@ pub fn develop_gpu_resident<'a>(
             };
             let resident =
                 &mut cache.resident.as_mut().ok_or_else(|| grainy_gpu::Error::Device("missing resident".into()))?.1;
+            let submit = grainy_core::timing::Span::new("preview.tile_develop_submit");
             let result = gpu.develop_resident_tile(resident, &s, scale, !active_gpu_masks, Some(tile_ctx), base_ref)?;
+            drop(submit);
             if result.fallback.is_none() {
                 cache.fallback = None;
                 let mut gpu_frame =
@@ -553,6 +614,9 @@ pub fn develop_gpu_resident<'a>(
         }
     }
 
+    if cache.tile_only {
+        return Err(grainy_gpu::Error::Input("viewport requires a whole-frame develop".into()).into());
+    }
     let resident_key = format!("{token}|{version}|{:?}|{geometry_key}", frame.dim());
     if cache.resident.as_ref().is_none_or(|(key, _)| *key != resident_key) {
         match &mut cache.resident {

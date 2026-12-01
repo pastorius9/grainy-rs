@@ -12,6 +12,8 @@
 //!
 //! Every test works on temporary folders and the generated photos of the golden; no library of the owner is opened.
 
+#[path = "common/batch_feedback.rs"]
+mod batch_feedback;
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -354,6 +356,7 @@ fn run_session(name: &str) {
         }
         let expected = steps.next().expect("one record per step");
         assert_eq!(&expected["step"], step);
+        let photos_before = batch_feedback::Before::capture(&cx);
         cx.set_status("");
         let before = cx.state::<WorkflowState>().errors.len();
         let at = format!("{name} {step}");
@@ -365,7 +368,11 @@ fn run_session(name: &str) {
             && boxes.iter().zip(&wanted).all(|(b, w)| b == w || (w == "<load error>" && b.contains("Error")));
         assert!(same, "{at}: the message boxes {boxes:?} against the oracle's {wanted:?}");
         if let Some(message) = expected["messages"].as_array().and_then(|m| m.last()).and_then(Value::as_str) {
-            assert_eq!(cx.status(), message, "{at}: the status line");
+            assert_eq!(
+                cx.status(),
+                photos_before.rs_batch_feedback(&cx, a[0].as_str().unwrap(), message),
+                "{at}: the status line"
+            );
         }
     }
     println!("{name}: largest numeric difference {:e}", LARGEST.lock().map(|l| *l).unwrap_or(0.0));

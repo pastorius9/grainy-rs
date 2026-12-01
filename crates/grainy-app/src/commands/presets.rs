@@ -12,12 +12,12 @@
 //! second connection ([`Store`]); the functions below the commands take a [`Store`] so tests run them without a
 //! window.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use grainy_catalog::Catalog;
 use grainy_core::{defaults, normalized, Settings};
-use grainy_service::edits::{preset_settings, Fitting};
+use grainy_service::edits::{preset_includes, preset_settings, Fitting, PRESET_LOCALS};
 use grainy_service::LensMismatch;
 use serde_json::{json, Map, Value};
 
@@ -28,7 +28,7 @@ use crate::document::Document;
 use crate::text::tr;
 
 pub const COMMANDS: &[Command] = &[
-    Command { id: "presets.save", label: "현재 보정을 프리셋으로 저장", enabled: photo_open, run: save },
+    Command { id: "presets.save", label: "현재 보정을 프리셋으로 저장", enabled: can_save, run: save },
     Command { id: "presets.import", label: "프리셋 파일 가져오기", enabled: idle, run: import },
     Command { id: "presets.export", label: "프리셋 파일 내보내기", enabled: always, run: export },
     Command { id: "presets.delete", label: "사용자 프리셋 삭제", enabled: idle, run: delete },
@@ -50,6 +50,10 @@ fn truthy(value: &Value) -> bool {
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
     }
+}
+
+fn can_save(cx: &AppContext) -> bool {
+    photo_open(cx) && idle(cx)
 }
 
 fn idle(cx: &AppContext) -> bool {
@@ -184,6 +188,41 @@ impl Store {
         }
     }
 
+    /// Check the row and write in the same transaction. A collision returns the
+    /// current row for the replacement dialog, including if a second writer changed it.
+    fn save_checked(
+        &mut self,
+        name: &str,
+        settings: &Settings,
+        expected: Option<&Value>,
+    ) -> Result<Option<Value>, String> {
+        match self {
+            Self::Catalog(catalog) => catalog
+                .immediate(|| {
+                    let presets = catalog.presets()?;
+                    if expected.is_some() && presets.get(name).is_none() {
+                        return Err(grainy_catalog::Error::Invalid(tr("교체할 프리셋이 삭제되었습니다.")));
+                    }
+                    if let Some(previous) = presets.get(name).filter(|v| Some(*v) != expected) {
+                        return Ok(Some(previous.clone()));
+                    }
+                    catalog.save_preset(name, settings)?;
+                    Ok(None)
+                })
+                .map_err(text),
+            Self::Memory(list) => {
+                if expected.is_some() && !list.iter().any(|(n, _)| n == name) {
+                    return Err(tr("교체할 프리셋이 삭제되었습니다."));
+                }
+                if let Some((_, previous)) = list.iter().find(|(n, v)| n == name && Some(v) != expected) {
+                    return Ok(Some(previous.clone()));
+                }
+                self.save(name, settings)?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Port of `Catalog.delete_preset`.
     pub fn delete(&mut self, name: &str) -> Result<(), String> {
         match self {
@@ -308,10 +347,12 @@ pub struct Review {
 /// What importing a file did.
 #[derive(Clone, Debug)]
 pub enum Outcome {
-    /// A Grainy preset was added (or replaced) under this name.
+    /// A Grainy preset was added under this name.
     Saved(String),
     /// An Adobe preset to review before it is added.
     Review(Review),
+    /// A native import collided with a saved preset. Wait for the explicit replacement.
+    Replace { name: String, settings: Settings, previous: Value },
 }
 
 /// The test develop of `import_preset`: `develop(np.full((32, 32, 3), .2), normalized(preset))`.
@@ -388,7 +429,9 @@ pub fn import_file(store: &mut Store, path: &Path) -> Result<Outcome, String> {
     // Exercise the processing pipeline before accepting a foreign preset.
     let settings = normalized(&settings);
     test_develop(&settings)?;
-    store.save(&name, &settings)?;
+    if let Some(previous) = store.save_checked(&name, &settings, None)? {
+        return Ok(Outcome::Replace { name, settings, previous });
+    }
     Ok(Outcome::Saved(name))
 }
 
@@ -434,6 +477,13 @@ struct AppliedPreset {
     base: Settings,
     target: Settings,
     amount: f64,
+    native_items: Option<[bool; 2]>,
+    peers: HashMap<u64, SyncedPhoto>,
+}
+
+struct SyncedPhoto {
+    base: Settings,
+    last: Settings,
 }
 
 /// Preset amount is relative to the settings immediately before application.
@@ -507,7 +557,8 @@ pub fn at_amount(base: &Settings, target: &Settings, percent: f64) -> Settings {
                 | "lensfun"
                 | "dcp_profile"
                 | "masks"
-                | "healing"
+                | "retouch"
+                | "panels_off"
                 | "guides"
         ) {
             continue;
@@ -579,8 +630,102 @@ pub(crate) fn change_amount(cx: &mut AppContext, amount: f64, finish: bool) {
         cx.state::<PresetState>().applied.as_mut().unwrap().version = owner;
     }
     if finish {
-        cx.doc.edit_mut().commit("프리셋");
+        let changed = cx.doc.edit_mut().commit("프리셋");
+        sync_native_amount(cx, changed);
     }
+}
+
+/// Auto Sync normally sends a delta from the open photo. For native presets, remember
+/// each receiving photo's starting settings so changing the amount can reverse that delta.
+fn sync_native_amount(cx: &mut AppContext, open_changed: bool) {
+    if !cx.state::<super::sync::SyncState>().auto {
+        return;
+    }
+    let Some(mut applied) = cx.state::<PresetState>().applied.take() else { return };
+    if let Some(included) = applied.native_items {
+        if let Err(message) = sync_native_targets(cx, &mut applied, included, open_changed) {
+            preset_review::show_error(cx, &message);
+        }
+    }
+    cx.state::<PresetState>().applied = Some(applied);
+}
+
+fn sync_native_targets(
+    cx: &mut AppContext,
+    applied: &mut AppliedPreset,
+    included: [bool; 2],
+    open_changed: bool,
+) -> Result<(), String> {
+    // Store the open edit once. The per-photo writes below handle its Auto Sync.
+    cx.doc.flush()?;
+    cx.state::<super::sync::SyncState>().syncing = true;
+    super::sync::after_flush(cx);
+    cx.state::<super::sync::SyncState>().syncing = false;
+
+    let open = cx.doc.current_id();
+    let keys = cx.state::<super::sync::SyncState>().copy_keys.clone();
+    let original = crate::state::Commit {
+        label: String::new(),
+        whole_reset: false,
+        slider_reset: None,
+        previous: applied.base.clone(),
+        settings: applied.target.clone(),
+    };
+    let (mut changes, mut panels) = super::sync::auto_changes(&original, &keys);
+    // An included item owns its switch even if the source already had the same list.
+    for ((key, panel), include) in PRESET_LOCALS.into_iter().zip(included) {
+        if include && keys.contains(key) {
+            changes.insert(key.into(), applied.target.value(key).clone());
+            if !panels.contains(&panel) {
+                panels.push(panel);
+            }
+        }
+    }
+    if changes.is_empty() && panels.is_empty() && applied.peers.is_empty() {
+        return Ok(());
+    }
+    let mut targets = Vec::new();
+    let mut values = Vec::new();
+    for i in cx.doc.selected_indices() {
+        let id = cx.doc.photos()[i].id;
+        if id == open || (applied.amount == 0.0 && !applied.peers.contains_key(&id)) {
+            continue;
+        }
+        let own = cx.doc.stored_settings_of(id)?;
+        let peer = applied.peers.entry(id).or_insert_with(|| SyncedPhoto { base: own.clone(), last: own.clone() });
+        // An independent edit on the receiving photo supersedes this amount control.
+        if !crate::state::settings_eq(&own, &peer.last) {
+            continue;
+        }
+        let value = if applied.amount == 0.0 {
+            peer.base.clone()
+        } else {
+            let mut full = peer.base.clone();
+            full.0.extend(changes.clone());
+            let scaled = at_amount(&peer.base, &full, applied.amount);
+            let patch = scaled
+                .0
+                .into_iter()
+                .filter(|(key, value)| changes.contains_key(key) || peer.base.value(key) != value)
+                .collect();
+            super::sync::auto_target(cx, id, &patch, &panels, &applied.target, &own)?
+        };
+        targets.push(id);
+        values.push(value);
+    }
+    let mut changed = cx.doc.edit_photos_batch_own(&targets, &values, "Auto Sync")?;
+    // Remember what storage returns, so a value it adjusts never looks like an independent edit.
+    for (id, value) in targets.into_iter().zip(values) {
+        let last = cx.doc.stored_settings_of(id).unwrap_or_else(|_| normalized(&value.0));
+        applied.peers.get_mut(&id).unwrap().last = last;
+    }
+    if !changed.is_empty() {
+        if open_changed {
+            changed.push(open);
+        }
+        super::edit::batch_status(cx, "Auto Sync", &changed);
+    }
+    Ok(())
 }
 
 /// Runs `work` on a second connection to the library's presets; `done` follows on the window's thread, after the
@@ -593,6 +738,7 @@ fn store_job<T: Send + 'static>(
     let folder = cx.doc.library_folder();
     let memory = cx.state::<PresetState>().user.clone();
     let owner = folder.clone();
+    let generation = cx.document_generation;
     cx.state::<PresetState>().loaded_for = Some(folder.clone());
     cx.jobs.spawn(
         "preset",
@@ -604,10 +750,16 @@ fn store_job<T: Send + 'static>(
         },
         move |cx: &mut AppContext, result| match result {
             Ok((value, list)) => {
-                if cx.doc.library_folder() == owner {
-                    cx.state::<PresetState>().user = list;
+                if cx.document_generation == generation && cx.doc.library_folder() == owner {
+                    let state = cx.state::<PresetState>();
+                    if state.user != list {
+                        state.hover = None;
+                        state.hover_settings = None;
+                        state.hover_revision += 1;
+                    }
+                    state.user = list;
+                    done(cx, value);
                 }
-                done(cx, value);
             }
             Err(message) => {
                 preset_review::show_error(cx, &message);
@@ -638,28 +790,40 @@ pub fn apply(cx: &mut AppContext, name: &str) {
     let Some(photo) = cx.doc.current() else { return };
     let (id, path) = (photo.id, photo.path.clone());
     let Some(preset) = preset(&cx.state::<PresetState>().user, name).cloned() else { return };
-    let edit = cx.doc.edit_mut();
-    edit.commit("보정 변경");
+    cx.doc.edit_mut().commit("보정 변경");
+    cx.flush();
+    let edit = cx.doc.edit();
     let (settings, version) = (edit.settings().clone(), edit.version());
     let generation = cx.document_generation;
-    let folder = cx.doc.library_folder();
+    let info = cx.doc.photo_info(id);
     cx.jobs.spawn(
         "preset",
         tr("프리셋"),
         move |_| {
-            let info = photo_info(folder.as_deref(), id, &path);
-            applied(&preset, &settings, &path, &info).map(|target| (settings, target))
+            applied(&preset, &settings, &path, &info).map(|target| {
+                let native_items =
+                    preset.get(KEY).is_none().then(|| PRESET_LOCALS.map(|(key, _)| preset_includes(&preset, key)));
+                (settings, target, native_items)
+            })
         },
         move |cx: &mut AppContext, result| {
             if cx.document_generation != generation || cx.doc.current_id() != id || cx.doc.edit().version() != version {
                 return;
             }
             match result {
-                Ok((base, target)) => {
+                Ok((base, target, native_items)) => {
+                    let changed = !crate::state::settings_eq(&base, &target);
                     cx.doc.edit_mut().replace(target.clone(), "보정 변경");
                     let owner = self::version(cx);
-                    cx.state::<PresetState>().applied =
-                        Some(AppliedPreset { version: owner, base, target, amount: 100.0 });
+                    cx.state::<PresetState>().applied = Some(AppliedPreset {
+                        version: owner,
+                        base,
+                        target,
+                        amount: 100.0,
+                        native_items,
+                        peers: HashMap::new(),
+                    });
+                    sync_native_amount(cx, changed);
                     cx.before = false;
                 }
                 Err(message) => preset_review::show_error(cx, &message),
@@ -675,7 +839,14 @@ pub fn film(cx: &mut AppContext, id: &str) {
         cx.change_film(id);
         let target = cx.settings().clone();
         let owner = version(cx);
-        cx.state::<PresetState>().applied = Some(AppliedPreset { version: owner, base, target, amount: 100. });
+        cx.state::<PresetState>().applied = Some(AppliedPreset {
+            version: owner,
+            base,
+            target,
+            amount: 100.,
+            native_items: None,
+            peers: HashMap::new(),
+        });
     }
 }
 
@@ -687,19 +858,49 @@ fn save(cx: &mut AppContext, _: &Invocation) {
     cx.open_dialog(Box::new(NamePrompt::new()));
 }
 
-/// Port of `save_preset` after the name box: the live settings under `name.strip()`; the other-presets folder
-/// opens, where the preset went.
+/// Save the current edit using the default local-item choices.
 pub fn save_named(cx: &mut AppContext, name: &str) {
-    let name = name.trim().to_owned();
-    if name.is_empty() || cx.doc.current().is_none() {
+    if cx.doc.current().is_some() {
+        save_choice(cx, name, cx.settings().clone(), [false; 2], None);
+    }
+}
+
+pub(crate) fn with_items(mut settings: Settings, include: [bool; 2]) -> Settings {
+    for ((key, panel), keep) in PRESET_LOCALS.into_iter().zip(include) {
+        if !keep {
+            settings.set(key, json!([]));
+            if let Some(off) = settings.0.get_mut("panels_off").and_then(Value::as_array_mut) {
+                off.retain(|name| name != panel);
+            }
+        }
+    }
+    settings
+}
+
+pub(crate) fn save_choice(
+    cx: &mut AppContext,
+    name: &str,
+    source: Settings,
+    include: [bool; 2],
+    previous: Option<Value>,
+) {
+    let name = if previous.is_some() { name } else { name.trim() }.to_owned();
+    if name.is_empty() {
         return;
     }
-    let settings = cx.settings().clone();
+    let settings = with_items(source.clone(), include);
     store_job(
         cx,
-        move |store| store.save(&name, &settings),
-        |cx, ()| {
-            cx.state::<PresetState>().open.insert("others".to_owned());
+        move |store| {
+            let collision = store.save_checked(&name, &settings, previous.as_ref())?;
+            Ok((name, collision))
+        },
+        move |cx, (name, collision)| {
+            if let Some(existing) = collision {
+                cx.open_dialog(Box::new(NamePrompt::replace(name, source, include, existing)));
+            } else {
+                cx.state::<PresetState>().open.insert("others".to_owned());
+            }
         },
     );
 }
@@ -716,10 +917,13 @@ pub fn import_path(cx: &mut AppContext, path: PathBuf) {
     store_job(
         cx,
         move |store| import_file(store, &path),
-        |cx, outcome| {
-            if let Outcome::Review(review) = outcome {
-                cx.open_dialog(Box::new(PresetReview::new(review)));
+        |cx, outcome| match outcome {
+            Outcome::Review(review) => cx.open_dialog(Box::new(PresetReview::new(review))),
+            Outcome::Replace { name, settings, previous } => {
+                let include = ["masks", "retouch"].map(|k| settings.value(k).as_array().is_some_and(|v| !v.is_empty()));
+                cx.open_dialog(Box::new(NamePrompt::replace(name, settings, include, previous)));
             }
+            Outcome::Saved(_) => {}
         },
     );
 }
@@ -742,9 +946,12 @@ fn export(cx: &mut AppContext, _: &Invocation) {
     )));
 }
 
-/// `export_preset` for the chosen `path`: written on a job.
+/// Confirm the included items after choosing the export path.
 pub fn export_to(cx: &mut AppContext, path: PathBuf) {
-    let settings = cx.settings().clone();
+    cx.open_dialog(Box::new(NamePrompt::export(path, cx.settings().clone())));
+}
+
+pub(crate) fn write_export(cx: &mut AppContext, path: PathBuf, settings: Settings) {
     cx.jobs.spawn(
         "preset",
         tr("프리셋"),
@@ -802,3 +1009,6 @@ fn preset_amount_uses_the_original_edit_for_each_adjustment() {
     assert_eq!(at_amount(&base, &target, 50.0).f64("contrast"), 5.0);
     assert_eq!(at_amount(&base, &target, 200.0).f64("contrast"), 50.0);
 }
+
+#[cfg(test)]
+mod local_tests;

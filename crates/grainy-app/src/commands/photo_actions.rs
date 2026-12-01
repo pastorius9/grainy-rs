@@ -18,9 +18,8 @@ use serde_json::Value;
 use super::collections::selected_ids;
 use super::{has_photos, Command, Invocation};
 use crate::context::{AppContext, Mode, Zoom};
-use crate::dialogs::dust::thousands;
 use crate::dialogs::import_errors::Notice;
-use crate::text::{tr, tr_with};
+use crate::text::tr;
 
 pub const COMMANDS: &[Command] = &[
     Command { id: "photo.develop", label: "현상에서 크게 보기", enabled: super::photo_open, run: develop },
@@ -103,14 +102,11 @@ pub fn edit_selected(
 ) -> Result<usize, String> {
     commit_pending(cx);
     let ids = selected_ids(cx);
-    for id in &ids {
-        let mut value = cx.doc.stored_settings_of(*id)?;
+    super::edit::edit_each(cx, &ids, label, |_, _, mut value| {
         change(&mut value);
-        cx.doc.edit_photos(&[*id], &[value], label)?;
-    }
+        Ok(value)
+    })?;
     finish(cx, fit);
-    cx.status =
-        tr_with("{0}장의 사진에 적용했습니다. 사진별 실행 취소로 되돌릴 수 있습니다.", &[&ids.len().to_string()]);
     Ok(ids.len())
 }
 
@@ -179,7 +175,7 @@ pub fn camera_orientation(cx: &mut AppContext) -> Result<Vec<u64>, String> {
         if changed.contains(&cx.doc.current_id()) {
             cx.before = false;
         }
-        cx.status = tr_with("{0} · {1}장 변경", &[&tr("카메라 방향 복원"), &thousands(changed.len())]);
+        super::edit::batch_status(cx, "카메라 방향 복원", &changed);
     }
     cx.set_zoom(Zoom::Fit);
     Ok(changed)

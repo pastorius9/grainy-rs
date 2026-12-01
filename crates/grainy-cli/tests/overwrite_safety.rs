@@ -169,11 +169,13 @@ fn cli_rejects_escaping_and_reserved_subfolders_and_custom_text() {
     let out_dir = dir.path().join("out");
     std::fs::create_dir_all(&out_dir).unwrap();
 
-    for bad_sub in ["..", ".", "a/b", r"a\b", "CON", "COM¹", "C:"] {
+    // `COM¹` is a device name on Windows only; elsewhere it is an ordinary folder name.
+    let windows_only: &[&str] = if cfg!(windows) { &["COM¹"] } else { &[] };
+    for bad_sub in ["..", ".", "a/b", r"a\b", "CON", "C:"].iter().chain(windows_only) {
         let res = cli()
             .arg("render")
             .arg(&src)
-            .args(["--output-dir", out_dir.to_str().unwrap(), "--subfolder", bad_sub])
+            .args(["--output-dir", out_dir.to_str().unwrap(), "--subfolder", *bad_sub])
             .output()
             .unwrap();
         assert!(!res.status.success(), "CLI must reject subfolder {bad_sub:?}");

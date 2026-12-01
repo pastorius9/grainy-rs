@@ -289,3 +289,38 @@ fn timings() {
         }
     }
 }
+
+#[test]
+fn prepared_tile_reuses_exact_stages_and_a_cancelled_tile_leaves_foreground_work_usable() {
+    let (_guard, Some(gpu)) = device() else { return };
+    let image = Image::from_shape_fn((512, 1600, 3), |(y, x, c)| ((3 * x + 11 * y + c) % 257) as f32 / 256.);
+    let mut settings = grainy_core::defaults();
+    settings.set("noise_color", 25.);
+    settings.set("sharpen", 60.);
+    let options = Options { output: Output::Named("sRGB"), original_size: Some((1600., 512.)), ..Default::default() };
+    let tile = TileRequest { roi: [0.35, 0.3, 0.65, 0.7], halo: 96 };
+    let pixels = |cache: &mut GpuCache| {
+        let GpuOutput::Resident { frame, tile_uv: Some(_), .. } =
+            develop_gpu_resident(&image, &settings.0, &options, gpu, cache, 42, Some(tile)).unwrap()
+        else {
+            panic!("expected a resident viewport")
+        };
+        gpu.readback(&frame).unwrap()
+    };
+    let cancel = Arc::new(grainy_gpu::IdleWork::default());
+    cancel.cancel();
+    assert!(gpu
+        .while_idle(cancel.clone(), || GpuCache::prepare_tile(&image, &settings.0, &options, gpu, 42, tile))
+        .is_none());
+    let expected = pixels(&mut GpuCache::default());
+    let cancel = Arc::default();
+    let mut ready =
+        gpu.while_idle(cancel, || GpuCache::prepare_tile(&image, &settings.0, &options, gpu, 42, tile)).unwrap();
+    let before = ready.runs();
+    assert_eq!(pixels(&mut ready), expected);
+    let after = ready.runs();
+    assert_eq!(
+        (before.uploads, before.tone, before.color, before.detail, before.finish),
+        (after.uploads, after.tone, after.color, after.detail, after.finish)
+    );
+}

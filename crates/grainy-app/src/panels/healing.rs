@@ -100,7 +100,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     }
     let labels = [tr("마지막 표시 취소"), tr("표시 모두 취소")];
     let row = [Button::new(&labels[0]).enabled(waiting > 0), Button::new(&labels[1]).enabled(can_clear)];
-    match widgets::button_row(ui, &row, width, 4.0) {
+    match widgets::button_row(ui, &row, width, 6.0) {
         Some(0) => {
             cx.run("heal.remove_mark");
         }

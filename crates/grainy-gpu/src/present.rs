@@ -207,6 +207,7 @@ impl Gpu {
         }
         encoder.copy_buffer_to_buffer(&stats_buf, 0, &staging, 0, STATS_BYTES);
         self.queue.submit([encoder.finish()]);
+        grainy_core::timing::preview_event("present_submitted", 0);
 
         let (tx, rx) = mpsc::sync_channel(1);
         staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
@@ -216,6 +217,7 @@ impl Gpu {
         rx.recv_timeout(Duration::from_secs(30))
             .map_err(|e| Error::Device(e.to_string()))?
             .map_err(|e| Error::Device(e.to_string()))?;
+        grainy_core::timing::preview_event("stats_ready", 0);
 
         let mapped = staging.slice(..).get_mapped_range().map_err(|e| Error::Device(e.to_string()))?;
         grainy_core::timing::preview_event("stats_mapped", 0);

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use grainy_core::{normalized, Settings};
 use serde_json::{Map, Value};
 
-use crate::document::{has_extension, Document, HistoryEntry, Kind, LabelField, PhotoEntry};
+use crate::document::{has_extension, Document, HistoryEntry, Kind, LabelField, PhotoEntry, ResetOutcome};
 use crate::state::{Commit, EditState};
 
 /// Whether a path is a photo file Grainy opens (`engine.IMAGE_EXTENSIONS`: RAW and ordinary images).
@@ -301,9 +301,10 @@ impl Session {
         self.copied.is_some()
     }
 
-    /// Port of `paste_edits` with the default copy items (`manager.copy_keys`: everything but crop and rotation
-    /// and `panels_off`), through `grainy_service::edits::copied_settings`: pastes into each photo of `targets`,
-    /// one undo step "보정 붙여넣기" per photo. Returns how many photos changed, or the service's message.
+    /// Port of `paste_edits` with the app's default copy items (`commands::sync::default_copy_keys`: everything
+    /// except crop/rotation, masks, healing and `panels_off`), through `grainy_service::edits::copied_settings`:
+    /// pastes into each photo of `targets`, one undo step "보정 붙여넣기" per photo. Returns how many photos
+    /// changed, or the service's message.
     pub fn paste(&mut self, targets: &[usize]) -> Result<usize, String> {
         let Some(copied) = self.copied.clone() else { return Ok(0) };
         let mut changed = 0;
@@ -319,13 +320,13 @@ impl Session {
     }
 }
 
-/// `paste_edits` for one photo: `copied` over `target` with the default copy items
-/// (`grainy_service::edits::copied_settings`, crop and rotation kept).
+/// `paste_edits` for one photo: `copied` over `target` with the app's default copy items
+/// (`commands::sync::default_copy_keys`: crop/rotation, masks and healing kept).
 pub fn pasted_settings(copied: &Settings, target: &Settings) -> Result<Settings, String> {
-    let mut keys = grainy_service::edits::copy_keys(None).map_err(|e| e.to_string())?;
+    let mut keys = crate::commands::sync::default_copy_keys();
     if crate::panels::metadata::paste_crop() {
         // 붙여넣기에 크롭·회전도 포함 (`copy_crop_changed`): `EDIT_GROUPS['크롭·회전']` joins the copy keys.
-        keys.extend(["crop", "rotation", "straighten", "flip"].map(String::from));
+        keys.extend(crate::dialogs::copy_items::group("크롭·회전").iter().map(|k| (*k).to_owned()));
     }
     let source = Value::Object(copied.0.clone());
     let info = Value::Object(Map::new());
@@ -422,35 +423,41 @@ impl Document for Session {
         Ok(self.settings_of(index).clone())
     }
 
-    fn reset_photo(&mut self, id: u64, label: &str) -> Result<(), String> {
+    fn reset_photo(&mut self, id: u64, label: &str) -> Result<ResetOutcome, String> {
         let index = self.index_of(id).ok_or("photo not found")?;
         let edit = self.edit_of_mut(index);
         if let Some(base) = edit.raw_origin().cloned() {
-            edit.reset_to(base, label);
+            let changed = edit.reset_to(base, label);
+            Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
         } else {
-            self.edit_photos(&[id], &[grainy_core::defaults()], label)?;
+            let changed = self.edit_photos_changed(&[id], &[grainy_core::defaults()], label)?;
+            Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
         }
-        Ok(())
     }
 
-    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<(), String> {
+    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
         let index = self.index_of(id).ok_or("photo not found")?;
         let edit = self.edit_of_mut(index);
         slider.apply(edit);
-        edit.commit(label);
-        Ok(())
+        let changed = edit.commit(label);
+        Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
     }
 
-    fn edit_photos(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<usize, String> {
+    fn edit_photos_changed(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String> {
         if ids.len() != settings.len() {
             return Err("일괄 보정 대상이 올바르지 않습니다.".into());
         }
+        let mut changed = Vec::new();
         for (&id, value) in ids.iter().zip(settings) {
             let index = self.index_of(id).ok_or("photo not found")?;
             let value = crate::commands::sync::fitted(value, &Document::photo_info(self, id))?;
-            self.edit_of_mut(index).replace(value, label);
+            let edit = self.edit_of_mut(index);
+            if !crate::state::settings_eq(edit.settings(), &value) {
+                changed.push(id);
+            }
+            edit.replace(value, label);
         }
-        Ok(ids.len())
+        Ok(changed)
     }
 
     fn edit_photos_batch(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String> {

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc, Arc, Mutex,
 };
 use std::time::Duration;
@@ -17,6 +17,30 @@ const REDUCE_PROFILE_BYTES: u64 = 8 * 8;
 pub(crate) const FILM_BASE: usize = 35;
 pub(crate) const LOCAL_BASE: usize = 40;
 pub(crate) const GEOMETRY_STAGE: usize = 43;
+
+/// Scheduling signals for an optional viewport. A matching foreground zoom joins the
+/// work in progress and permits normal batching for its remaining stages.
+#[derive(Default)]
+pub struct IdleWork {
+    cancelled: AtomicBool,
+    foreground: AtomicBool,
+}
+impl IdleWork {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+    pub fn promote(&self) {
+        self.foreground.store(true, Ordering::Release);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+thread_local! {
+    // Only the worker running the optional tile uses one dispatch per submission.
+    static IDLE_TILE: std::cell::RefCell<Option<Arc<IdleWork>>> = const { std::cell::RefCell::new(None) };
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -58,6 +82,7 @@ pub struct Gpu {
     info: wgpu::AdapterInfo,
     pub(crate) limits: wgpu::Limits,
     pub(crate) owner: u64,
+    time_batches: bool,
     failed: Arc<Mutex<Option<String>>>,
     pipelines: Vec<wgpu::ComputePipeline>,
     pub(crate) preview_box: Option<usize>,
@@ -437,6 +462,8 @@ impl Gpu {
         )?;
         let box2_taps = init_static("box(2) kernel", &[[0.2, 0.0]; 5])?;
         let gpu = Self {
+            time_batches: device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+                && std::env::var("GRAINY_BENCH_GPU_TIME").as_deref() == Ok("1"),
             empty_storage,
             empty_lut,
             empty_stats,
@@ -494,6 +521,20 @@ impl Gpu {
     /// Port of `native_gpu.status`: the selected adapter and backend.
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.info
+    }
+
+    /// Fence each dispatch of an interruptible background tile. Keep the ordinary
+    /// batch and its resources intact so table offsets and arithmetic stay identical.
+    pub fn while_idle<T>(&self, work_state: Arc<IdleWork>, work: impl FnOnce() -> T) -> T {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                IDLE_TILE.with(|slot| slot.replace(None));
+            }
+        }
+        let _reset = Reset;
+        IDLE_TILE.with(|slot| slot.replace(Some(work_state)));
+        work()
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -958,6 +999,7 @@ impl<'a> Batch<'a> {
             pass.dispatch_workgroups(source.width.div_ceil(16) as u32, source.height.div_ceil(16) as u32, 1);
         }
         self.pending += 1;
+        self.yield_idle_dispatch()?;
         let lease = Lease::from_batch(&out, &self.outputs);
         Ok(Frame {
             buffer: out,
@@ -1024,6 +1066,7 @@ impl<'a> Batch<'a> {
             pass.dispatch_workgroups(out_width.div_ceil(16) as u32, out_height.div_ceil(16) as u32, 1);
         }
         self.pending += 1;
+        self.yield_idle_dispatch()?;
         let lease = Lease::from_batch(&out, &self.outputs);
         Ok(Frame { buffer: out, width: out_width, height: out_height, owner: self.gpu.owner, _lease: Some(lease) })
     }
@@ -1069,13 +1112,7 @@ impl<'a> Batch<'a> {
         self.slab_cap = 0;
     }
 
-    /// Submit all recorded passes to the GPU queue in a single submission and reset the batch for further use.
-    pub(crate) fn flush(&mut self) -> Result<()> {
-        if self.pending == 0 {
-            self.return_resources();
-            return self.gpu.check();
-        }
-        self.gpu.check()?;
+    fn submit_pending(&mut self) -> wgpu::SubmissionIndex {
         for (slab, bytes) in &self.retired_slabs {
             if !bytes.is_empty() {
                 self.gpu.queue.write_buffer(slab, 0, bytes);
@@ -1088,8 +1125,46 @@ impl<'a> Batch<'a> {
         }
         let next_encoder = self.gpu.device.create_command_encoder(&Default::default());
         let encoder = std::mem::replace(&mut self.encoder, next_encoder);
-        self.gpu.queue.submit([encoder.finish()]);
-        self.pending = 0;
+        let passes = std::mem::take(&mut self.pending);
+        let commands = encoder.finish();
+        if self.gpu.time_batches {
+            self.gpu.submit_timed(commands, passes)
+        } else {
+            self.gpu.queue.submit([commands])
+        }
+    }
+
+    fn yield_idle_dispatch(&mut self) -> Result<()> {
+        IDLE_TILE.with_borrow(|slot| {
+            if let Some(work) = slot {
+                if work.cancelled() {
+                    return Err(Error::Input("idle tile superseded".into()));
+                }
+                if work.foreground.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let submission = self.submit_pending();
+                self.gpu
+                    .device
+                    .poll(wgpu::PollType::Wait {
+                        submission_index: Some(submission),
+                        timeout: Some(Duration::from_secs(30)),
+                    })
+                    .map_err(|e| Error::Device(e.to_string()))?;
+                self.gpu.check()?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Submit all recorded passes to the GPU queue in a single submission and reset the batch for further use.
+    pub(crate) fn flush(&mut self) -> Result<()> {
+        if self.pending == 0 {
+            self.return_resources();
+            return self.gpu.check();
+        }
+        self.gpu.check()?;
+        self.submit_pending();
         self.return_resources();
         self.outputs = BatchPool::new(&self.gpu.outputs);
         let _ = self.gpu.device.poll(wgpu::PollType::Poll);
@@ -1109,6 +1184,44 @@ impl Drop for Batch<'_> {
 }
 
 impl Gpu {
+    // GPU timestamp brackets share a submission with the measured commands. The normal
+    // present fence drives mapping, so collecting the diagnostic adds no host wait.
+    fn submit_timed(&self, commands: wgpu::CommandBuffer, passes: usize) -> wgpu::SubmissionIndex {
+        let queries = self.device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: None,
+            ty: wgpu::QueryType::Timestamp,
+            count: 2,
+        });
+        let buffer = |usage| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 16,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let resolve = buffer(wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC);
+        let read = buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+        let mut begin = self.device.create_command_encoder(&Default::default());
+        let mut end = self.device.create_command_encoder(&Default::default());
+        begin.write_timestamp(&queries, 0);
+        end.write_timestamp(&queries, 1);
+        end.resolve_query_set(&queries, 0..2, &resolve, 0);
+        end.copy_buffer_to_buffer(&resolve, 0, &read, 0, 16);
+        let index = self.queue.submit([begin.finish(), commands, end.finish()]);
+        let ns = f64::from(self.queue.get_timestamp_period());
+        let mapped = read.clone();
+        read.slice(..).map_async(wgpu::MapMode::Read, move |status| {
+            if status.is_ok() {
+                if let Ok(bytes) = mapped.slice(..).get_mapped_range() {
+                    let ticks = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                    eprintln!("gpu-batch-ms\t{passes}\t{:.3}", ticks(8).wrapping_sub(ticks(0)) as f64 * ns / 1e6);
+                }
+            }
+        });
+        index
+    }
+
     pub(crate) fn batch(&self) -> Batch<'_> {
         Batch::new(self)
     }

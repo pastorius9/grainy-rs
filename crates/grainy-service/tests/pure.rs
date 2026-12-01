@@ -179,6 +179,14 @@ fn call(d: &Map<String, Value>, f: &str, a: &Value) -> Result<Value> {
     })
 }
 
+/// Python includes both local groups in the default copy set.
+fn rs_default_copy_omits_locals(keys: &mut Vec<Value>) {
+    for key in ["masks", "retouch"] {
+        let index = keys.iter().position(|v| v == key).expect("Python default includes the local group");
+        keys.remove(index);
+    }
+}
+
 #[test]
 fn pure_functions_match_the_oracle() {
     let golden = case("pure");
@@ -193,6 +201,9 @@ fn pure_functions_match_the_oracle() {
         expected.shift_remove("args");
         if f == "copy_keys" {
             if let Some(keys) = expected.get_mut("result").and_then(Value::as_array_mut) {
+                if c["args"]["groups"].is_null() || c["args"]["groups"].as_array().is_some_and(Vec::is_empty) {
+                    rs_default_copy_omits_locals(keys);
+                }
                 // RS extends the legacy light and detail groups.
                 let mut extra = Vec::new();
                 if keys.contains(&json!("exposure")) {

@@ -30,7 +30,8 @@ fn spawn_waiting() -> Child {
         .unwrap()
 }
 
-fn spawn_gone() -> u32 {
+/// A process that ends at once.
+fn spawn_brief() -> Child {
     let mut command = if cfg!(windows) {
         let mut c = Command::new("cmd");
         c.args(["/C", "exit"]);
@@ -38,10 +39,7 @@ fn spawn_gone() -> u32 {
     } else {
         Command::new("true")
     };
-    let mut child = command.stdout(Stdio::null()).spawn().unwrap();
-    let pid = child.id();
-    child.wait().unwrap();
-    pid
+    command.stdout(Stdio::null()).spawn().unwrap()
 }
 
 fn marker(folder: &Path, text: &str) {
@@ -58,8 +56,9 @@ fn the_marker_tells_whether_the_run_before_closed() {
     safe_start::end(folder);
     assert!(!folder.join(safe_start::NAME).exists());
     assert!(safe_start::begin(folder, "0.6.8").is_none()); // closed normally: nothing left, nothing found
-    let gone = spawn_gone();
-    marker(folder, &format!("{{\"pid\": {gone}, \"version\": \"0.6.6\"}}"));
+    let mut gone = spawn_brief();
+    gone.wait().unwrap(); // `gone` stays open: Windows can reuse the number once its handle is closed
+    marker(folder, &format!("{{\"pid\": {}, \"version\": \"0.6.6\"}}", gone.id()));
     let previous = safe_start::begin(folder, "0.6.8").expect("a crash is found");
     assert_eq!(previous.get("version"), Some(&Value::from("0.6.6"))); // its process is gone without closing
     let mut running = spawn_waiting();

@@ -4,6 +4,7 @@ use grainy_core::Settings;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -22,7 +23,10 @@ static LAST: Mutex<Option<Entry>> = Mutex::new(None);
 
 fn content_digest(path: &Path) -> Option<[u8; 32]> {
     let mut hash = Sha256::new();
-    std::io::copy(&mut File::open(path).ok()?, &mut hash).ok()?;
+    // Hash sequentially in large blocks. First use validates the entire original on the
+    // foreground worker, including replacements that preserve the file's stamp.
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(path).ok()?);
+    std::io::copy(&mut reader, &mut hash).ok()?;
     Some(hash.finalize().into())
 }
 
@@ -42,6 +46,12 @@ pub struct PreparedFull {
 }
 
 impl PreparedFull {
+    /// Borrow the immutable pixels for speculative development. Foreground use still
+    /// validates and publishes the original through `take_matching`.
+    pub fn pixels_for_preview(&self) -> &Arc<Photo> {
+        &self.photo
+    }
+
     /// The decoded RGB frame and its calibration must fit the worker's read-ahead policy.
     pub fn fits_read_ahead(&self, pixel_budget: usize) -> bool {
         !self.photo.has_spatial_gain_map() && self.photo.pixels().len() <= pixel_budget / size_of::<f32>()
@@ -100,9 +110,16 @@ pub(super) fn for_export(path: &Path, settings: &Settings) -> Option<Arc<Photo>>
 }
 
 fn unchanged(path: &Path, stamp: &Value, digest: [u8; 32]) -> Option<bool> {
-    let info = std::fs::metadata(path).ok()?;
-    // A replaced original can retain its filename, size and modification timestamp.
-    Some(fingerprint(path, info.len(), info.modified().ok()?).ok()? == *stamp && content_digest(path)? == digest)
+    let current = {
+        let _span = grainy_core::timing::Span::new("preview.validate_stamp");
+        let info = std::fs::metadata(path).ok()?;
+        fingerprint(path, info.len(), info.modified().ok()?).ok()?
+    };
+    if current != *stamp {
+        return Some(false);
+    }
+    let _span = grainy_core::timing::Span::new("preview.validate_content");
+    Some(content_digest(path)? == digest)
 }
 
 #[cfg(test)]

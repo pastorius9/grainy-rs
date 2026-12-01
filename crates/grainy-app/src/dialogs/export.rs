@@ -24,7 +24,7 @@ use crate::theme as t;
 use crate::widgets::{self, Button, Kind};
 
 const LABEL_WIDTH: f32 = 136.0;
-const FIELD_WIDTH: f32 = 414.0;
+const FIELD_WIDTH: f32 = 422.0;
 
 /// Sample photo metadata used to render a live filename example inside the export dialog.
 #[derive(Debug, Clone)]
@@ -234,12 +234,18 @@ impl ExportDialog {
 }
 
 fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(LABEL_WIDTH, 26.0), Sense::hover());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
-        widgets::paint_left(ui, rect, label, t::font(t::FONT_SIZE), t::TEXT);
-        add(ui);
-    });
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, t::CONTROL_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(LABEL_WIDTH, t::CONTROL_HEIGHT), Sense::hover());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
+            widgets::paint_left(ui, rect, label, t::font(t::FONT_SIZE), t::SECTION);
+            add(ui);
+        },
+    );
 }
 
 fn section_title(ui: &mut Ui, title: &str) {
@@ -249,17 +255,17 @@ fn section_title(ui: &mut Ui, title: &str) {
 
 fn collapsible_header(ui: &mut Ui, title: &str, summary: &str, active: bool, open: &mut bool) {
     let width = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, t::CONTROL_HEIGHT), Sense::click());
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), title));
     let fill = if resp.hovered() || resp.has_focus() { t::PANEL_HEADER_HOVER } else { t::PANEL_HEADER };
-    ui.painter().rect_filled(rect, CornerRadius::same(2), fill);
-    ui.painter().rect_stroke(rect, CornerRadius::same(2), Stroke::new(1.0, t::PANEL_HEADER_LINE), StrokeKind::Inside);
-    widgets::arrow(ui, egui::pos2(rect.left() + 13.0, rect.center().y), *open, t::SECTION);
+    ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+    ui.painter().rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, t::PANEL_HEADER_LINE), StrokeKind::Inside);
+    widgets::arrow(ui, egui::pos2(rect.left() + 13.0, rect.center().y), *open, t::MUTED);
     let left_rect = Rect::from_min_max(rect.min + Vec2::new(25.0, 0.0), rect.max - Vec2::new(10.0, 0.0));
     widgets::paint_left(ui, left_rect, title, t::bold(t::FONT_SIZE), t::PANEL_HEADER_TEXT);
     if !summary.is_empty() {
-        let color = if active { t::ACCENT } else { t::MUTED };
-        let g = widgets::galley(ui, summary, t::font(11.0), color);
+        let color = if active { t::LIT } else { t::MUTED };
+        let g = widgets::galley(ui, summary, t::font(12.0), color);
         let pos = egui::pos2(rect.max.x - 10.0 - g.size().x, rect.center().y - g.size().y * 0.5);
         ui.painter().galley(pos, g, color);
     }
@@ -392,7 +398,7 @@ impl Dialog for ExportDialog {
 
         let max_body = (ctx.content_rect().height() - 150.0).clamp(320.0, 820.0);
         let response = egui::Modal::new(egui::Id::unique("export_dialog")).frame(frame).show(ctx, |ui| {
-            ui.set_width(576.0);
+            ui.set_width(571.0);
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 7.0);
 
             // Header
@@ -406,7 +412,7 @@ impl Dialog for ExportDialog {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                 ui.set_width(564.0);
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
 
                 // --- Presets bar ---
                 preset_op = self.presets_ui(ui, &presets);
@@ -418,9 +424,12 @@ impl Dialog for ExportDialog {
                 row(ui, &tr("저장 위치"), |ui| {
                     let choose_label = tr("폴더 선택");
                     let btn_w = Button::new(&choose_label).size(ui).x;
-                    ui.add_sized(
-                        Vec2::new((FIELD_WIDTH - btn_w - 6.0).max(160.0), 26.0),
-                        egui::TextEdit::singleline(&mut self.options.folder),
+                    widgets::line_edit_width(
+                        ui,
+                        "export_folder",
+                        &mut self.options.folder,
+                        "",
+                        (FIELD_WIDTH - btn_w - 6.0).max(160.0),
                     );
                     if widgets::button(ui, &choose_label).clicked() {
                         choose_folder = true;
@@ -429,7 +438,7 @@ impl Dialog for ExportDialog {
 
                 if !self.multi_preset_mode {
                     row(ui, &tr("파일 이름 규칙"), |ui| {
-                        ui.add_sized(Vec2::new(FIELD_WIDTH, 26.0), egui::TextEdit::singleline(&mut self.options.naming));
+                        widgets::line_edit_width(ui, "export_naming", &mut self.options.naming, "", FIELD_WIDTH);
                     });
 
                     // Live filename example
@@ -513,10 +522,12 @@ impl Dialog for ExportDialog {
                                     }
                                 });
                                 row(ui, &tr("사용자 텍스트"), |ui| {
-                                    ui.add_sized(
-                                        Vec2::new(FIELD_WIDTH - 24.0, 26.0),
-                                        egui::TextEdit::singleline(&mut self.options.custom_text)
-                                            .hint_text(tr("예: 서울여행, 클라이언트명")),
+                                    widgets::line_edit_width(
+                                        ui,
+                                        "export_custom_text",
+                                        &mut self.options.custom_text,
+                                        &tr("예: 서울여행, 클라이언트명"),
+                                        FIELD_WIDTH - 24.0,
                                     );
                                 });
                                 row(ui, &tr("시작 번호"), |ui| {
@@ -525,11 +536,13 @@ impl Dialog for ExportDialog {
                                             .range(1..=MAX_SEQUENCE_START),
                                     );
                                     ui.add_space(12.0);
-                                    widgets::label(ui, &tr("하위 폴더"), t::TEXT, t::FONT_SIZE);
-                                    ui.add_sized(
-                                        Vec2::new(190.0, 26.0),
-                                        egui::TextEdit::singleline(&mut self.options.subfolder)
-                                            .hint_text(tr("선택 사항 (예: web)")),
+                                    widgets::label(ui, &tr("하위 폴더"), t::SECTION, t::FONT_SIZE);
+                                    widgets::line_edit_width(
+                                        ui,
+                                        "export_subfolder",
+                                        &mut self.options.subfolder,
+                                        &tr("선택 사항 (예: web)"),
+                                        190.0,
                                     );
                                 });
                             });
@@ -708,19 +721,21 @@ impl Dialog for ExportDialog {
                 ui.label(egui::RichText::new(message).color(t::BRAND));
             }
             ui.add_space(4.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if widgets::button(ui, &tr("취소")).clicked() {
-                    action = Some(false);
-                }
-                ui.add_space(6.0);
-                let save_label = if self.multi_preset_mode {
-                    tr_with("프리셋 {0}개로 저장", &[&self.selected_presets.len().to_string()])
-                } else {
-                    tr("저장")
-                };
-                if Button::new(&save_label).kind(Kind::Primary).show(ui).clicked() {
-                    action = Some(true);
-                }
+            ui.allocate_ui(Vec2::new(564.0, t::CONTROL_HEIGHT), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::button(ui, &tr("취소")).clicked() {
+                        action = Some(false);
+                    }
+                    ui.add_space(6.0);
+                    let save_label = if self.multi_preset_mode {
+                        tr_with("프리셋 {0}개로 저장", &[&self.selected_presets.len().to_string()])
+                    } else {
+                        tr("저장")
+                    };
+                    if Button::new(&save_label).kind(Kind::Primary).show(ui).clicked() {
+                        action = Some(true);
+                    }
+                });
             });
             if crate::hdr::enabled() {
                 widgets::muted(
@@ -807,13 +822,21 @@ impl ExportDialog {
                 .as_deref()
                 .and_then(|id| presets.iter().position(|p| p.id == id))
                 .map_or(0, |i| i + 1);
+            let save_label = tr("새로 저장");
+            let custom_active = active_obj.is_some_and(|p| !p.builtin);
+            let combo_w = if custom_active {
+                210.0
+            } else {
+                let save_w = Button::new(&save_label).size(ui).x;
+                (FIELD_WIDTH - save_w - 6.0).max(210.0)
+            };
             if let Some(choice_idx) = crate::panels::controls::choice(
                 ui,
                 "export_preset_choice",
                 &tr("내보내기 프리셋"),
                 &labels,
                 current,
-                210.0,
+                combo_w,
             ) {
                 if choice_idx == 0 {
                     self.active_preset = None;
@@ -827,7 +850,7 @@ impl ExportDialog {
                     op = Some(PresetOp::UpdateExisting(p.name.clone()));
                 }
             }
-            if widgets::button(ui, &tr("새로 저장")).clicked() {
+            if widgets::button(ui, &save_label).clicked() {
                 self.preset_prompt = PresetPrompt::SaveNew;
                 self.preset_name_input = active_obj.map(|p| p.name.clone()).unwrap_or_default();
             }
@@ -860,7 +883,7 @@ impl ExportDialog {
                             PresetPrompt::None => String::new(),
                         };
                         widgets::label(ui, &label, t::TEXT, t::FONT_SIZE);
-                        ui.add_sized(Vec2::new(260.0, 26.0), egui::TextEdit::singleline(&mut self.preset_name_input));
+                        widgets::line_edit_width(ui, "export_preset_name", &mut self.preset_name_input, "", 260.0);
                         if Button::new(&tr("확인")).kind(Kind::Primary).show(ui).clicked() {
                             let name = self.preset_name_input.trim().to_owned();
                             match self.preset_prompt.clone() {
@@ -1066,10 +1089,12 @@ impl ExportDialog {
                     WatermarkKind::None => return,
                     WatermarkKind::Text => {
                         row(ui, &tr("워터마크 문구"), |ui| {
-                            ui.add_sized(
-                                Vec2::new(FIELD_WIDTH - 24.0, 26.0),
-                                egui::TextEdit::singleline(&mut self.options.watermark.text)
-                                    .hint_text(tr("예: © 2026 이름")),
+                            widgets::line_edit_width(
+                                ui,
+                                "export_wm_text",
+                                &mut self.options.watermark.text,
+                                &tr("예: © 2026 이름"),
+                                FIELD_WIDTH - 24.0,
                             );
                         });
                         row(ui, &tr("글꼴"), |ui| {
@@ -1095,8 +1120,7 @@ impl ExportDialog {
                                 Stroke::new(1.0, t::MENU_BORDER),
                                 StrokeKind::Inside,
                             );
-                            let resp = ui
-                                .add_sized(Vec2::new(82.0, 24.0), egui::TextEdit::singleline(&mut self.watermark_hex));
+                            let resp = widgets::line_edit_width(ui, "export_wm_hex", &mut self.watermark_hex, "", 86.0);
                             if resp.changed() {
                                 if let Some(rgb) = parse_hex_color(&self.watermark_hex) {
                                     self.options.watermark.color = rgb;
@@ -1135,10 +1159,12 @@ impl ExportDialog {
                         row(ui, &tr("PNG 파일"), |ui| {
                             let pick_label = tr("PNG 선택");
                             let btn_w = Button::new(&pick_label).size(ui).x;
-                            ui.add_sized(
-                                Vec2::new((FIELD_WIDTH - 24.0 - btn_w - 6.0).max(150.0), 26.0),
-                                egui::TextEdit::singleline(&mut self.options.watermark.image_path)
-                                    .hint_text(tr("투명 배경 PNG 로고")),
+                            widgets::line_edit_width(
+                                ui,
+                                "export_wm_image",
+                                &mut self.options.watermark.image_path,
+                                &tr("투명 배경 PNG 로고"),
+                                (FIELD_WIDTH - 24.0 - btn_w - 6.0).max(150.0),
                             );
                             if widgets::button(ui, &pick_label).clicked() {
                                 pick_png = true;

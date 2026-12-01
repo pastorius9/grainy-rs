@@ -92,25 +92,27 @@ impl Dialog for PresetSave {
                 title(ui, &tr("메타데이터 프리셋 저장"));
                 egui::Grid::new("workflow_preset_form").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(150.0, 28.0),
+                        egui::vec2(150.0, t::CONTROL_HEIGHT),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.label(egui::RichText::new(tr("프리셋 이름")).font(t::font(t::FONT_SIZE)).color(t::TEXT));
+                            ui.label(
+                                egui::RichText::new(tr("프리셋 이름")).font(t::font(t::FONT_SIZE)).color(t::SECTION),
+                            );
                         },
                     );
-                    ui.allocate_ui(egui::vec2(340.0, 28.0), |ui| {
+                    ui.allocate_ui(egui::vec2(340.0, t::CONTROL_HEIGHT), |ui| {
                         widgets::line_edit(ui, "workflow_preset_name", &mut self.name, "");
                     });
                     ui.end_row();
                     for row in &mut self.rows {
                         ui.allocate_ui_with_layout(
-                            egui::vec2(150.0, 28.0),
+                            egui::vec2(150.0, t::CONTROL_HEIGHT),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 widgets::checkbox(ui, &mut row.checked, &tr(row.title));
                             },
                         );
-                        ui.allocate_ui(egui::vec2(340.0, 28.0), |ui| {
+                        ui.allocate_ui(egui::vec2(340.0, t::CONTROL_HEIGHT), |ui| {
                             widgets::line_edit(ui, &format!("workflow_preset_{}", row.key), &mut row.text, "");
                         });
                         ui.end_row();
@@ -163,14 +165,14 @@ impl Dialog for PresetChoose {
                 widgets::label(ui, &tr("프리셋 선택"), t::TEXT, t::FONT_SIZE);
                 ui.add_space(4.0);
                 let shown = self.names.get(self.selected).cloned().unwrap_or_default();
-                egui::ComboBox::from_id_salt("workflow_preset_list").width(340.0).selected_text(shown).show_ui(
-                    ui,
-                    |ui| {
+                ui.scope(|ui| {
+                    ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
+                    widgets::combo_box("workflow_preset_list").width(340.0).selected_text(shown).show_ui(ui, |ui| {
                         for (i, name) in self.names.iter().enumerate() {
                             ui.selectable_value(&mut self.selected, i, name);
                         }
-                    },
-                );
+                    });
+                });
                 ui.add_space(10.0);
                 answer = buttons(ui, &tr("확인"));
             });

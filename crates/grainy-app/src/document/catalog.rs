@@ -21,7 +21,7 @@ use serde_json::{json, Map, Value};
 
 use super::{
     Collection, Document, FolderInputs, FolderNode, HistoryEntry, Kind, LabelField, Listing, ListingJob, PhotoEntry,
-    Query, ThumbCache,
+    Query, ResetOutcome, ThumbCache,
 };
 use crate::state::{Change, Commit, EditState};
 
@@ -780,23 +780,24 @@ impl CatalogDocument {
     }
 
     /// Port of `manager.edit_photo` for a photo that is not open: one stored step with its own undo stack.
-    fn edit_photo(&mut self, id: u64, settings: &Settings, label: &str) -> Result<(), String> {
+    fn edit_photo(&mut self, id: u64, settings: &Settings, label: &str) -> Result<bool, String> {
         if self.read_only {
             let mut edit = match self.memory.remove(&id) {
                 Some(edit) => edit,
                 None => self.load(id)?,
             };
+            let changed = !crate::state::settings_eq(edit.settings(), settings);
             edit.replace(settings.clone(), label);
             edit.take_journal();
             self.memory.insert(id, edit);
             self.bump(id);
-            return Ok(());
+            return Ok(changed);
         }
         let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
         let previous = row["settings"].clone();
         let new = stored(settings);
         if grainy_catalog::json::equivalent(&previous, &new) {
-            return Ok(());
+            return Ok(false);
         }
         let mut state = self.catalog.preference(&format!("undo:{id}"), json!({"undo": [], "redo": []})).map_err(err)?;
         let mut undo = state.get("undo").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -811,7 +812,7 @@ impl CatalogDocument {
             })
             .map_err(err)?;
         self.bump(id);
-        Ok(())
+        Ok(true)
     }
 
     fn selected_ids(&self) -> Vec<u64> {
@@ -1102,28 +1103,27 @@ impl Document for CatalogDocument {
         self.stored_settings(id)
     }
 
-    fn reset_open(&mut self) -> Result<(), String> {
+    fn reset_open(&mut self) -> Result<ResetOutcome, String> {
         if self.edit.pending_exposure.is_some() {
             self.edit.commit("보정 변경");
             self.flush()?;
             self.reset_photo(self.current_id(), "보정 변경")
         } else {
-            self.edit.reset();
-            Ok(())
+            Ok(if self.edit.reset() { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
         }
     }
 
-    fn reset_open_slider(&mut self, slider: crate::state::SliderReset, label: &str) -> Result<(), String> {
+    fn reset_open_slider(&mut self, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
         let id = self.current_id();
         if id == 0 {
-            return Ok(());
+            return Ok(ResetOutcome::Unchanged);
         }
         self.edit.commit("보정 변경");
         self.flush()?;
         self.reset_slider(id, slider, label)
     }
 
-    fn reset_photo(&mut self, id: u64, label: &str) -> Result<(), String> {
+    fn reset_photo(&mut self, id: u64, label: &str) -> Result<ResetOutcome, String> {
         let current = self.open.as_ref().is_some_and(|p| p.id == id);
         let live = if current { Some(&self.edit) } else { self.memory.get(&id) };
         let start = if let Some(edit) = live {
@@ -1161,23 +1161,25 @@ impl Document for CatalogDocument {
                             label: label.to_owned(),
                         },
                     );
-                    return Ok(());
+                    return Ok(ResetOutcome::Waiting);
                 }
             }
             // Own-camera settings bypass the fit used by copy/paste.
-            if current {
-                self.edit.reset_to(start.settings, label);
+            let changed = if current {
+                let changed = self.edit.reset_to(start.settings, label);
                 self.flush()?;
+                changed
             } else {
-                self.edit_photo(id, &crate::state::full_reset_settings(start.settings), label)?;
-            }
+                self.edit_photo(id, &crate::state::full_reset_settings(start.settings), label)?
+            };
+            Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
         } else {
-            self.edit_photos(&[id], &[grainy_core::defaults()], label)?;
+            let changed = self.edit_photos_changed(&[id], &[grainy_core::defaults()], label)?;
+            Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
         }
-        Ok(())
     }
 
-    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<(), String> {
+    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
         let current = self.open.as_ref().is_some_and(|p| p.id == id);
         let live = if current { Some(&self.edit) } else { self.memory.get(&id) };
         let start = if let Some(edit) = live {
@@ -1216,33 +1218,40 @@ impl Document for CatalogDocument {
                                 label: label.to_owned(),
                             },
                         );
-                        return Ok(());
+                        return Ok(ResetOutcome::Waiting);
                     }
                 }
             }
-            if current {
+            let changed = if current {
                 self.edit.commit("보정 변경");
                 slider.apply(&mut self.edit);
-                if self.edit.commit(label) {
+                let changed = self.edit.commit(label);
+                if changed {
                     self.edit.mark_last_commit_slider(slider);
                 }
                 self.flush()?;
+                changed
             } else {
                 let mut edit = EditState::new(self.stored_settings(id)?);
                 edit.set_origin(start.settings);
                 slider.apply(&mut edit);
                 if edit.dirty() {
-                    self.edit_photo(id, edit.settings(), label)?;
+                    self.edit_photo(id, edit.settings(), label)?
+                } else {
+                    false
                 }
-            }
+            };
+            Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
         } else {
             let mut edit = EditState::new(self.stored_settings_of(id)?);
             slider.apply(&mut edit);
             if edit.dirty() {
-                self.edit_photos(&[id], &[edit.settings().clone()], label)?;
+                let changed = self.edit_photos_changed(&[id], &[edit.settings().clone()], label)?;
+                Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+            } else {
+                Ok(ResetOutcome::Unchanged)
             }
         }
-        Ok(())
     }
 
     fn photo_info(&self, id: u64) -> Value {
@@ -1258,24 +1267,26 @@ impl Document for CatalogDocument {
         }
     }
 
-    fn edit_photos(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<usize, String> {
+    fn edit_photos_changed(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String> {
         if ids.len() != settings.len() {
             return Err("일괄 보정 대상이 올바르지 않습니다.".into());
         }
         let current = self.open.as_ref().map(|o| o.id);
-        let mut count = 0;
+        let mut changed = Vec::new();
         for (&id, value) in ids.iter().zip(settings) {
             let value = crate::commands::sync::fitted(value, &Document::photo_info(self, id))?;
             if Some(id) == current {
                 // The window's own state: one undo step, stored by the flush.
+                if !crate::state::settings_eq(self.edit.settings(), &value) {
+                    changed.push(id);
+                }
                 self.edit.replace(value, label);
                 Document::flush(self)?;
-            } else {
-                self.edit_photo(id, &value, label)?;
+            } else if self.edit_photo(id, &value, label)? {
+                changed.push(id);
             }
-            count += 1;
         }
-        Ok(count)
+        Ok(changed)
     }
 
     fn edit_photos_batch(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String> {

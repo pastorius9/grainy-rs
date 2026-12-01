@@ -23,6 +23,7 @@ use super::{always, photo_open, Command, Invocation};
 use crate::context::AppContext;
 use crate::dialogs::copy_items::{group, CopyItems};
 use crate::dialogs::import_errors::Notice;
+use crate::document::ResetOutcome;
 use crate::state::{py_eq, Commit};
 use crate::text::{tr, tr_with};
 
@@ -50,6 +51,16 @@ const OWN_LABELS: [&str; 4] = ["보정 붙여넣기", "보정 동기화", "Auto 
 /// `crop`, `rotation`, `straighten`, `flip`: the group a paste leaves alone unless 붙여넣기에 크롭·회전도 포함.
 const CROP: [&str; 4] = ["crop", "rotation", "straighten", "flip"];
 
+/// Groups left out of the app's default copy/sync set: crop/rotation plus photo-specific masks and healing.
+/// Leaving `"masks"` and `"retouch"` out also preserves the target photo's `"masks"` and `"healing"` panel
+/// switches in `panels_off`, because `panels_of` only carries panels owned by the selected keys.
+pub const DEFAULT_EXCLUDED_GROUPS: [&str; 3] = ["크롭·회전", "마스크", "복구"];
+
+/// App and MCP share the same default; explicit group choices still copy empty lists.
+pub fn default_copy_keys() -> BTreeSet<String> {
+    grainy_service::edits::copy_keys(None).unwrap_or_default()
+}
+
 /// What the feature keeps between frames (`LibraryManager.copy_keys` / `auto_sync`, `MainWindow.copy_crop`,
 /// `WorkflowTools.previous_id`).
 #[derive(Debug, Clone)]
@@ -65,7 +76,7 @@ pub struct SyncState {
     /// The open photo at the last frame.
     seen: u64,
     /// Auto Sync is writing (`manager.syncing`).
-    syncing: bool,
+    pub(super) syncing: bool,
     /// Labels of commits made with `manager.syncing=True` (spatial repairs that stay on their photo), each skipped
     /// once by Auto Sync.
     pub local_commits: Vec<String>,
@@ -74,8 +85,7 @@ pub struct SyncState {
 impl Default for SyncState {
     fn default() -> Self {
         Self {
-            // `set(defaults()) - set(EDIT_GROUPS['크롭·회전']) - {'panels_off'}`.
-            copy_keys: grainy_service::edits::copy_keys(None).unwrap_or_default(),
+            copy_keys: default_copy_keys(),
             copy_crop: false,
             auto: false,
             previous: None,
@@ -356,19 +366,14 @@ pub fn paste(cx: &mut AppContext) {
         let state = cx.state::<SyncState>();
         (state.copy_keys.clone(), state.copy_crop)
     };
-    for id in &ids {
-        let result = cx.doc.stored_settings_of(*id).and_then(|original| {
-            let info = cx.doc.photo_info(*id);
-            pasted_with_lenses(&copied, &original, &info, &keys, crop, loaded_lenses(cx))
-        });
-        let written = result.and_then(|value| cx.doc.edit_photos(&[*id], &[value], "보정 붙여넣기"));
-        if let Err(message) = written {
-            failed(cx, &message);
-            return;
-        }
+    let result = super::edit::edit_each(cx, &ids, "보정 붙여넣기", |cx, id, own| {
+        pasted_with_lenses(&copied, &own, &cx.doc.photo_info(id), &keys, crop, loaded_lenses(cx))
+    });
+    if let Err(message) = result {
+        failed(cx, &message);
+    } else {
+        cx.before = false;
     }
-    cx.before = false;
-    cx.status = tr_with("{0}장에 보정값을 적용했습니다.", &[&ids.len().to_string()]);
 }
 
 /// Port of `LibraryManager.sync_selected` (동기화): the open photo's copy-set settings onto the other selected
@@ -382,12 +387,9 @@ pub fn sync_selected(cx: &mut AppContext) -> Result<usize, String> {
     let values = cx.doc.edit().settings().clone();
     let keys = cx.state::<SyncState>().copy_keys.clone();
     let ids: Vec<u64> = selected_ids(cx).into_iter().filter(|id| *id != current).collect();
-    for id in &ids {
-        let target = cx.doc.stored_settings_of(*id)?;
-        let value = synced_with_lenses(&values, &target, &cx.doc.photo_info(*id), &keys, loaded_lenses(cx))?;
-        cx.doc.edit_photos(&[*id], &[value], "보정 동기화")?;
-    }
-    cx.status = tr_with("{0}장에 선택한 보정 항목을 동기화했습니다.", &[&ids.len().to_string()]);
+    super::edit::edit_each(cx, &ids, "보정 동기화", |cx, id, own| {
+        synced_with_lenses(&values, &own, &cx.doc.photo_info(id), &keys, loaded_lenses(cx))
+    })?;
     Ok(ids.len())
 }
 
@@ -448,14 +450,19 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
         return Ok(());
     }
     cx.state::<SyncState>().syncing = true;
+    let mut changed = vec![id];
     let result = (|| {
         for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
             if commit.whole_reset && cx.doc.index_of(target_id).is_some_and(|i| cx.doc.photos()[i].is_raw()) {
-                cx.doc.reset_photo(target_id, "Auto Sync")?;
+                if cx.doc.reset_photo(target_id, "Auto Sync")? == ResetOutcome::Changed {
+                    changed.push(target_id);
+                }
                 continue;
             }
             if let Some(slider) = slider_reset {
-                cx.doc.reset_slider(target_id, slider, "Auto Sync")?;
+                if cx.doc.reset_slider(target_id, slider, "Auto Sync")? == ResetOutcome::Changed {
+                    changed.push(target_id);
+                }
                 continue;
             }
             if changes.is_empty() && panels.is_empty() {
@@ -470,12 +477,29 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
                 &cx.doc.photo_info(target_id),
                 loaded_lenses(cx),
             )?;
-            cx.doc.edit_photos(&[target_id], &[value], "Auto Sync")?;
+            changed.extend(cx.doc.edit_photos_changed(&[target_id], &[value], "Auto Sync")?);
         }
         Ok(())
     })();
+    if changed.len() > 1 {
+        super::edit::batch_status(cx, "Auto Sync", &changed);
+    }
     cx.state::<SyncState>().syncing = false;
-    result
+    result.map_err(|error: String| if changed.len() > 1 { format!("{} · {}", tr(&error), cx.status()) } else { error })
+}
+
+/// Fit a native preset amount to the receiving photo using its current copy groups.
+pub(super) fn auto_target(
+    cx: &AppContext,
+    id: u64,
+    changes: &Map<String, Value>,
+    panels: &[&str],
+    live: &Settings,
+    target: &Settings,
+) -> Result<Settings, String> {
+    let info = cx.doc.photo_info(id);
+    let value = auto_synced_with_lenses(changes, panels, live, target, &info, loaded_lenses(cx))?;
+    fitted(&value, &info)
 }
 
 /// What the window does every frame after it stored the edits: remembers the photo that was open before
@@ -521,21 +545,8 @@ pub fn paste_previous(cx: &mut AppContext) -> Result<Vec<u64>, String> {
     }
     let changed = cx.doc.edit_photos_batch(&targets, &values, "이전 사진 보정")?;
     cx.before = false;
-    cx.status = tr_with("{0} · {1}장 변경", &[&tr("이전 사진 보정"), &group_thousands(changed.len())]);
+    super::edit::batch_status(cx, "이전 사진 보정", &changed);
     Ok(changed)
-}
-
-/// Python's `f'{n:,}'`.
-fn group_thousands(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 fn previous(cx: &mut AppContext, _: &Invocation) {
@@ -549,12 +560,26 @@ fn previous(cx: &mut AppContext, _: &Invocation) {
 pub fn reset_photos(cx: &mut AppContext) -> Result<usize, String> {
     commit_pending(cx);
     let ids = selected_ids(cx);
-    for id in &ids {
-        cx.doc.reset_photo(*id, "보정 초기화")?;
+    let mut changed = Vec::new();
+    let mut waiting = 0usize;
+    for &id in &ids {
+        match cx.doc.reset_photo(id, "보정 초기화") {
+            Ok(ResetOutcome::Changed) => changed.push(id),
+            Ok(ResetOutcome::Unchanged) => {}
+            Ok(ResetOutcome::Waiting) => waiting += 1,
+            Err(error) => {
+                if changed.is_empty() {
+                    return Err(error);
+                }
+                super::edit::batch_status(cx, "보정 초기화", &changed);
+                return Err(format!("{} · {}", tr(&error), cx.status()));
+            }
+        }
+    }
+    if waiting == 0 {
+        super::edit::batch_status(cx, "보정 초기화", &changed);
     }
     cx.before = false;
-    cx.status =
-        tr_with("{0}장의 사진에 적용했습니다. 사진별 실행 취소로 되돌릴 수 있습니다.", &[&ids.len().to_string()]);
     Ok(ids.len())
 }
 
@@ -569,6 +594,9 @@ fn detail_sync_carries_denoise_and_process_version_including_legacy_zero() {
     let keys = crate::dialogs::copy_items::keys_of(&[("디테일", true)]);
     assert!(keys.contains("detail_version") && keys.contains("ai_denoise"));
     assert!(grainy_service::edits::copy_keys(None).unwrap().contains("ai_denoise"));
+    let app_default = default_copy_keys();
+    assert!(app_default.contains("ai_denoise"));
+    assert!(!app_default.contains("masks") && !app_default.contains("retouch"));
     let old = grainy_core::defaults();
     let mut src = old.clone();
     src.set("ai_denoise", 42);

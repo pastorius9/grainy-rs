@@ -83,10 +83,11 @@ fn review_screens() {
     let _lock = common::language_lock();
     let dir = PathBuf::from(std::env::var_os("GRAINY_REVIEW_OUTPUT").unwrap());
     std::fs::create_dir_all(&dir).unwrap();
-    for (lang, suffix, w, hgt) in [
-        (Language::Korean, "ko", 1600., 1000.),
-        (Language::English, "en", 1600., 1000.),
-        (Language::Korean, "ko-small", 1366., 768.),
+    for (lang, suffix, w, hgt, full_suite) in [
+        (Language::Korean, "ko", 1600., 1000., true),
+        (Language::Korean, "ko-1920", 1920., 1040., false),
+        (Language::English, "en", 1600., 1000., true),
+        (Language::Korean, "ko-small", 1366., 768., false),
     ] {
         grainy_i18n::set_language(lang);
         let mut h = build([w, hgt]);
@@ -95,20 +96,61 @@ fn review_screens() {
         common::snapshot::settle_frame(&mut h);
         let film = h.get_by_label(&grainy_i18n::tr("필름")).rect();
         let basic = h.get_by_label(&grainy_i18n::tr("기본")).rect();
-        println!("PANEL {suffix} height={}", film.top() - basic.top());
+        let footer = h.get_by_label(&grainy_i18n::tr("동기화")).rect();
+        let scroll_bottom = footer.top() - 8.0;
+        let closed_panels: Vec<_> = grainy_app::panels::PANELS
+            .iter()
+            .filter(|(k, _)| !matches!(*k, "crop" | "healing" | "masks" | "basic"))
+            .collect();
+        let mut visible_closed = 0usize;
+        let mut hidden_names = Vec::new();
+        for &(_, title) in &closed_panels {
+            let r = h.get_by_label(&grainy_i18n::tr(title)).rect();
+            if r.bottom() <= scroll_bottom + 1.0 {
+                visible_closed += 1;
+            } else {
+                hidden_names.push(title);
+            }
+        }
+        println!(
+            "PANEL {suffix} basicHeight={} closedHeaderHeight={} visibleClosed={}/{} hiddenClosed={} ({:?})",
+            film.top() - basic.top(),
+            film.height(),
+            visible_closed,
+            closed_panels.len(),
+            hidden_names.len(),
+            hidden_names,
+        );
         let id = |s| egui::Id::unique(("adjustment", s)).with("slider");
+        let vid = |s| egui::Id::unique(("adjustment", s)).with("value");
         let first = h.ctx.read_response(id("temperature")).unwrap().rect;
+        let first_val = h.ctx.read_response(vid("temperature")).unwrap().rect;
+        let second_val = h.ctx.read_response(vid("tint")).unwrap().rect;
         let last = h.ctx.read_response(id("saturation")).unwrap().rect;
         println!(
-            "GEOMETRY {suffix} WBtop={} saturationBottom={} saturationVisible={:?} trackWidth={}",
-            first.top(),
+            "GEOMETRY {suffix} rowHeight={} rowPitch={} WBtop={} saturationBottom={} saturationVisible={:?} trackWidth={}",
+            first.bottom() - first_val.top(),
+            second_val.top() - first_val.top(),
+            first_val.top(),
             last.bottom(),
             h.ctx.read_response(id("saturation")).unwrap().interact_rect,
             first.width()
         );
+        let row_pitch = second_val.top() - first_val.top();
+        if hgt >= 900. {
+            assert_eq!(row_pitch, 27.0, "{suffix} normal slider pitch");
+            assert_eq!(film.height(), 25.0, "{suffix} closed panel header height");
+            if w >= 1900. {
+                assert!(hidden_names.len() <= 1, "{suffix} hidden closed panels: {hidden_names:?}");
+            } else {
+                assert!(hidden_names.len() <= 4, "{suffix} hidden closed panels: {hidden_names:?}");
+            }
+        } else {
+            assert_eq!(row_pitch, 24.0, "{suffix} compact slider pitch");
+        }
         h.ctx.memory_mut(|m| m.request_focus(id("shadows")));
         shot(&mut h, &dir, &format!("develop-{suffix}"));
-        if w < 1500. {
+        if !full_suite {
             continue;
         }
         h.state_mut().doc.toggle_selected(1);
@@ -127,31 +169,60 @@ fn review_screens() {
         dialog.show_advanced = true;
         h.state_mut().open_dialog(Box::new(dialog));
         shot(&mut h, &dir, &format!("export-{suffix}"));
-        if lang == Language::English {
-            continue;
-        }
         h.key_press(egui::Key::Escape);
         h.run_steps(3);
-        h.state_mut().open_tool(Tool::Crop);
-        shot(&mut h, &dir, "crop-ko");
+        if lang == Language::Korean {
+            h.state_mut().open_tool(Tool::Crop);
+            shot(&mut h, &dir, "crop-ko");
+        }
         h.state_mut().open_tool(Tool::Masks);
         grainy_app::masks::actions::create_mask(h.state_mut(), "linear");
         grainy_app::masks::actions::stroke(h.state_mut(), &[[0.3, 0.4], [0.7, 0.6]], false);
-        shot(&mut h, &dir, "masks-ko");
-        h.state_mut().open_tool(Tool::Edit);
-        h.state_mut().set_foldout("presets", true);
-        h.state_mut().state::<grainy_app::commands::presets::PresetState>().open.insert("others".into());
-        shot(&mut h, &dir, "presets-ko");
+        shot(&mut h, &dir, &format!("masks-{suffix}"));
+        if lang == Language::Korean {
+            h.state_mut().open_tool(Tool::Edit);
+            h.state_mut().set_expanded_panels(&["metadata"]);
+            shot(&mut h, &dir, "metadata-ko");
+            h.state_mut().set_expanded_panels(&["basic"]);
+            h.state_mut().set_foldout("presets", true);
+            h.state_mut().state::<grainy_app::commands::presets::PresetState>().open.insert("others".into());
+            shot(&mut h, &dir, "presets-ko");
+            h.state_mut().run("sync.choose_items");
+            shot(&mut h, &dir, "copy-dialog-ko");
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+        }
         h.state_mut().set_mode(Mode::Library);
         let dialog =
             grainy_app::dialogs::filter::FilterDialog::new("상세 필터", &json!({"rating_min":3}), |_, _| {}).unwrap();
         h.state_mut().open_dialog(Box::new(dialog));
-        shot(&mut h, &dir, "filter-ko");
-        h.key_press(egui::Key::Escape);
-        h.run_steps(3);
-        h.get_by_label("설정").click();
-        shot(&mut h, &dir, "settings-ko");
+        shot(&mut h, &dir, &format!("filter-{suffix}"));
+        if lang == Language::Korean {
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            h.get_by_label("설정").click();
+            shot(&mut h, &dir, "settings-ko");
+        }
     }
+    // First-start empty Library screen
+    grainy_i18n::set_language(Language::Korean);
+    let empty_dir = dir.parent().unwrap_or(&dir).join("_empty_library_shot");
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let empty_for_app = empty_dir.clone();
+    let mut empty_h = Harness::builder()
+        .with_size(egui::vec2(1600., 1000.))
+        .with_pixels_per_point(1.0)
+        .with_context_setup(|ctx| {
+            grainy_app::fonts::install(ctx);
+            grainy_app::theme::apply(ctx);
+        })
+        .wgpu()
+        .build_eframe(move |cc| GrainyApp::with_library(&cc.egui_ctx, &empty_for_app, None));
+    common::snapshot::settle(&mut empty_h);
+    empty_h.render().unwrap().save(dir.join("library-empty-ko.png")).unwrap();
+    drop(empty_h);
+    let _ = std::fs::remove_dir_all(&empty_dir);
 }
 
 #[test]
@@ -209,16 +280,18 @@ fn six_meter_states() {
     h.state_mut().set_expanded_panels(&["basic"]);
     h.step();
     let id = egui::Id::unique(("adjustment", "exposure")).with("slider");
+    let vid = egui::Id::unique(("adjustment", "exposure")).with("value");
     let rect = h.ctx.read_response(id).unwrap().rect;
+    let row_bounds = rect.union(h.ctx.read_response(vid).unwrap().rect).expand2(egui::vec2(8., 3.));
     let outside = egui::pos2(160., 420.);
     let save_row = |h: &mut Harness<'_, GrainyApp>, name: &str, warm: bool| {
         let screen = h.render().unwrap();
         let row = image::imageops::crop_imm(
             &screen,
-            rect.left() as u32 - 2,
-            rect.top() as u32,
-            rect.width() as u32 + 64,
-            rect.height() as u32,
+            row_bounds.left().max(0.0) as u32,
+            row_bounds.top().max(0.0) as u32,
+            row_bounds.width() as u32,
+            row_bounds.height() as u32,
         )
         .to_image();
         let has_light = row.pixels().any(|p| p.0[..3] == [255, 215, 156]);

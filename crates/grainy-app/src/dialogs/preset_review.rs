@@ -37,15 +37,36 @@ fn title(ui: &mut egui::Ui, text: &str) {
 
 // ---- the name box ---------------------------------------------------------------------------------------------
 
-/// `QInputDialog.getText(self, tr('프리셋 저장'), tr('프리셋 이름'))`.
+/// Saves or exports a native preset with independent local-edit choices.
 pub struct NamePrompt {
     pub name: String,
     focused: bool,
+    include: [bool; 2],
+    target: SaveTarget,
+}
+
+enum SaveTarget {
+    Library,
+    Replace(grainy_core::Settings, serde_json::Value),
+    File(PathBuf, grainy_core::Settings),
 }
 
 impl NamePrompt {
     pub fn new() -> Self {
-        Self { name: String::new(), focused: false }
+        Self { name: String::new(), focused: false, include: [false; 2], target: SaveTarget::Library }
+    }
+
+    pub(crate) fn replace(
+        name: String,
+        source: grainy_core::Settings,
+        include: [bool; 2],
+        previous: serde_json::Value,
+    ) -> Self {
+        Self { name, focused: false, include, target: SaveTarget::Replace(source, previous) }
+    }
+
+    pub(crate) fn export(path: PathBuf, source: grainy_core::Settings) -> Self {
+        Self { target: SaveTarget::File(path, source), ..Self::new() }
     }
 }
 
@@ -65,17 +86,62 @@ impl Dialog for NamePrompt {
         let response = egui::Modal::new(egui::Id::unique("preset_name")).frame(super::frame()).show(ctx, |ui| {
             ui.set_width(380.0);
             title(ui, &tr("프리셋 저장"));
-            widgets::label(ui, &tr("프리셋 이름"), t::TEXT, t::FONT_SIZE);
-            ui.add_space(4.0);
-            let field = widgets::line_edit(ui, "preset_name_field", &mut self.name, "");
-            if !self.focused {
-                field.request_focus();
-                self.focused = true;
+            let mut enter = false;
+            let (source, primary) = match &self.target {
+                SaveTarget::Library => {
+                    widgets::label(ui, &tr("프리셋 이름"), t::TEXT, t::FONT_SIZE);
+                    ui.add_space(4.0);
+                    let field = widgets::line_edit(ui, "preset_name_field", &mut self.name, "");
+                    if !self.focused {
+                        field.request_focus();
+                        self.focused = true;
+                    }
+                    enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    (cx.settings(), "확인")
+                }
+                SaveTarget::Replace(source, _) => {
+                    let message = tr_with(
+                        "‘{0}’ 프리셋을 교체할까요? 선택하지 않은 항목은 기존 프리셋에서도 빠집니다.",
+                        &[&self.name],
+                    );
+                    widgets::label(ui, &message, t::TEXT, t::FONT_SIZE);
+                    (source, "교체")
+                }
+                SaveTarget::File(path, source) => {
+                    if path.exists() {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        let message = tr_with(
+                            "‘{0}’ 프리셋을 교체할까요? 선택하지 않은 항목은 기존 프리셋에서도 빠집니다.",
+                            &[&name],
+                        );
+                        widgets::label(ui, &message, t::TEXT, t::FONT_SIZE);
+                        (source, "교체")
+                    } else {
+                        (source, "확인")
+                    }
+                }
+            };
+            ui.add_space(6.0);
+            for (i, (key, label, reason)) in [
+                ("masks", "마스크 포함", "포함할 마스크가 없습니다."),
+                ("retouch", "복구 포함", "포함할 복구 작업이 없습니다."),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let available = source.value(key).as_array().is_some_and(|v| !v.is_empty());
+                self.include[i] &= available;
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(available, |ui| widgets::checkbox(ui, &mut self.include[i], &tr(label)));
+                    if !available {
+                        widgets::label(ui, &format!("· {}", tr(reason)), t::MUTED, t::FONT_SIZE);
+                    }
+                });
             }
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.add_space(10.0);
-            answer = buttons(ui, &tr("확인"), true);
-            if enter {
+            let enabled = !matches!(self.target, SaveTarget::Library) || !self.name.trim().is_empty();
+            answer = buttons(ui, &tr(primary), enabled);
+            if enter && enabled {
                 answer = Some(true);
             }
         });
@@ -84,7 +150,17 @@ impl Dialog for NamePrompt {
         }
         match answer {
             Some(true) => {
-                presets::save_named(cx, &self.name);
+                match &self.target {
+                    SaveTarget::Library => {
+                        presets::save_choice(cx, &self.name, cx.settings().clone(), self.include, None)
+                    }
+                    SaveTarget::Replace(source, previous) => {
+                        presets::save_choice(cx, &self.name, source.clone(), self.include, Some(previous.clone()))
+                    }
+                    SaveTarget::File(path, source) => {
+                        presets::write_export(cx, path.clone(), presets::with_items(source.clone(), self.include))
+                    }
+                }
                 false
             }
             Some(false) => false,
@@ -172,14 +248,17 @@ impl Dialog for PresetDelete {
             title(ui, &tr("프리셋 삭제"));
             widgets::label(ui, &tr("사용자 프리셋"), t::TEXT, t::FONT_SIZE);
             ui.add_space(4.0);
-            egui::ComboBox::from_id_salt("preset_delete_choice")
-                .width(ui.available_width())
-                .selected_text(self.names.get(self.chosen).cloned().unwrap_or_default())
-                .show_ui(ui, |ui| {
-                    for (index, name) in self.names.iter().enumerate() {
-                        ui.selectable_value(&mut self.chosen, index, name);
-                    }
-                });
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
+                widgets::combo_box("preset_delete_choice")
+                    .width(ui.available_width())
+                    .selected_text(self.names.get(self.chosen).cloned().unwrap_or_default())
+                    .show_ui(ui, |ui| {
+                        for (index, name) in self.names.iter().enumerate() {
+                            ui.selectable_value(&mut self.chosen, index, name);
+                        }
+                    });
+            });
             ui.add_space(10.0);
             answer = buttons(ui, &tr("확인"), true);
         });

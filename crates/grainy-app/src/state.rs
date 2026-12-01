@@ -388,18 +388,25 @@ impl EditState {
     }
 
     /// Port of `reset_edits` without its confirmation: every value back to its default, one undo step (the
-    /// oracle commits it with the default label).
-    pub fn reset(&mut self) {
+    /// oracle commits it with the default label). Returns whether anything changed.
+    pub fn reset(&mut self) -> bool {
         let base = self.origin.as_deref().cloned().unwrap_or_else(|| normalized(&Map::new()));
-        self.reset_to(base, "보정 변경");
+        self.reset_to(base, "보정 변경")
     }
 
-    pub(crate) fn reset_to(&mut self, base: Settings, label: &str) {
+    pub(crate) fn reset_to(&mut self, base: Settings, label: &str) -> bool {
         self.commit("보정 변경");
-        self.settings = full_reset_settings(base);
+        let target = full_reset_settings(base);
+        if settings_eq(&self.settings, &target) {
+            return false;
+        }
+        self.settings = target;
         self.invalidate();
         if self.commit(label) {
             self.commits.last_mut().expect("reset commit").whole_reset = true;
+            true
+        } else {
+            false
         }
     }
 

@@ -2,7 +2,7 @@
 //! `select_collection`): the collections as a tree (a collection nests under its parent; smart ones carry the
 //! mark `◈ `), the chosen one highlighted, and the four buttons + · 스마트 · 추가 · 삭제.
 
-use eframe::egui::{self, CornerRadius, Pos2, Rect, Sense, Ui, Vec2};
+use eframe::egui::{self, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::commands::{self, collections::CollectionsState};
 use crate::context::AppContext;
@@ -74,22 +74,28 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
     let collapsed = cx.state::<CollectionsState>().collapsed.clone();
     let rows = rows(&collections, &collapsed);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 192.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, t::LIST_BG);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(5),
+        t::LIST_BG,
+        Stroke::new(1.0, t::PANEL_HEADER_LINE),
+        StrokeKind::Inside,
+    );
     let mut chosen = None;
     let mut toggled = None;
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(3.0)));
     egui::ScrollArea::vertical().id_salt("collections_tree").auto_shrink([false, false]).show(&mut child, |ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         for row in &rows {
-            let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
             let selected = current == Some(row.id);
             if selected {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, t::LIST_SELECTED);
+                ui.painter().rect_filled(rect, CornerRadius::same(4), t::LIST_SELECTED);
             } else if response.hovered() {
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, t::LIST_HOVER);
+                ui.painter().rect_filled(rect, CornerRadius::same(4), t::LIST_HOVER);
             }
             let left = 4.0 + row.depth as f32 * 16.0;
-            let arrow = Rect::from_min_size(Pos2::new(rect.left() + left, rect.top()), Vec2::new(16.0, 22.0));
+            let arrow = Rect::from_min_size(Pos2::new(rect.left() + left, rect.top()), Vec2::new(16.0, 24.0));
             if row.parent {
                 widgets::arrow(ui, arrow.center(), !collapsed.contains(&row.id), t::MUTED);
             }

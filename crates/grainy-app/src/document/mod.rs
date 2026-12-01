@@ -230,6 +230,17 @@ pub static NO_FOLDERS: FolderInputs = FolderInputs { rows: Vec::new(), roots: Ve
 /// A listing to read off the window's thread: run it, then give the result to [`CatalogDocument::apply_listing`].
 pub type ListingJob = Box<dyn FnOnce() -> Result<Listing, String> + Send>;
 
+/// What a per-photo reset (`Document::reset_photo` / `Document::reset_slider`) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetOutcome {
+    /// The photo's settings changed.
+    Changed,
+    /// The photo was already at its starting value.
+    Unchanged,
+    /// Waiting in the background for a legacy DNG header before resetting.
+    Waiting,
+}
+
 /// The list of photos, the selection, the open photo's edits, and where they are stored.
 pub trait Document {
     /// Session or catalogue.
@@ -381,34 +392,35 @@ pub trait Document {
     /// The stored settings of photo `id` (`catalog.photo(id)['settings']`): the live ones for the open photo.
     fn stored_settings_of(&self, id: u64) -> Result<Settings, String>;
 
-    fn reset_open(&mut self) -> Result<(), String> {
-        self.edit_mut().reset();
-        Ok(())
+    fn reset_open(&mut self) -> Result<ResetOutcome, String> {
+        Ok(if self.edit_mut().reset() { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
     }
 
     /// One per-photo undo step, using the document's import policy for this photo.
-    fn reset_photo(&mut self, id: u64, label: &str) -> Result<(), String> {
-        self.edit_photos(&[id], &[grainy_core::defaults()], label)?;
-        Ok(())
+    fn reset_photo(&mut self, id: u64, label: &str) -> Result<ResetOutcome, String> {
+        let changed = self.edit_photos_changed(&[id], &[grainy_core::defaults()], label)?;
+        Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
     }
 
     /// Resets one slider control on the open photo, deferring in the background if its RAW default is pending.
-    fn reset_open_slider(&mut self, slider: crate::state::SliderReset, label: &str) -> Result<(), String> {
+    fn reset_open_slider(&mut self, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
         let id = self.current_id();
         if id == 0 {
-            return Ok(());
+            return Ok(ResetOutcome::Unchanged);
         }
         self.reset_slider(id, slider, label)
     }
 
     /// Auto Sync of a double-click resolves the same component on each selected peer.
-    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<(), String> {
+    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
         let mut edit = EditState::new(self.stored_settings_of(id)?);
         slider.apply(&mut edit);
         if edit.dirty() {
-            self.edit_photos(&[id], &[edit.settings().clone()], label)?;
+            let changed = self.edit_photos_changed(&[id], &[edit.settings().clone()], label)?;
+            Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+        } else {
+            Ok(ResetOutcome::Unchanged)
         }
-        Ok(())
     }
 
     /// The stored `info` of photo `id` (`catalog.photo(id)['info']`); a photo without one has its file format.
@@ -425,7 +437,12 @@ pub trait Document {
     /// `rawcolor.retarget`) becomes photo `ids[i]`'s edits as one history row `label` and one undo step of its own
     /// (`undo:{id}`); the open photo goes through its edit state. Photos whose settings do not change write
     /// nothing. Returns how many photos it went through.
-    fn edit_photos(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<usize, String>;
+    fn edit_photos(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<usize, String> {
+        self.edit_photos_changed(ids, settings, label).map(|_| ids.len())
+    }
+
+    /// Same write, returning only the IDs whose fitted settings actually changed.
+    fn edit_photos_changed(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String>;
 
     /// Port of `command_batch.apply(..., remember=False, switch=False)` as `WorkflowTools.apply_edits(...,
     /// retarget=True)` calls it: the values fitted with `rawcolor.retarget`, all written in one transaction (a

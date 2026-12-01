@@ -5,7 +5,10 @@
 
 use std::collections::BTreeSet;
 
-use eframe::egui::{self, CornerRadius, Frame, Margin, Panel, Pos2, Rect, Role, Sense, Ui, Vec2, WidgetInfo};
+use eframe::egui::{
+    self, Color32, CornerRadius, Frame, Margin, Panel, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2,
+    WidgetInfo,
+};
 use grainy_catalog::folders::Platform;
 
 use crate::commands::{self, Invocation};
@@ -58,22 +61,24 @@ impl AppContext {
                 self.set_mode(Mode::Library);
             }
         }
+        ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let title = widgets::spaced(ui, &tr("폴더"), t::bold(10.0), t::SECTION, 2.0);
-            let room = ui.available_width() - 60.0;
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(room, title.size().y + 18.0), Sense::hover());
-            ui.painter().galley(egui::pos2(rect.left(), rect.top() + 12.0), title, t::SECTION);
-            let removable =
-                ColumnState::removable(&query).is_some() && commands::enabled(self, "library.remove_folder");
-            let remove = Button::new("−").width(30.0).enabled(removable).show(ui);
-            if remove.on_hover_text(tr("선택한 폴더를 카탈로그에서 제거 · 원본 파일은 그대로 둡니다")).clicked()
-            {
-                self.run("library.remove_folder");
-            }
-            if Button::new("+").width(30.0).show(ui).on_hover_text(tr("사진 폴더 가져오기")).clicked() {
-                self.run("file.import_folder");
-            }
+            ui.set_min_height(26.0);
+            widgets::section(ui, &tr("폴더"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if Button::new("+").width(28.0).height(26.0).show(ui).on_hover_text(tr("사진 폴더 가져오기")).clicked()
+                {
+                    self.run("file.import_folder");
+                }
+                let removable =
+                    ColumnState::removable(&query).is_some() && commands::enabled(self, "library.remove_folder");
+                let remove = Button::new("−").width(28.0).height(26.0).enabled(removable).show(ui);
+                if remove.on_hover_text(tr("선택한 폴더를 카탈로그에서 제거 · 원본 파일은 그대로 둡니다")).clicked()
+                {
+                    self.run("library.remove_folder");
+                }
+            });
         });
         let mut search = std::mem::take(&mut self.folder_search);
         widgets::line_edit(ui, "folder_search", &mut search, &tr("폴더 찾기"));
@@ -83,15 +88,39 @@ impl AppContext {
             self.change_query(|q| q.recursive = recursive);
         }
         let nodes = self.state::<ColumnState>().nodes.clone();
-        let note = (nodes.is_empty()).then(|| {
-            widgets::wrapped(ui, tr("사진 폴더를 가져오면 여기에 표시됩니다."), t::font(t::FONT_SIZE), t::MUTED, width)
-        });
-        let note_height = note.as_ref().map_or(0.0, |n| n.size().y + 10.0);
-        let tree_height = (ui.available_height() - note_height).clamp(80.0, 500.0);
-        let (tree, background) = ui.allocate_exact_size(Vec2::new(width, tree_height), Sense::click());
-        ui.painter().rect_filled(tree, CornerRadius::ZERO, t::LIST_BG);
-        background.context_menu(|ui| self.folder_menu(ui, None));
-        if !nodes.is_empty() {
+        let avail = ui.available_height().max(0.0);
+        if nodes.is_empty() {
+            let note = widgets::wrapped(
+                ui,
+                tr("사진 폴더를 가져오면 여기에 표시됩니다."),
+                t::font(12.0),
+                t::MUTED,
+                (width - 20.0).max(40.0),
+            );
+            let min_h = (note.size().y + 16.0).min(avail).max(24.0);
+            let box_h = avail.clamp(min_h, 96.0);
+            let (tree, background) = ui.allocate_exact_size(Vec2::new(width, box_h), Sense::click());
+            ui.painter().rect(
+                tree,
+                CornerRadius::same(6),
+                Color32::from_gray(0x16),
+                Stroke::new(1.0, t::PANEL_HEADER_LINE),
+                StrokeKind::Inside,
+            );
+            background.context_menu(|ui| self.folder_menu(ui, None));
+            let text_pos = Pos2::new(tree.left() + 10.0, (tree.center().y - note.size().y * 0.5).max(tree.top() + 4.0));
+            ui.painter_at(tree.shrink(4.0)).galley(text_pos, note, t::MUTED);
+        } else {
+            let tree_height = avail.clamp(60.0, 500.0);
+            let (tree, background) = ui.allocate_exact_size(Vec2::new(width, tree_height), Sense::click());
+            ui.painter().rect(
+                tree,
+                CornerRadius::same(5),
+                t::LIST_BG,
+                Stroke::new(1.0, t::PANEL_HEADER_LINE),
+                StrokeKind::Inside,
+            );
+            background.context_menu(|ui| self.folder_menu(ui, None));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(tree.shrink(4.0)));
             egui::ScrollArea::vertical().id_salt("folder_tree").auto_shrink([false, false]).show(&mut child, |ui| {
                 let expanded = self.state::<ColumnState>().expanded.clone();
@@ -101,10 +130,6 @@ impl AppContext {
                 }
             });
         }
-        if let Some(note) = note {
-            let (rect, _) = ui.allocate_exact_size(note.size(), Sense::hover());
-            ui.painter().galley(rect.min, note, t::MUTED);
-        }
     }
 
     /// One folder of the tree: the arrow, the name (`? ` for a folder that is gone) and the count; a click lists
@@ -113,33 +138,35 @@ impl AppContext {
     fn folder_row(&mut self, ui: &mut Ui, row: &Row, query: &Query) {
         let node = &row.node;
         let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
         let platform = Platform::native();
         let selected = query.folder.as_deref().is_some_and(|f| platform.path_key(f) == node.key);
         if selected {
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, t::LIST_SELECTED);
+            ui.painter().rect_filled(rect, CornerRadius::same(4), t::LIST_SELECTED);
         } else if response.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::ZERO, t::LIST_HOVER);
+            ui.painter().rect_filled(rect, CornerRadius::same(4), t::LIST_HOVER);
         }
         let left = rect.left() + 4.0 + row.depth as f32 * 16.0;
-        let arrow = Rect::from_min_size(Pos2::new(left, rect.top()), Vec2::new(16.0, 22.0));
+        let arrow = Rect::from_min_size(Pos2::new(left, rect.top()), Vec2::new(16.0, 24.0));
         if row.arrow {
-            widgets::arrow(ui, arrow.center(), row.open, t::MUTED);
+            widgets::arrow(ui, arrow.center(), row.open, if selected { t::BRAND } else { t::MUTED });
         }
-        let color = if selected { t::BRAND } else { t::VALUE };
+        let color = if selected { t::BRAND } else { t::SECTION };
         let number = if query.recursive || node.drive { node.total } else { node.direct };
-        let count = widgets::galley(ui, number.to_string(), t::font(t::FONT_SIZE), t::MUTED);
+        let count_color = if selected { t::BRAND } else { t::MUTED };
+        let count = widgets::galley(ui, number.to_string(), t::font(12.0), count_color);
         let count_rect = Rect::from_min_size(
             Pos2::new(rect.right() - 8.0 - count.size().x, rect.center().y - count.size().y / 2.0),
             count.size(),
         );
-        ui.painter().galley(count_rect.min, count, t::MUTED);
+        ui.painter().galley(count_rect.min, count, count_color);
         let name_rect = Rect::from_min_max(
             Pos2::new(arrow.right() + 2.0, rect.top()),
             Pos2::new(count_rect.left() - 6.0, rect.bottom()),
         );
         let name = format!("{}{}", if node.missing { "? " } else { "" }, node.name);
-        widgets::paint_left(ui, name_rect, &name, t::font(t::FONT_SIZE), color);
+        let name_font = if selected { t::bold(t::FONT_SIZE) } else { t::font(t::FONT_SIZE) };
+        widgets::paint_left(ui, name_rect, &name, name_font, color);
         let accessible = name.clone();
         response.widget_info(move || WidgetInfo::selected(Role::TreeItem, true, selected, accessible.clone()));
         let note = if node.missing {
@@ -245,7 +272,9 @@ impl AppContext {
         if Button::new(&tr("사용법 / 구현 범위")).width(width).show(ui).clicked() {
             self.run("settings.help");
         }
+        ui.add_space(3.0);
         widgets::muted(ui, &tr("LOCAL FIRST\n원본 보존 · 보정값 자동 저장"));
+        ui.add_space(3.0);
         let mut open = self.foldouts.contains("collections");
         widgets::foldout(ui, &tr("컬렉션"), &mut open);
         self.set_foldout("collections", open);

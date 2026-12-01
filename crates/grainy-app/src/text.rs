@@ -6,6 +6,21 @@ use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
 pub const ENGLISH: &[(&str, &str)] = &[
+    ("실행 취소는 열린 사진에만 적용됩니다.", "Undo affects only the open photo."),
+    ("다른 사진은 각 사진의 보정 기록에서 복원하세요.", "Restore other photos individually from their edit history."),
+    ("다른 사진은 한 장씩 열어 실행 취소하세요.", "Open each other photo and use Undo."),
+    ("열린 사진에서 실행 취소", "Undo on the open photo"),
+    ("열린 사진에서 다시 실행", "Redo on the open photo"),
+    ("{0} · 1장 변경", "{0} · 1 photo changed"),
+    ("마스크 포함", "Include masks"),
+    ("복구 포함", "Include healing"),
+    ("포함할 마스크가 없습니다.", "No masks to include."),
+    ("포함할 복구 작업이 없습니다.", "No healing edits to include."),
+    ("‘{0}’ 프리셋을 교체할까요? 선택하지 않은 항목은 기존 프리셋에서도 빠집니다.", "Replace ‘{0}’? Unchecked items will be removed from the saved preset."),
+    ("교체", "Replace"),
+    ("먼지 일괄 제거 창에서 ‘다시 적용’을 누르면 이번 취소를 되돌립니다.", "Choose ‘Apply again’ in the batch dust removal window to restore these edits."),
+    ("이 보정을 다시 적용하려면 AI에게 최근 일괄 작업을 다시 실행해 달라고 하세요.", "Ask AI to redo the last batch to restore these edits."),
+    ("교체할 프리셋이 삭제되었습니다.", "The preset to replace was deleted."),
     ("패널 꺼짐", "Panel off"),
     ("패널 켜짐", "Panel on"),
     (
@@ -241,6 +256,10 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("소프트 프루핑 켜기·끄기", "Toggle Soft Proofing"),
     ("흑백 · 컬러 전환", "Toggle Black & White"),
     ("현재 보정 → 선택 사진 동기화", "Sync settings to selected photos"),
+    (
+        "마스크·복구를 복사할 때는 체크한 항목만 덮어씁니다. 원본 사진에 그 항목이 없으면 대상 사진에서도 지워집니다.",
+        "Copying a checked item (Masks or Healing) replaces it on the target photo. If the source has none, that item is cleared.",
+    ),
     ("새 컬렉션 만들기", "New collection"),
     ("탐색기·Finder에서 폴더 열기", "Show folder in Explorer / Finder"),
     (

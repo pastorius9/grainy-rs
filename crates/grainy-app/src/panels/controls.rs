@@ -93,19 +93,34 @@ impl AppContext {
 pub fn choice(ui: &mut Ui, id: &str, accessible: &str, names: &[String], index: usize, width: f32) -> Option<usize> {
     let mut chosen = None;
     let selected = names.get(index).cloned().unwrap_or_default();
+    let in_dev = t::in_develop_column(ui);
+    let compact_h = t::compact_height(ui.ctx());
     ui.scope(|ui| {
-        if !t::in_develop_column(ui) {
-            ui.spacing_mut().button_padding = Vec2::new(7.0, 7.0);
-            ui.spacing_mut().interact_size.y = 30.0;
+        if in_dev {
+            let full_width = width >= 220.0;
+            ui.spacing_mut().button_padding = Vec2::new(8.0, if full_width { 4.0 } else { 2.0 });
+            ui.spacing_mut().interact_size.y = match (compact_h, full_width) {
+                (true, true) => 23.0,
+                (false, true) => 26.0,
+                (true, false) => 21.0,
+                (false, false) => 23.0,
+            };
+        } else {
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 6.0);
+            ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
         }
-        let response =
-            egui::ComboBox::from_id_salt(id).width(width - 2.0).selected_text(selected.clone()).show_ui(ui, |ui| {
-                for (i, name) in names.iter().enumerate() {
-                    if ui.selectable_label(i == index, name).clicked() {
-                        chosen = Some(i);
-                    }
+        let shown_text = if in_dev && width < 220.0 {
+            egui::RichText::new(selected.clone()).font(t::font(12.0))
+        } else {
+            egui::RichText::new(selected.clone()).font(t::font(t::FONT_SIZE))
+        };
+        let response = widgets::combo_box(id).width(width.max(24.0)).selected_text(shown_text).show_ui(ui, |ui| {
+            for (i, name) in names.iter().enumerate() {
+                if ui.selectable_label(i == index, name).clicked() {
+                    chosen = Some(i);
                 }
-            });
+            }
+        });
         // The accessible name: the choice's own name where the oracle gives one, else what it shows.
         let label = if accessible.is_empty() { selected } else { accessible.to_owned() };
         response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label));

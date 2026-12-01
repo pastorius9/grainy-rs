@@ -25,20 +25,26 @@ const MAX_ZOOM: f32 = 16.0;
 
 impl AppContext {
     pub(crate) fn center(&mut self, ui: &mut Ui, tools: &mut [Box<dyn CanvasTool>]) {
+        let compact = t::compact_height(ui.ctx());
         if self.mode == Mode::Develop && self.bars {
-            Panel::bottom("filmstrip")
-                .frame(Frame::new().fill(t::STATUS_BG).inner_margin(Margin::symmetric(3, 3)))
+            let strip = Panel::bottom("filmstrip")
+                .frame(Frame::new().fill(t::STRIP).inner_margin(Margin::symmetric(6, 4)))
                 .show_separator_line(false)
                 .resizable(false)
                 .exact_size(132.0)
                 .show(ui, |ui| self.filmstrip(ui));
+            let r = strip.response.rect;
+            ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, t::REGION_LINE));
         }
         if self.bars {
-            Panel::bottom("view_bar")
-                .frame(Frame::new().fill(t::BG).inner_margin(Margin { left: 12, right: 12, top: 9, bottom: 9 }))
+            let vpad = if compact { 6 } else { 8 };
+            let bar = Panel::bottom("view_bar")
+                .frame(Frame::new().fill(t::BG).inner_margin(Margin { left: 12, right: 12, top: vpad, bottom: vpad }))
                 .show_separator_line(false)
                 .resizable(false)
                 .show(ui, |ui| self.view_bar(ui));
+            let r = bar.response.rect;
+            ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, t::REGION_LINE));
         }
         if self.mode == Mode::Library && self.bars {
             Panel::top("library_toolbar")
@@ -125,79 +131,19 @@ impl AppContext {
             let long = long.max(crate::native_hdr::fitted_side(self, size));
             long.div_ceil(128).max(4) * 128
         });
-        // Keep the photo covering the view when it is larger, centred when smaller.
         let limit = ((shown - area.size()) / 2.0).max(Vec2::ZERO);
         self.pan = self.pan.clamp(-limit, limit);
-        // Whole device pixels at the top left, so 1:1 shows each photo pixel on one screen pixel.
-        let min = area.center() + self.pan - shown / 2.0;
-        let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
-        let rect = Rect::from_min_size(min, shown);
+        let rect = actual_rect(area, shown, self.pan, ppp);
         self.photo_rect = Some(rect);
-        // Visible viewport ROI for true 1:1 GPU tile rendering when zoomed in past the viewport.
-        // Wait until a full-frame base texture exists so switching photos while zoomed always
-        // populates the base frame and whole-frame histogram first.
-        let has_base_frame = self.gpu_texture.is_some() || self.texture.is_some();
-        self.tile_need = if has_base_frame
-            && self.zoom != Zoom::Fit
-            && self.wgpu_render_state.is_some()
-            && rect.width() > 1.0
-            && rect.height() > 1.0
-            && (rect.width() > area.width() * 1.1 || rect.height() > area.height() * 1.1)
-        {
-            let vis = area.intersect(rect);
-            if vis.width() > 1.0 && vis.height() > 1.0 {
-                let u0 = ((vis.left() - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                let v0 = ((vis.top() - rect.top()) / rect.height()).clamp(0.0, 1.0);
-                let u1 = ((vis.right() - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                let v1 = ((vis.bottom() - rect.top()) / rect.height()).clamp(0.0, 1.0);
-                let pad_u = ((u1 - u0) * 0.2).max(0.03);
-                let pad_v = ((v1 - v0) * 0.2).max(0.03);
-                let q_lo = |x: f32| ((x * 16.0).floor() / 16.0).clamp(0.0, 1.0);
-                let q_hi = |x: f32| ((x * 16.0).ceil() / 16.0).clamp(0.0, 1.0);
-                let roi = [q_lo(u0 - pad_u), q_lo(v0 - pad_v), q_hi(u1 + pad_u), q_hi(v1 + pad_v)];
-                ((roi[2] - roi[0]) * (roi[3] - roi[1]) < 0.75).then(|| {
-                    let s = self.settings();
-                    // At actual size, round the visible area out to 128-pixel blocks.
-                    // The worker adds its 96-pixel filter halo outside these bounds.
-                    // Preserve the original tile coordinates for position-dependent
-                    // adjustments and filters with a larger spatial footprint.
-                    if self.zoom == Zoom::Actual
-                        && !self.before
-                        && [
-                            "lens_vignette",
-                            "vignette",
-                            "grain",
-                            "masks",
-                            "shadows",
-                            "highlights",
-                            "clarity",
-                            "texture",
-                            "defringe",
-                            "ai_denoise",
-                            "noise_luma",
-                            "dehaze",
-                            "hdr",
-                            "film_look",
-                        ]
-                        .iter()
-                        .all(|k| !s.bool(k))
-                        && s.f64("sharpen_radius") <= 3.0
-                        && s.f64("noise_color") <= 50.0
-                    {
-                        let lo = |v: f32, size: f32| (v * size / 128.).floor() * 128. / size;
-                        let hi = |v: f32, size: f32| ((v * size / 128.).ceil() * 128. / size).min(1.);
-                        // A fitted frame may round its inferred original size by a pixel.
-                        // Keep a requested tile when it still covers the corrected viewport.
-                        self.tile_need
-                            .filter(|r| r[0] <= u0 && r[1] <= v0 && r[2] >= u1 && r[3] >= v1)
-                            .unwrap_or_else(|| [lo(u0, size.x), lo(v0, size.y), hi(u1, size.x), hi(v1, size.y)])
-                    } else {
-                        roi
-                    }
-                })
-            } else {
-                None
-            }
+        let tiled = self.wgpu_render_state.is_some() && (self.gpu_texture.is_some() || self.texture.is_some());
+        self.actual_hint = None;
+        if tiled && self.zoom == Zoom::Fit && !self.before {
+            let actual = actual_rect(area, size * self.scale_for(Zoom::Actual, area, size, ppp), Vec2::ZERO, ppp);
+            self.actual_hint = viewport_tile(area, actual, size, Zoom::Actual, false, self.settings(), None)
+                .map(|roi| (roi, [area.width(), area.height(), ppp]));
+        }
+        self.tile_need = if tiled && self.zoom != Zoom::Fit {
+            viewport_tile(area, rect, size, self.zoom, self.before, self.settings(), self.tile_need)
         } else {
             None
         };
@@ -422,7 +368,7 @@ impl AppContext {
 
     fn view_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
             let fit_tip = tr_with!("사진 전체를 화면에 맞춥니다. ({0}로 1:1과 번갈아 봅니다)", hint("Z"));
             if widgets::button(ui, &tr("맞춤")).on_hover_text(fit_tip).clicked() {
                 self.run("view.fit");
@@ -436,7 +382,7 @@ impl AppContext {
             if Button::new(&tr("클리핑")).checked(clipping).show(ui).on_hover_text(clip_tip).clicked() {
                 self.run("view.clipping");
             }
-            ui.add_space(2.0);
+            ui.add_space(8.0);
             let zoom = match self.zoom {
                 Zoom::Fit => tr("화면 맞춤"),
                 Zoom::Actual => "100%".to_owned(),
@@ -447,13 +393,19 @@ impl AppContext {
             };
             widgets::label(ui, &zoom, t::MUTED, t::FONT_SIZE);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                if widgets::button(ui, &tr("다시 실행")).clicked() {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if widgets::button(ui, &tr("다시 실행")).on_hover_text(tr("열린 사진에서 다시 실행")).clicked()
+                {
                     self.run("develop.redo");
                 }
-                if widgets::button(ui, &tr("실행 취소")).clicked() {
+                if widgets::button(ui, &tr("실행 취소")).on_hover_text(tr("열린 사진에서 실행 취소")).clicked()
+                {
                     self.run("develop.undo");
                 }
+                ui.add_space(2.0);
+                let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                ui.painter().vline(sep_rect.center().x, sep_rect.y_range(), Stroke::new(1.0, t::DISABLED_BORDER));
+                ui.add_space(2.0);
                 let before =
                     Button::new(&tr("원본 비교")).checked(self.before).show(ui).on_hover_text(tr("단축키: \\"));
                 if before.clicked() {
@@ -472,8 +424,6 @@ impl AppContext {
 
     fn filmstrip(&mut self, ui: &mut Ui) {
         let current = self.doc.current_index();
-        let fit = (ui.available_width() / self.doc.len().clamp(1, 10) as f32).floor();
-        let cell_step = fit.clamp(72.0, STRIP_CELL.x + 6.0);
         egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -481,7 +431,7 @@ impl AppContext {
                 if count == 0 {
                     return;
                 }
-                let step = Vec2::new(cell_step, STRIP_CELL.y);
+                let step = STRIP_CELL + Vec2::new(6.0, 0.0);
                 let (area, _) = ui.allocate_exact_size(Vec2::new(step.x * count as f32, step.y), Sense::hover());
                 let rect = |index: usize| Rect::from_min_size(area.min + Vec2::new(index as f32 * step.x, 0.0), step);
                 if self.scroll_to_current {
@@ -541,23 +491,13 @@ impl AppContext {
         let rect = Rect::from_min_max(cell.min + Vec2::new(4.0, 3.0), cell.max - Vec2::new(4.0, 3.0));
         let current = id == self.doc.current_id();
         let selected = current || self.doc.is_selected(id);
-        let (border, fill) = if current {
-            (t::LIST_BG, t::LIST_BG)
-        } else if selected {
-            (t::LIST_SELECTED_BORDER, t::BUTTON)
-        } else if hover {
-            (t::BUTTON_BORDER, t::LIST_HOVER)
-        } else {
-            (t::LIST_BG, t::LIST_BG)
-        };
         let painter = ui.painter();
-        painter.rect(rect, CornerRadius::ZERO, fill, Stroke::new(1.0, border), StrokeKind::Inside);
-        let area = Rect::from_min_max(rect.min + Vec2::splat(inset.0), rect.max - Vec2::new(inset.0, inset.1));
-        if current {
-            widgets::brackets(painter, area.expand(3.0), 9.0);
+        if hover && !current {
+            painter.rect_filled(rect, CornerRadius::same(6), t::LIST_HOVER);
         }
+        let area = Rect::from_min_max(rect.min + Vec2::splat(inset.0), rect.max - Vec2::new(inset.0, inset.1));
         let thumb = self.thumbs.get(&id);
-        match thumb {
+        let photo_rect = match thumb {
             Some(thumb) if thumb.texture.is_some() && thumb.size.x > 0.0 => {
                 let scale = (area.width() / thumb.size.x).min(area.height() / thumb.size.y);
                 let target = Rect::from_center_size(area.center(), thumb.size * scale);
@@ -565,14 +505,27 @@ impl AppContext {
                 if let Some(texture) = &thumb.texture {
                     painter.image(texture.id(), target, uv, Color32::WHITE);
                 }
+                target
             }
             Some(thumb) if thumb.error.is_some() => {
-                painter.rect_filled(area, CornerRadius::ZERO, t::THUMB_EMPTY);
+                painter.rect_filled(area, CornerRadius::same(3), t::THUMB_EMPTY);
                 painter.text(area.center(), egui::Align2::CENTER_CENTER, "!", t::bold(18.0), t::MUTED);
+                area
             }
             _ => {
-                painter.rect_filled(area, CornerRadius::ZERO, t::THUMB_EMPTY);
+                painter.rect_filled(area, CornerRadius::same(3), t::THUMB_EMPTY);
+                area
             }
+        };
+        if current {
+            widgets::brackets(painter, photo_rect.expand(2.5), 9.0);
+        } else if selected {
+            painter.rect_stroke(
+                photo_rect.expand(1.5),
+                CornerRadius::same(4),
+                Stroke::new(2.0, t::LIST_SELECTED_BORDER),
+                StrokeKind::Outside,
+            );
         }
         if let Some(status) = thumb.map(|t| t.status.as_str()).filter(|s| !s.is_empty()) {
             let badge = Rect::from_min_size(area.min, Vec2::new(area.width(), 18.0));
@@ -587,17 +540,19 @@ impl AppContext {
             "파랑" => Color32::from_rgb(0x95, 0xbc, 0xe9),
             "보라" => Color32::from_rgb(0xc6, 0xa2, 0xe2),
             _ if current => t::BRAND,
-            _ => t::VALUE,
+            _ if selected => t::TEXT,
+            _ => t::SECTION,
         };
         let (name, stars) = photo.caption();
         let label = Rect::from_min_size(
-            Pos2::new(rect.left() + 5.0, rect.bottom() - 33.0),
-            Vec2::new(rect.width() - 10.0, 17.0),
+            Pos2::new(rect.left() + 5.0, rect.bottom() - 32.0),
+            Vec2::new(rect.width() - 10.0, 16.0),
         );
-        let galley = widgets::elided_middle(ui, &name, t::font(t::FONT_SIZE), color, label.width());
+        let name_font = if current { t::bold(12.5) } else { t::font(12.5) };
+        let galley = widgets::elided_middle(ui, &name, name_font, color, label.width());
         painter.galley(label.center() - galley.size() / 2.0, galley, color);
         if !stars.is_empty() {
-            let line = label.translate(Vec2::new(0.0, 16.0));
+            let line = label.translate(Vec2::new(0.0, 15.0));
             let size = (line.width() / stars.chars().count() as f32).min(t::FONT_SIZE);
             let galley = widgets::galley(ui, stars, t::font(size), color);
             painter.galley(line.center() - galley.size() / 2.0, galley, color);
@@ -626,17 +581,30 @@ impl AppContext {
             crate::text::tr_with("{0}장", &[&self.doc.len().to_string()])
         };
         ui.horizontal(|ui| {
-            widgets::label(ui, &source, t::MUTED, t::FONT_SIZE);
-            ui.add_space(8.0);
-            widgets::label(ui, &count, t::MUTED, t::FONT_SIZE);
+            let title_g = widgets::galley(ui, &source, t::bold(16.0), t::BRAND);
+            let count_g = widgets::galley(ui, &count, t::font(t::FONT_SIZE), t::MUTED);
+            let row_h = title_g.size().y.max(count_g.size().y);
+            let (tr_rect, _) = ui.allocate_exact_size(Vec2::new(title_g.size().x, row_h), Sense::hover());
+            ui.painter().galley(
+                Pos2::new(tr_rect.left(), tr_rect.center().y - title_g.size().y * 0.5),
+                title_g,
+                t::BRAND,
+            );
+            ui.add_space(6.0);
+            let (ct_rect, _) = ui.allocate_exact_size(Vec2::new(count_g.size().x, row_h), Sense::hover());
+            ui.painter().galley(
+                Pos2::new(ct_rect.left(), ct_rect.center().y - count_g.size().y * 0.5 + 1.0),
+                count_g,
+                t::MUTED,
+            );
         });
         ui.horizontal(|ui| {
-            widgets::label(ui, "YOUR LIGHT. YOUR LOOK.", t::MUTED, t::FONT_SIZE);
+            widgets::label(ui, "YOUR LIGHT. YOUR LOOK.", t::MUTED, 11.5);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if Button::new("↓")
                     .checked(query.descending)
-                    .width(35.0)
+                    .width(32.0)
                     .show(ui)
                     .on_hover_text(tr("역순으로 정렬"))
                     .clicked()
@@ -647,11 +615,10 @@ impl AppContext {
                 let sorts: Vec<String> =
                     ["가져온 순서", "파일 이름", "촬영 시간", "별점"].iter().map(|s| tr(s)).collect();
                 let index = keys.iter().position(|k| *k == query.sort).unwrap_or(0);
-                if let Some(i) = crate::panels::controls::choice(ui, "sort_order", "", &sorts, index, 120.0) {
+                if let Some(i) = crate::panels::controls::choice(ui, "sort_order", "", &sorts, index, 124.0) {
                     self.change_query(|q| q.sort = keys[i].to_owned());
                 }
-                ui.add_space(6.0);
-                ui.allocate_ui(Vec2::new(230.0, 30.0), |ui| {
+                ui.allocate_ui(Vec2::new(230.0, t::CONTROL_HEIGHT), |ui| {
                     let mut search = std::mem::take(&mut self.search);
                     let changed =
                         widgets::line_edit(ui, "library_search", &mut search, &tr("파일명 · 키워드 검색")).changed();
@@ -718,6 +685,82 @@ impl AppContext {
     }
 }
 
+fn actual_rect(area: Rect, shown: Vec2, pan: Vec2, ppp: f32) -> Rect {
+    let min = area.center() + pan - shown / 2.0;
+    let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
+    Rect::from_min_size(min, shown)
+}
+
+fn viewport_tile(
+    area: Rect,
+    rect: Rect,
+    size: Vec2,
+    zoom: Zoom,
+    before: bool,
+    s: &grainy_core::Settings,
+    previous: Option<[f32; 4]>,
+) -> Option<[f32; 4]> {
+    if rect.width() <= 1.
+        || rect.height() <= 1.
+        || (rect.width() <= area.width() * 1.1 && rect.height() <= area.height() * 1.1)
+    {
+        return None;
+    }
+    let vis = area.intersect(rect);
+    if vis.width() > 1.0 && vis.height() > 1.0 {
+        let u0 = ((vis.left() - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let v0 = ((vis.top() - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        let u1 = ((vis.right() - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let v1 = ((vis.bottom() - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        let pad_u = ((u1 - u0) * 0.2).max(0.03);
+        let pad_v = ((v1 - v0) * 0.2).max(0.03);
+        let q_lo = |x: f32| ((x * 16.0).floor() / 16.0).clamp(0.0, 1.0);
+        let q_hi = |x: f32| ((x * 16.0).ceil() / 16.0).clamp(0.0, 1.0);
+        let roi = [q_lo(u0 - pad_u), q_lo(v0 - pad_v), q_hi(u1 + pad_u), q_hi(v1 + pad_v)];
+        ((roi[2] - roi[0]) * (roi[3] - roi[1]) < 0.75).then(|| {
+            // At actual size, round the visible area out to 128-pixel blocks.
+            // The worker adds its 96-pixel filter halo outside these bounds.
+            // Preserve the original tile coordinates for position-dependent
+            // adjustments and filters with a larger spatial footprint.
+            if zoom == Zoom::Actual
+                && !before
+                && [
+                    "lens_vignette",
+                    "vignette",
+                    "grain",
+                    "masks",
+                    "shadows",
+                    "highlights",
+                    "clarity",
+                    "texture",
+                    "defringe",
+                    "ai_denoise",
+                    "noise_luma",
+                    "dehaze",
+                    "hdr",
+                    "film_look",
+                ]
+                .iter()
+                .all(|k| !s.bool(k))
+                && s.f64("sharpen_radius") <= 3.0
+                && s.f64("noise_color") <= 50.0
+            {
+                let lo = |v: f32, size: f32| (v * size / 128.).floor() * 128. / size;
+                let hi = |v: f32, size: f32| ((v * size / 128.).ceil() * 128. / size).min(1.);
+                // A fitted frame may round its inferred original size by a pixel.
+                // Keep a requested tile when it still covers the corrected viewport.
+                previous
+                    .filter(|r| r[0] <= u0 && r[1] <= v0 && r[2] >= u1 && r[3] >= v1)
+                    .unwrap_or_else(|| [lo(u0, size.x), lo(v0, size.y), hi(u1, size.x), hi(v1, size.y)])
+            } else {
+                roi
+            }
+        })
+    } else {
+        None
+    }
+}
+
 /// A grey checkerboard where no picture has been rendered yet.
 fn checkerboard(painter: &egui::Painter, rect: Rect) {
     let cell = 16.0;
@@ -759,6 +802,35 @@ pub(crate) fn trackpad_pan(events: &[egui::Event]) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_size_uses_the_same_physical_centre_after_pan_resize_and_dpi_changes() {
+        let settings = grainy_core::defaults();
+        let size = Vec2::new(6048., 4024.);
+        let mut cx = AppContext::new(
+            &Default::default(),
+            Box::<crate::render::TestCard>::default(),
+            Box::<crate::session::Session>::default(),
+        );
+        for ppp in [1., 1.25, 1.5, 2.] {
+            for width in [700., 1231.] {
+                let area = Rect::from_min_size(Pos2::new(120.5, 63.), Vec2::new(width, 601.));
+                let shown = size * cx.scale_for(Zoom::Actual, area, size, ppp);
+                let prediction = actual_rect(area, shown, Vec2::ZERO, ppp);
+                cx.pan = Vec2::new(600., -100.);
+                cx.set_zoom(Zoom::Actual);
+                let actual = actual_rect(area, shown, cx.pan, ppp);
+                assert_eq!(actual, prediction);
+                let roi = viewport_tile(area, actual, size, Zoom::Actual, false, &settings, None).unwrap();
+                for (point, axis) in [(area.left(), 0), (area.top(), 1), (area.right(), 2), (area.bottom(), 3)] {
+                    let (start, extent) =
+                        if axis % 2 == 0 { (actual.left(), actual.width()) } else { (actual.top(), actual.height()) };
+                    let visible = (point - start) / extent;
+                    assert!(if axis < 2 { roi[axis] <= visible } else { roi[axis] >= visible });
+                }
+            }
+        }
+    }
 
     #[test]
     fn hovered_pixels_poll_one_readback_and_discard_old_frames() {

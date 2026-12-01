@@ -6,6 +6,8 @@
 //! write `tests/snapshots/photomenu-*`. Every test works on copies and generated photos in temporary folders; the
 //! folder is never opened in a file manager (the opener is a recorder).
 
+#[path = "common/batch_feedback.rs"]
+mod batch_feedback;
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -422,11 +424,14 @@ fn the_scripted_session_writes_what_the_oracle_writes() {
         }
         let expected = steps.next().expect("one record per step");
         assert_eq!(&expected["step"], step);
+        let photos_before = batch_feedback::Before::capture(&cx);
         cx.set_status("");
         run_step(&mut cx, step);
         let at = format!("{step}");
         let last = expected["messages"].as_array().and_then(|m| m.last()).and_then(Value::as_str);
-        assert_eq!(cx.status(), last.unwrap_or(""), "{at}: the status line");
+        let expected_status =
+            last.map(|m| photos_before.rs_batch_feedback(&cx, a[0].as_str().unwrap(), m)).unwrap_or_default();
+        assert_eq!(cx.status(), expected_status, "{at}: the status line");
         assert!(expected["error"].is_null(), "{at}");
         assert_eq!(
             cx.state::<UprightState>().generation,
@@ -511,7 +516,10 @@ fn a_session_turns_flips_converts_restores_and_resets() {
     frame(&mut cx);
     assert_eq!([0, 1, 2].map(|i| setting(&cx, i, "rotation")), [1, 1, 1]);
     assert_eq!(setting(&cx, 3, "rotation"), 0, "not selected");
-    assert_eq!(cx.status(), "3장의 사진에 적용했습니다. 사진별 실행 취소로 되돌릴 수 있습니다.");
+    assert_eq!(
+        cx.status(),
+        "사진 회전 · 3장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 한 장씩 열어 실행 취소하세요."
+    );
     assert!(cx.run("photo.flip_vertical"));
     frame(&mut cx);
     assert_eq!([0, 1, 2].map(|i| setting(&cx, i, "rotation")), [3, 3, 3]);
@@ -520,7 +528,10 @@ fn a_session_turns_flips_converts_restores_and_resets() {
     frame(&mut cx);
     assert_eq!([0, 1, 2].map(|i| setting(&cx, i, "rotation")), [0, 0, 0]);
     assert!([0, 1, 2].iter().all(|i| !cx.doc.settings_of(*i).bool("flip")));
-    assert_eq!(cx.status(), "카메라 방향 복원 · 3장 변경");
+    assert_eq!(
+        cx.status(),
+        "카메라 방향 복원 · 3장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 한 장씩 열어 실행 취소하세요."
+    );
     assert!(cx.run_with("photo.monochrome", &Invocation::value(true)));
     frame(&mut cx);
     assert!([0, 1, 2].iter().all(|i| cx.doc.settings_of(*i).bool("monochrome")));

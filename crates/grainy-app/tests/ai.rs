@@ -1578,6 +1578,42 @@ fn the_tools_act_on_the_window_as_on_the_headless_host() {
     grainy_app::ai::shutdown(&mut harness.state_mut().cx);
 }
 
+#[test]
+fn ask_ai_uses_safe_preset_and_copy_defaults_in_the_open_library() {
+    let _turn = common::language_lock();
+    let dir = fixed_dir("ai-window-preset-locals");
+    let mut harness = window(&dir);
+    let state = harness.state_mut().cx.state::<AiState>();
+    let connection = state.connection.as_ref().unwrap();
+    let gui = connection.gui().unwrap();
+    let tools = Arc::new(
+        GrainyTools::new(connection.service.clone(), Some(gui as Arc<dyn grainy_mcp::Gui>)).with_develop_tools(),
+    );
+    let current = harness.state().cx.doc.current_id();
+    let peer = if current == 1 { 2 } else { 1 };
+    let catalog = grainy_catalog::Catalog::new(dir.join("Library")).unwrap();
+    let mut own = grainy_core::defaults();
+    own.set("masks", json!([{"name":"own"}]));
+    own.set("retouch", json!([{"type":"heal", "radius":0.01}]));
+    own.set("panels_off", json!(["masks", "healing"]));
+    own.set("contrast", 45);
+    catalog.set_settings(peer, &own).unwrap();
+    for mut entry in [json!({"copy_from":current}), json!({"preset":"Soft daylight"})] {
+        entry["ids"] = json!([peer]);
+        let reply = call(&mut harness, &tools, "apply_edits", json!({"edits":[entry]}));
+        assert_eq!(reply["isError"], false, "{reply}");
+        let target = catalog.photo(peer).unwrap().unwrap();
+        for key in ["masks", "retouch", "panels_off"] {
+            assert_eq!(&target["settings"][key], own.value(key));
+        }
+        assert_ne!(&target["settings"]["contrast"], own.value("contrast"));
+        let reply = call(&mut harness, &tools, "undo_last_batch", json!({}));
+        assert_eq!(reply["isError"], false, "{reply}");
+        assert_eq!(grainy_catalog::settings(&catalog.photo(peer).unwrap().unwrap()["settings"]).unwrap(), own);
+    }
+    grainy_app::ai::shutdown(&mut harness.state_mut().cx);
+}
+
 // ---- snapshots ---------------------------------------------------------------------------------------------------
 
 fn windows_snapshots(code: &str) {

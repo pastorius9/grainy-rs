@@ -27,6 +27,7 @@ impl Panel for Crop {
 }
 
 fn body(ui: &mut Ui, cx: &mut AppContext) {
+    ui.spacing_mut().item_spacing.y = 5.0;
     let width = ui.available_width();
     let (open, size, aspect, note) = match crop::session(cx) {
         Some(s) => (s.frame.open, s.size_text.clone(), s.aspect_index, s.level_note.clone()),
@@ -40,7 +41,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     let labels = [tr("적용"), tr("취소")];
     let row =
         [Button::new(&labels[0]).kind(widgets::Kind::Primary).enabled(open), Button::new(&labels[1]).enabled(open)];
-    match widgets::button_row(ui, &row, width, 4.0) {
+    match widgets::button_row(ui, &row, width, 6.0) {
         Some(0) => {
             cx.run("crop.apply");
         }

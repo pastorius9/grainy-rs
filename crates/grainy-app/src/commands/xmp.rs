@@ -111,13 +111,17 @@ pub fn read_sidecars(rows: &[Value]) -> Vec<Read> {
 /// Stops at the first failed read and returns its message; the photos before it stay changed, as in the oracle.
 /// Returns how many photos had a sidecar.
 pub fn apply_sidecars(doc: &mut dyn Document, reads: Vec<Read>) -> Result<usize, String> {
+    apply_reads(doc, reads, &mut Vec::new())
+}
+
+fn apply_reads(doc: &mut dyn Document, reads: Vec<Read>, changed: &mut Vec<u64>) -> Result<usize, String> {
     let mut count = 0;
     for (id, read) in reads {
         let Some(read) = read else { continue };
         let data = read?;
         count += 1;
         if let Some(settings) = &data.settings {
-            doc.edit_photos(&[id as u64], std::slice::from_ref(settings), READ_LABEL)?;
+            changed.extend(doc.edit_photos_changed(&[id as u64], std::slice::from_ref(settings), READ_LABEL)?);
         }
         let catalog = doc.metadata_catalog().ok_or("no library is open")?;
         if let Some(meta) = &data.user_metadata {
@@ -207,15 +211,24 @@ fn read(cx: &mut AppContext, _: &Invocation) {
                 Ok(reads) => reads,
                 Err(message) => return failed(cx, &message),
             };
-            let outcome = apply_sidecars(&mut *cx.doc, reads);
+            let mut edits = Vec::new();
+            let outcome = apply_reads(&mut *cx.doc, reads, &mut edits);
             // `reload_current`: the open photo and the list are read again.
             let ids: Vec<u64> = ids.iter().map(|id| *id as u64).collect();
             if let Err(message) = cx.doc.refresh_command_edits(&ids) {
                 log::warn!("cannot read the photos again: {message}");
             }
             changed(cx);
-            if let Err(message) = outcome {
-                failed(cx, &message);
+            if let Err(ref message) = outcome {
+                failed(cx, message);
+            }
+            if edits.iter().any(|id| *id != cx.doc.current_id()) {
+                let error = outcome.is_err().then(|| cx.status.clone());
+                super::edit::batch_status(cx, READ_LABEL, &edits);
+                if let Some(error) = error {
+                    cx.status = format!("{error} · {}", cx.status);
+                    super::edit::keep_batch_notice(cx);
+                }
             }
         },
     );
