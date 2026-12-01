@@ -49,6 +49,17 @@ pub fn load_full_preview(path: &Path, settings: &Settings) -> Result<(Arc<Photo>
     Ok(PreparedFull::load(path, settings)?.publish())
 }
 
+/// An original whose on-disk content matched, held back from export until displayed.
+#[derive(Clone)]
+pub struct VerifiedFull(PreparedFull);
+
+impl VerifiedFull {
+    /// Publish this verified original for export reuse and return its pixels and metadata.
+    pub fn publish(self) -> (Arc<Photo>, Metadata) {
+        self.0.publish()
+    }
+}
+
 /// An original decoded for a possible zoom. Only a displayed source becomes available to export.
 #[derive(Clone)]
 pub struct PreparedFull {
@@ -101,6 +112,16 @@ impl PreparedFull {
         self.take_matching_while(path, settings, || false)
     }
 
+    /// Verify content match without publishing for export until the foreground accepts it.
+    pub fn verify_while(&self, path: &Path, settings: &Settings, cancelled: impl Fn() -> bool) -> Option<VerifiedFull> {
+        let entry = self.entry.as_ref()?;
+        (entry.matches(path, settings)
+            && !cancelled()
+            && unchanged(path, &entry.stamp, entry.digest, &cancelled)?
+            && !cancelled())
+        .then(|| VerifiedFull(self.clone()))
+    }
+
     /// Abandon verification between blocks when the foreground selects another preview.
     pub fn take_matching_while(
         &self,
@@ -108,12 +129,7 @@ impl PreparedFull {
         settings: &Settings,
         cancelled: impl Fn() -> bool,
     ) -> Option<(Arc<Photo>, Metadata)> {
-        let entry = self.entry.as_ref()?;
-        (entry.matches(path, settings)
-            && !cancelled()
-            && unchanged(path, &entry.stamp, entry.digest, &cancelled)?
-            && !cancelled())
-        .then(|| self.clone().publish())
+        self.verify_while(path, settings, cancelled).map(VerifiedFull::publish)
     }
 }
 
@@ -196,6 +212,19 @@ mod tests {
         File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
         assert!(pending.take_matching_while(&path, &settings, || true).is_none());
         assert!(for_export(&path, &settings).is_none());
+    }
+
+    #[test]
+    fn verify_while_does_not_publish_until_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("staged.dng");
+        std::fs::copy(grainy_testkit::root().join("golden/rawload/_files/bayer0.dng"), &path).unwrap();
+        let settings = grainy_core::defaults();
+        let pending = PreparedFull::load(&path, &settings).unwrap();
+        let verified = pending.verify_while(&path, &settings, || false).expect("unchanged file verifies");
+        assert!(for_export(&path, &settings).is_none(), "verification alone must not publish to export");
+        let (photo, _meta) = verified.publish();
+        assert!(Arc::ptr_eq(&photo, &for_export(&path, &settings).unwrap()));
     }
 
     #[test]
