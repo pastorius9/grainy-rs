@@ -896,6 +896,14 @@ fn copy_choice_combinations_across_sources_and_several_targets() {
                 }
 
                 open(&mut cx, source_id);
+                if explicit_choose && !copy_masks && !copy_healing {
+                    choose(&mut cx, &titles_with_choices(true, true));
+                    let keys = &cx.state::<SyncState>().copy_keys;
+                    assert!(
+                        keys.contains("masks") && keys.contains("retouch"),
+                        "both groups must be on before turning them off"
+                    );
+                }
                 if explicit_choose {
                     let titles = titles_with_choices(copy_masks, copy_healing);
                     choose(&mut cx, &titles);
