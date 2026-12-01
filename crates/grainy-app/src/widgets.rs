@@ -16,17 +16,28 @@ use eframe::egui::{
 
 /// Four open corners leave the photograph or focused control visible.
 pub fn brackets(painter: &egui::Painter, rect: Rect, arm: f32) {
-    let arm = arm.min(rect.width() * 0.35).min(rect.height() * 0.35);
-    for (corner, dx, dy) in [
-        (rect.left_top(), arm, arm),
-        (rect.right_top(), -arm, arm),
-        (rect.left_bottom(), arm, -arm),
-        (rect.right_bottom(), -arm, -arm),
-    ] {
-        let points = [corner + Vec2::new(dx, 0.0), corner, corner + Vec2::new(0.0, dy)];
-        for (width, color) in [(4.0, t::WINDOW), (2.0, Color32::WHITE)] {
-            painter.add(Shape::line(points.to_vec(), Stroke::new(width, color)));
-        }
+    let rect = Rect::from_min_max(
+        Pos2::new(rect.left().round(), rect.top().round()),
+        Pos2::new(rect.right().round(), rect.bottom().round()),
+    );
+    let arm = arm.min(rect.width() * 0.35).min(rect.height() * 0.35).round().max(2.0);
+    let w = 2.0;
+    let corners = [
+        // top-left
+        Rect::from_min_size(rect.left_top(), Vec2::new(arm, w)),
+        Rect::from_min_size(rect.left_top(), Vec2::new(w, arm)),
+        // top-right
+        Rect::from_min_size(Pos2::new(rect.right() - arm, rect.top()), Vec2::new(arm, w)),
+        Rect::from_min_size(Pos2::new(rect.right() - w, rect.top()), Vec2::new(w, arm)),
+        // bottom-left
+        Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - w), Vec2::new(arm, w)),
+        Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - arm), Vec2::new(w, arm)),
+        // bottom-right
+        Rect::from_min_size(Pos2::new(rect.right() - arm, rect.bottom() - w), Vec2::new(arm, w)),
+        Rect::from_min_size(Pos2::new(rect.right() - w, rect.bottom() - arm), Vec2::new(w, arm)),
+    ];
+    for bar in corners {
+        painter.rect_filled(bar, CornerRadius::ZERO, Color32::WHITE);
     }
 }
 
@@ -36,11 +47,13 @@ pub fn paint_focus(ctx: &egui::Context) {
         if response.interact_rect.is_positive() && !response.is_pointer_button_down_on() {
             let pass = ctx.cumulative_pass_nr();
             let row = ctx.data(|d| d.get_temp::<(u64, Id, Rect, Rect)>(Id::unique("focused_meter_bounds")));
-            let (bounds, clip) = row
-                .filter(|(stamp, id, _, _)| *stamp == pass && *id == response.id)
-                .map_or((response.rect, response.interact_rect), |(_, _, bounds, clip)| (bounds, clip));
-            let painter = ctx.layer_painter(response.layer_id).with_clip_rect(clip.intersect(bounds));
-            brackets(&painter, bounds.shrink(1.5), 7.0);
+            if let Some((_, _, bounds, clip)) = row.filter(|(stamp, id, _, _)| *stamp == pass && *id == response.id) {
+                let painter = ctx.layer_painter(response.layer_id).with_clip_rect(clip);
+                brackets(&painter, bounds, 7.0);
+            } else {
+                let painter = ctx.layer_painter(response.layer_id).with_clip_rect(response.interact_rect);
+                brackets(&painter, response.rect, 6.5);
+            }
         }
     }
 }
@@ -62,27 +75,46 @@ pub fn spaced(ui: &Ui, text: &str, font: FontId, color: Color32, spacing: f32) -
     ui.painter().layout_job(job)
 }
 
-/// The kinds of `QPushButton` in the stylesheet.
+/// The kinds of push buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// `QPushButton`.
+    /// Filled secondary button (`raised` / `hover` / `selected`, no outline).
     Normal,
-    /// `QPushButton#primary`.
+    /// Primary confirmation button (`#F2F2F2`, dark text, bold).
     Primary,
-    /// `QPushButton#feedback`.
+    /// Quiet action button (transparent idle, filled on hover/active).
     Feedback,
-    /// `QPushButton#nav`: left-aligned, taller.
+    /// Left-column navigation list row (preserves full click height, pill painted inside).
     Nav,
+    /// Compact quiet inline button (transparent idle, filled on hover/active).
+    Quiet,
 }
 
 impl Kind {
-    fn padding(self, ui: &Ui) -> Vec2 {
+    fn pad_x(self, ui: &Ui) -> f32 {
+        let dev = t::in_develop_column(ui);
         match self {
-            Kind::Normal if t::in_develop_column(ui) => ui.spacing().button_padding,
-            Kind::Normal => Vec2::new(11.0, 7.0),
-            Kind::Primary => Vec2::new(17.0, 9.0),
-            Kind::Feedback => Vec2::new(12.0, 5.0),
-            Kind::Nav => Vec2::new(10.0, 10.0),
+            Kind::Primary if dev => 8.0,
+            Kind::Primary => 15.0,
+            Kind::Normal if dev => 7.0,
+            Kind::Normal => 11.0,
+            Kind::Feedback | Kind::Quiet if dev => 7.0,
+            Kind::Feedback | Kind::Quiet => 9.0,
+            Kind::Nav => 10.0,
+        }
+    }
+
+    fn default_height(self, ui: &Ui) -> f32 {
+        match self {
+            Kind::Nav => 38.0,
+            _ if t::in_develop_column(ui) => {
+                if t::compact_height(ui.ctx()) {
+                    24.0
+                } else {
+                    27.0
+                }
+            }
+            _ => t::CONTROL_HEIGHT,
         }
     }
 }
@@ -95,11 +127,12 @@ pub struct Button<'a> {
     pub checked: bool,
     pub enabled: bool,
     pub width: Option<f32>,
+    pub height: Option<f32>,
 }
 
 impl<'a> Button<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text, kind: Kind::Normal, checked: false, enabled: true, width: None }
+        Self { text, kind: Kind::Normal, checked: false, enabled: true, width: None, height: None }
     }
     pub fn kind(mut self, kind: Kind) -> Self {
         self.kind = kind;
@@ -117,14 +150,17 @@ impl<'a> Button<'a> {
         self.width = Some(width);
         self
     }
+    pub fn height(mut self, height: f32) -> Self {
+        self.height = Some(height);
+        self
+    }
 
     /// The button's size for its text.
     pub fn size(&self, ui: &Ui) -> Vec2 {
         let text = galley(ui, self.text, self.font(), Color32::WHITE);
-        let pad = self.kind.padding(ui);
-        let border = if self.kind == Kind::Primary { 0.0 } else { 2.0 };
-        let height = text.size().y.max(16.0) + 2.0 * pad.y + border;
-        Vec2::new(self.width.unwrap_or(text.size().x + 2.0 * pad.x + border), height)
+        let pad_x = self.kind.pad_x(ui);
+        let height = self.height.unwrap_or_else(|| self.kind.default_height(ui)).max(text.size().y + 4.0);
+        Vec2::new(self.width.unwrap_or((text.size().x + 2.0 * pad_x).ceil()), height)
     }
 
     fn font(&self) -> FontId {
@@ -158,42 +194,122 @@ impl<'a> Button<'a> {
         if !ui.is_rect_visible(rect) {
             return;
         }
-        let hover = self.enabled && response.hovered();
-        let pressed = self.enabled && response.is_pointer_button_down_on();
+        let active_enabled = self.enabled && ui.is_enabled();
+        let hover = active_enabled && response.hovered();
+        let pressed = active_enabled && response.is_pointer_button_down_on();
         let (fill, border, text) = match self.kind {
-            _ if !ui.is_enabled() => (t::BUTTON, Some(t::BUTTON_BORDER), t::VALUE),
-            _ if !self.enabled => (t::BUTTON, Some(t::BUTTON_BORDER), t::BUTTON_DISABLED_TEXT),
-            Kind::Primary => (if hover { t::PRIMARY_HOVER } else { t::PRIMARY }, None, t::PRIMARY_TEXT),
-            Kind::Feedback if pressed => {
-                (crate::theme::CHECKED, Some(t::FEEDBACK_HOVER_BORDER), crate::theme::CHECKED_TEXT)
-            }
-            Kind::Feedback if hover => (t::FEEDBACK_HOVER, Some(t::FEEDBACK_HOVER_BORDER), t::FEEDBACK_HOVER_TEXT),
-            Kind::Feedback => (Color32::TRANSPARENT, Some(t::FEEDBACK_BORDER), t::FEEDBACK_TEXT),
-            _ if pressed || self.checked => (t::CHECKED, Some(t::CHECKED_BORDER), t::CHECKED_TEXT),
-            _ if hover => (t::BUTTON_HOVER, Some(t::BUTTON_HOVER_BORDER), t::TEXT),
-            _ => (t::BUTTON, Some(t::BUTTON_BORDER), t::TEXT),
+            Kind::Nav if !active_enabled => (Color32::TRANSPARENT, None, t::DISABLED),
+            Kind::Nav if pressed || self.checked => (t::CHECKED, None, t::CHECKED_TEXT),
+            Kind::Nav if hover => (t::LIST_HOVER, None, t::TEXT),
+            Kind::Nav => (Color32::TRANSPARENT, None, t::SECTION),
+            _ if !active_enabled => (Color32::TRANSPARENT, Some(t::DISABLED_BORDER), t::BUTTON_DISABLED_TEXT),
+            Kind::Primary if pressed => (Color32::from_gray(0xd8), None, t::PRIMARY_TEXT),
+            Kind::Primary if hover => (t::PRIMARY_HOVER, None, t::PRIMARY_TEXT),
+            Kind::Primary => (t::PRIMARY, None, t::PRIMARY_TEXT),
+            Kind::Feedback | Kind::Quiet if pressed || self.checked => (t::CHECKED, None, t::CHECKED_TEXT),
+            Kind::Feedback | Kind::Quiet if hover => (t::BUTTON_HOVER, None, t::FEEDBACK_HOVER_TEXT),
+            Kind::Feedback | Kind::Quiet => (Color32::TRANSPARENT, None, t::FEEDBACK_TEXT),
+            _ if pressed || self.checked => (t::CHECKED, None, t::CHECKED_TEXT),
+            _ if hover => (t::BUTTON_HOVER, None, t::BRAND),
+            _ => (t::BUTTON, None, t::TEXT),
         };
+        let paint_rect = if self.kind == Kind::Nav { rect.shrink2(Vec2::new(0.0, 3.5)) } else { rect };
         let painter = ui.painter();
         painter.rect(
-            rect,
+            paint_rect,
             CornerRadius::same(5),
             fill,
             border.map_or(Stroke::NONE, |c| Stroke::new(1.0, c)),
             StrokeKind::Inside,
         );
-        let pad = self.kind.padding(ui);
-        let max_width = rect.width() - if self.kind == Kind::Nav { 2.0 * pad.x } else { 4.0 };
+        let pad_x = self.kind.pad_x(ui);
+        let max_width = (paint_rect.width() - if self.kind == Kind::Nav { 2.0 * pad_x } else { 8.0 }).max(4.0);
         let mut label = galley(ui, self.text, self.font(), text);
         if label.size().x > max_width {
             label = elided(ui, self.text, self.font(), text, max_width);
         }
         let pos = if self.kind == Kind::Nav {
-            Pos2::new(rect.left() + pad.x, rect.center().y - label.size().y / 2.0)
+            Pos2::new(paint_rect.left() + pad_x, paint_rect.center().y - label.size().y / 2.0)
         } else {
-            rect.center() - label.size() / 2.0
+            paint_rect.center() - label.size() / 2.0
         };
         painter.galley(pos, label, text);
     }
+}
+
+/// One choice inside a [`segmented`] control.
+#[derive(Debug, Clone, Copy)]
+pub struct Segment<'a> {
+    pub label: &'a str,
+    pub selected: bool,
+    pub tooltip: Option<&'a str>,
+}
+
+impl<'a> Segment<'a> {
+    pub fn new(label: &'a str, selected: bool) -> Self {
+        Self { label, selected, tooltip: None }
+    }
+    pub fn tooltip(mut self, tip: &'a str) -> Self {
+        self.tooltip = Some(tip);
+        self
+    }
+}
+
+/// A segmented control for mutually exclusive alternatives: dark tray (`#121212`, radius 7) with
+/// `#474747` active pill and bold white text. Returns the index clicked this frame.
+pub fn segmented(ui: &mut Ui, id: &str, items: &[Segment<'_>], height: f32) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let pad = 3.0;
+    let gap = 2.0;
+    let max_label_w = items
+        .iter()
+        .map(|it| galley(ui, it.label, t::bold(t::FONT_SIZE), t::CHECKED_TEXT).size().x)
+        .fold(0.0f32, f32::max);
+    let each = (max_label_w + 22.0).ceil();
+    let total_w = 2.0 * pad + items.len() as f32 * each + (items.len().saturating_sub(1)) as f32 * gap;
+    let (tray, _) = ui.allocate_exact_size(Vec2::new(total_w, height), Sense::hover());
+    ui.painter().rect_filled(tray, CornerRadius::same(7), t::INPUT_BG);
+    let inner_h = (height - 2.0 * pad).max(16.0);
+    let mut clicked = None;
+    let enabled = ui.is_enabled();
+    for (i, item) in items.iter().enumerate() {
+        let min = Pos2::new(tray.left() + pad + i as f32 * (each + gap), tray.top() + pad);
+        let rect = Rect::from_min_size(min, Vec2::new(each, inner_h));
+        let response = ui.interact(rect, Id::unique(("seg", id, i)), Sense::click());
+        let label_owned = item.label.to_owned();
+        let selected = item.selected;
+        response.widget_info(move || {
+            if selected {
+                WidgetInfo::selected(Role::Button, enabled, true, label_owned.clone())
+            } else {
+                WidgetInfo::labeled(Role::Button, enabled, label_owned.clone())
+            }
+        });
+        let hover = enabled && response.hovered();
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let (fill, text_color, font) = if selected || pressed {
+            (t::CHECKED, t::CHECKED_TEXT, t::bold(t::FONT_SIZE))
+        } else if hover {
+            (t::BUTTON, t::TEXT, t::font(t::FONT_SIZE))
+        } else {
+            (Color32::TRANSPARENT, t::SECTION, t::font(t::FONT_SIZE))
+        };
+        if fill != Color32::TRANSPARENT {
+            ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+        }
+        let g = galley(ui, item.label, font, text_color);
+        ui.painter().galley(rect.center() - g.size() / 2.0, g, text_color);
+        let response = match item.tooltip {
+            Some(tip) => response.on_hover_text(tip),
+            None => response,
+        };
+        if response.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked
 }
 
 /// A push button of the default kind.
@@ -285,13 +401,35 @@ pub fn button_row(ui: &mut Ui, buttons: &[Button<'_>], width: f32, gap: f32) -> 
     clicked
 }
 
-/// `QLabel#section`: small spaced capitals in the accent colour, with room above and below.
+/// Group title in the Viewfinder style: 12 px semibold `#A0A0A0` with no letter spacing in Korean or
+/// sentence-case English, and 11 px subtly tracked capitals for all-caps ASCII labels (`HISTOGRAM`, `LIBRARY`).
 pub fn section(ui: &mut Ui, text: &str) {
-    let g = spaced(ui, text, t::bold(10.0), t::SECTION, 2.0);
-    let (above, below) = if t::in_develop_column(ui) { (4.0, 2.0) } else { (12.0, 6.0) };
-    let width = if ui.layout().main_dir().is_horizontal() { g.size().x } else { ui.available_width() };
+    let all_caps_ascii = text.is_ascii()
+        && text.chars().any(|c| c.is_ascii_alphabetic())
+        && !text.chars().any(|c| c.is_ascii_lowercase());
+    let g = if all_caps_ascii {
+        spaced(ui, text, t::bold(11.0), t::MUTED, 0.8)
+    } else {
+        galley(ui, text, t::bold(12.0), t::MUTED)
+    };
+    if ui.layout().main_dir().is_horizontal() {
+        let (rect, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+        ui.painter().galley(Pos2::new(rect.left(), rect.center().y - g.size().y / 2.0), g, t::MUTED);
+        return;
+    }
+    let compact_h = t::compact_height(ui.ctx());
+    let (above, below) = if t::in_develop_column(ui) {
+        if compact_h {
+            (5.0, 2.0)
+        } else {
+            (10.0, 4.0)
+        }
+    } else {
+        (10.0, 4.0)
+    };
+    let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, above + g.size().y + below), Sense::hover());
-    ui.painter().galley(Pos2::new(rect.left(), rect.top() + above), g, t::SECTION);
+    ui.painter().galley(Pos2::new(rect.left(), rect.top() + above), g, t::MUTED);
 }
 
 /// `QLabel#muted`, wrapped to the available width.
@@ -307,25 +445,47 @@ pub fn label(ui: &mut Ui, text: &str, color: Color32, size: f32) -> Response {
     response
 }
 
-/// A small filled triangle pointing right (closed) or down (open), Qt's arrow icons.
+/// A crisp vector chevron pointing right (closed) or down (open).
 pub fn arrow(ui: &Ui, center: Pos2, open: bool, color: Color32) {
-    let s = 3.5;
+    let stroke = Stroke::new(1.5, color);
     let points = if open {
-        vec![center + Vec2::new(-s, -s * 0.6), center + Vec2::new(s, -s * 0.6), center + Vec2::new(0.0, s * 0.8)]
+        vec![center + Vec2::new(-3.8, -1.8), center + Vec2::new(0.0, 2.2), center + Vec2::new(3.8, -1.8)]
     } else {
-        vec![center + Vec2::new(-s * 0.6, -s), center + Vec2::new(s * 0.8, 0.0), center + Vec2::new(-s * 0.6, s)]
+        vec![center + Vec2::new(-1.8, -3.8), center + Vec2::new(2.2, 0.0), center + Vec2::new(-1.8, 3.8)]
     };
-    ui.painter().add(Shape::convex_polygon(points, color, Stroke::NONE));
+    ui.painter().add(Shape::line(points, stroke));
 }
 
-/// `QToolButton#foldout`: an arrow and a bold title that show or hide what follows.
+/// `QToolButton#foldout`: a chevron and title that show or hide what follows.
 pub fn foldout(ui: &mut Ui, title: &str, open: &mut bool) -> Response {
-    let g = galley(ui, title, t::bold(t::FONT_SIZE), t::SECTION);
-    let height = if t::in_develop_column(ui) { (g.size().y + 2.0).max(20.0) } else { g.size().y + 18.0 };
-    let width = (g.size().x + 26.0).min(ui.available_width());
+    let in_dev = t::in_develop_column(ui);
+    let compact_h = t::compact_height(ui.ctx());
+    let font = if in_dev { t::font(12.0) } else { t::bold(t::FONT_SIZE) };
+    let base_color = if in_dev { t::SECTION } else { t::TEXT };
+    let height = if in_dev {
+        if compact_h {
+            20.0
+        } else {
+            24.0
+        }
+    } else {
+        28.0
+    };
+    let width = if in_dev {
+        (galley(ui, title, font.clone(), base_color).size().x + 22.0).min(ui.available_width())
+    } else {
+        ui.available_width()
+    };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
-    arrow(ui, Pos2::new(rect.left() + 8.0, rect.center().y), *open, t::SECTION);
-    ui.painter().galley(Pos2::new(rect.left() + 20.0, rect.center().y - g.size().y / 2.0), g, t::SECTION);
+    if response.hovered() && !in_dev {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), t::LIST_HOVER);
+    }
+    let color = if response.hovered() { t::BRAND } else { base_color };
+    let g = galley(ui, title, font, color);
+    let arrow_x = rect.left() + if in_dev { 6.0 } else { 9.0 };
+    let text_x = rect.left() + if in_dev { 16.0 } else { 21.0 };
+    arrow(ui, Pos2::new(arrow_x, rect.center().y), *open, if response.hovered() { t::BRAND } else { t::MUTED });
+    ui.painter().galley(Pos2::new(text_x, rect.center().y - g.size().y / 2.0), g, color);
     if response.clicked() {
         *open = !*open;
     }
@@ -335,11 +495,23 @@ pub fn foldout(ui: &mut Ui, title: &str, open: &mut bool) -> Response {
     response
 }
 
-/// `QCheckBox`: a dark square indicator and the text.
+/// `QCheckBox`: a square indicator and the text.
 pub fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
+    let in_dev = t::in_develop_column(ui);
+    let compact_h = t::compact_height(ui.ctx());
+    let box_size = if in_dev { 14.0 } else { 15.0 };
+    let gap = 7.0;
     let g = galley(ui, text, t::font(t::FONT_SIZE), t::TEXT);
-    let height = if t::in_develop_column(ui) { g.size().y.max(20.0) } else { g.size().y.max(13.0) + 10.0 };
-    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(13.0 + 7.0 + g.size().x, height), Sense::click());
+    let height = if in_dev {
+        if compact_h {
+            24.0
+        } else {
+            27.0
+        }
+    } else {
+        g.size().y.max(box_size) + 10.0
+    };
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(box_size + gap + g.size().x, height), Sense::click());
     if response.clicked() {
         *value = !*value;
         response.mark_changed();
@@ -348,40 +520,46 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
     let enabled = ui.is_enabled();
     let accessible = text.to_owned();
     response.widget_info(move || WidgetInfo::selected(Role::CheckBox, enabled, checked, accessible.clone()));
-    let indicator = Rect::from_center_size(Pos2::new(rect.left() + 6.5, rect.center().y), Vec2::splat(13.0));
-    let border = if response.hovered() { t::BUTTON_HOVER_BORDER } else { t::INPUT_BORDER };
-    ui.painter().rect(
-        indicator,
-        3,
-        if checked { t::TEXT } else { t::INPUT_BG },
-        Stroke::new(1.0, border),
-        StrokeKind::Inside,
-    );
+    let indicator =
+        Rect::from_center_size(Pos2::new(rect.left() + box_size * 0.5, rect.center().y), Vec2::splat(box_size));
+    let (fill, border) = if checked {
+        let on = if response.hovered() { t::BRAND } else { t::CHECK_ON };
+        (on, on)
+    } else {
+        (t::INPUT_BG, if response.hovered() { t::BUTTON_HOVER_BORDER } else { t::INPUT_BORDER })
+    };
+    ui.painter().rect(indicator, CornerRadius::same(3), fill, Stroke::new(1.0, border), StrokeKind::Inside);
     if *value {
         let c = indicator.center();
-        let stroke = Stroke::new(1.6, t::PRIMARY_TEXT);
-        ui.painter().line_segment([c + Vec2::new(-3.5, 0.0), c + Vec2::new(-1.0, 2.8)], stroke);
-        ui.painter().line_segment([c + Vec2::new(-1.0, 2.8), c + Vec2::new(3.8, -3.0)], stroke);
+        let stroke = Stroke::new(1.8, t::PRIMARY_TEXT);
+        ui.painter().line_segment([c + Vec2::new(-3.6, 0.2), c + Vec2::new(-1.0, 2.9)], stroke);
+        ui.painter().line_segment([c + Vec2::new(-1.0, 2.9), c + Vec2::new(3.9, -2.9)], stroke);
     }
-    ui.painter().galley(Pos2::new(rect.left() + 20.0, rect.center().y - g.size().y / 2.0), g, t::TEXT);
+    let text_color = if enabled { t::TEXT } else { t::DISABLED };
+    ui.painter().galley(Pos2::new(rect.left() + box_size + gap, rect.center().y - g.size().y / 2.0), g, text_color);
     response
 }
 
-/// A thumb at the right end means the panel is on.
+/// A thumb at the right end means the panel is on; off shows a hollow ring at the left.
 pub fn paint_switch(ui: &Ui, rect: Rect, on: bool, hover: bool) {
-    let (mut track, mut knob) =
-        if on { (t::SWITCH_TRACK_ON, t::SWITCH_KNOB_ON) } else { (t::SWITCH_TRACK_OFF, t::SWITCH_KNOB_OFF) };
-    if hover {
-        track = lighter(track, 1.3);
-        knob = lighter(knob, 1.15);
-    }
     let painter = ui.painter();
-    let edge = if on { Color32::from_gray(138) } else { t::INPUT_BORDER };
-    painter.rect(rect, 6, if on { track } else { t::INPUT_BG }, Stroke::new(1.0, edge), StrokeKind::Inside);
-    let radius = rect.height() * 0.5 - 2.5;
-    let inset = radius + 2.5;
-    let x = if on { rect.right() - inset } else { rect.left() + inset };
-    painter.circle_filled(Pos2::new(x, rect.center().y), radius, knob);
+    let radius_pill = (rect.height() * 0.5).round() as u8;
+    if on {
+        let track = if hover { lighter(t::SWITCH_TRACK_ON, 1.2) } else { t::SWITCH_TRACK_ON };
+        let edge = if hover { t::BUTTON_HOVER_BORDER } else { t::SWITCH_EDGE_ON };
+        let knob = if hover { t::BRAND } else { t::SWITCH_KNOB_ON };
+        painter.rect(rect, CornerRadius::same(radius_pill), track, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let r = (rect.height() * 0.5 - 3.0).max(2.5);
+        let x = rect.right() - r - 3.0;
+        painter.circle_filled(Pos2::new(x, rect.center().y), r, knob);
+    } else {
+        let edge = if hover { t::BUTTON_HOVER_BORDER } else { t::INPUT_BORDER };
+        let ring = if hover { t::SECTION } else { t::INPUT_BORDER };
+        painter.rect(rect, CornerRadius::same(radius_pill), t::INPUT_BG, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let r = (rect.height() * 0.5 - 3.0).max(2.5);
+        let x = rect.left() + r + 3.0;
+        painter.circle_stroke(Pos2::new(x, rect.center().y), r, Stroke::new(1.2, ring));
+    }
 }
 
 /// `EditedDot`: the panel holds values other than the defaults (grey while the panel is off).
@@ -395,22 +573,38 @@ pub fn lighter(color: Color32, factor: f32) -> Color32 {
     Color32::from_rgb(f(color.r()), f(color.g()), f(color.b()))
 }
 
-/// A single-line text field in the `QLineEdit` style, full width.
+/// A single-line text field in the Viewfinder style, full width and uniform height.
 pub fn line_edit(ui: &mut Ui, id: &str, text: &mut String, hint: &str) -> Response {
+    let width = ui.available_width().max(24.0);
+    line_edit_width(ui, id, text, hint, width)
+}
+
+/// A single-line text field of fixed `width` and uniform control height (`30 px` outside Develop).
+pub fn line_edit_width(ui: &mut Ui, id: &str, text: &mut String, hint: &str, width: f32) -> Response {
+    let height = if t::in_develop_column(ui) {
+        if t::compact_height(ui.ctx()) {
+            24.0
+        } else {
+            26.0
+        }
+    } else {
+        t::CONTROL_HEIGHT
+    };
     let frame = egui::Frame::new()
         .corner_radius(5)
         .fill(t::INPUT_BG)
         .stroke(Stroke::new(1.0, t::INPUT_BORDER))
-        .inner_margin(egui::Margin::symmetric(7, 7));
-    egui::TextEdit::singleline(text)
-        .id_salt(id)
-        .hint_text(egui::RichText::new(hint).color(t::MUTED))
-        .frame(frame)
-        .desired_width(f32::INFINITY)
-        .text_color(t::TEXT)
-        .show(ui)
-        .response
-        .response
+        .inner_margin(egui::Margin::symmetric(8, 5));
+    ui.add_sized(
+        Vec2::new(width.max(24.0), height),
+        egui::TextEdit::singleline(text)
+            .id_salt(id)
+            .hint_text(egui::RichText::new(hint).color(t::MUTED))
+            .frame(frame)
+            .align(Align2::LEFT_CENTER)
+            .desired_width(width.max(24.0))
+            .text_color(t::TEXT),
+    )
 }
 
 /// What a slider row did this frame.
@@ -447,32 +641,41 @@ pub fn adjustment_row(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f6
 /// a RAW import rule, the camera's as-shot white, or a selected entry of a compound setting.
 pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin: f64, enabled: bool) -> RowEvent {
     let mut event = RowEvent::default();
-    let width = ui.available_width();
+    let width = ui.available_width().max(24.0);
     let compact = t::in_develop_column(ui);
-    let short = ui.ctx().content_rect().height() <= 860.0;
-    let height = if short { 20.0 } else { 23.0 };
-    let field_height = height - 2.0;
+    let compact_h = t::compact_height(ui.ctx());
+    let height = if compact_h { 24.0 } else { 30.0 };
+    let font_size = if compact_h { 12.0 } else { t::FONT_SIZE };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let inner = rect.shrink2(Vec2::new(2.0, 0.0));
     let base = Id::unique(("adjustment", id));
-    let value_rect = Rect::from_min_max(Pos2::new(inner.right() - VALUE_WIDTH, inner.top()), inner.max);
-    let slider_rect = Rect::from_min_max(inner.min, Pos2::new(value_rect.left() - 4.0, inner.bottom()));
-    let rail_y = inner.bottom() - 4.0;
+    let split_y = rect.top() + if compact_h { 13.5 } else { 17.0 };
+    let rail_y = (rect.top() + if compact_h { 18.0 } else { 22.0 }).floor() + 0.5;
+    let slider_rect = Rect::from_min_max(Pos2::new(inner.left(), split_y), inner.max);
+    let track = slider_rect.shrink2(Vec2::new(4.0, 0.0));
+    let track_w = track.width().max(1.0);
+    let field_left = (track.right() - VALUE_WIDTH).max(inner.left());
+    let field_rect = Rect::from_min_max(Pos2::new(field_left, inner.top()), Pos2::new(track.right() + 2.0, split_y));
+    let label_rect = Rect::from_min_max(
+        Pos2::new(track.left(), inner.top()),
+        Pos2::new((field_left - 2.0).max(track.left()), split_y),
+    );
     let panel_off = ui.stack().iter().any(|node| node.tags().contains("panel_off"));
     let illuminated = enabled && ui.is_enabled() && !panel_off;
 
-    // Slider
+    // Slider interaction
     let (low, high) = spec.steps();
     let position = spec.position(value);
     let span = (high - low).max(1) as f32;
-    let handle_size = Vec2::new(3.0, 8.0);
-    // Preserve the pointer's calibrated endpoints while drawing a narrower needle.
-    let track = slider_rect.shrink2(Vec2::new(4.0, 0.0));
-    let x_of = |p: i64| track.left() + (p - low) as f32 / span * track.width();
-    let p_of = |x: f32| low + (((x - track.left()) / track.width()).clamp(0.0, 1.0) * span).round() as i64;
+    let handle_size = Vec2::new(6.0, 12.0);
+    let x_of = |p: i64| track.left() + (p - low) as f32 / span * track_w;
+    let p_of = |x: f32| low + (((x - track.left()) / track_w).clamp(0.0, 1.0) * span).round() as i64;
     let slider_id = base.with("slider");
     let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let response = ui.interact(slider_rect, slider_id, sense);
+    let label_hovered = ui.rect_contains_pointer(label_rect) && !egui::Popup::is_any_open(ui.ctx());
+    let label_double_clicked =
+        label_hovered && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     let handle_rect = Rect::from_center_size(Pos2::new(x_of(position), rail_y), handle_size);
     if enabled {
         let (pressed, released, down, pointer) = ui.input(|i| {
@@ -506,7 +709,7 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
             }
             None => d.remove::<Grab>(slider_id),
         });
-        if response.double_clicked() {
+        if response.double_clicked() || label_double_clicked {
             event.set = Some(spec.value_at(spec.position(origin)));
             event.commit = true;
         }
@@ -515,67 +718,23 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
         basic_keys::on_row(&response, spec, value, &mut event, compact);
     }
     if response.has_focus() {
-        let bounds = (ui.ctx().cumulative_pass_nr(), response.id, rect, ui.clip_rect());
+        let focus_rect = rect.expand2(Vec2::new(6.0, 0.5));
+        let bounds = (ui.ctx().cumulative_pass_nr(), response.id, focus_rect, ui.clip_rect());
         ui.data_mut(|d| d.insert_temp(Id::unique("focused_meter_bounds"), bounds));
     }
-    let painter = ui.painter();
-    let shown = event.set.map_or(position, |v| spec.position(v));
-    let zero = spec.position(origin);
-    let changed = shown != zero;
-    let dragging = response.is_pointer_button_down_on();
-    let hover = response.hovered() && illuminated;
-    let color = if !illuminated {
-        t::PANEL_OFF_TEXT
-    } else if changed {
-        t::BRAND
-    } else {
-        t::SECTION
-    };
-    if hover || dragging {
-        painter.rect_filled(rect, 3, t::BUTTON);
-    }
-    let label_font = if changed && illuminated { t::bold(12.0) } else { t::font(12.0) };
-    painter.text(inner.left_top() + Vec2::new(8.0, 0.0), Align2::LEFT_TOP, label, label_font, color);
-    let rail = Rect::from_min_max(Pos2::new(track.left(), rail_y - 0.5), Pos2::new(track.right(), rail_y + 0.5));
-    paint_rail(painter, rail, spec.key, illuminated);
-    for x in [track.left(), track.right()] {
-        painter.vline(x, rail_y - 2.0..=rail_y + 2.0, Stroke::new(1.0, t::INPUT_BORDER));
-    }
-    if hover || dragging {
-        for i in 0..=10 {
-            let x = egui::lerp(track.x_range(), i as f32 / 10.0);
-            painter.vline(x, rail_y - 2.0..=rail_y + 2.0, Stroke::new(1.0, t::INPUT_BORDER));
-        }
-    }
-    painter.vline(x_of(zero), rail_y - 2.5..=rail_y + 2.5, Stroke::new(1.0, t::HANDLE));
-    let ink = if !illuminated {
-        t::DOT_OFF
-    } else if changed {
-        t::LIT
-    } else {
-        t::HANDLE
-    };
-    let center = Pos2::new(x_of(shown), rail_y);
-    if changed {
-        painter.hline(x_of(zero).min(center.x)..=x_of(zero).max(center.x), rail_y, Stroke::new(2.5, ink));
-    }
-    let needle =
-        Rect::from_center_size(center, Vec2::new(if dragging { 4.0 } else { 3.0 }, if changed { 8.0 } else { 6.0 }));
-    if changed && illuminated {
-        let glow = Color32::from_rgba_unmultiplied(t::LIT.r(), t::LIT.g(), t::LIT.b(), 102);
-        painter.add(egui::epaint::RectShape::filled(needle.expand(1.0), 2, glow).with_blur_width(6.0));
-    }
-    painter.rect_filled(needle, 1, ink);
-    let slider_value = spec.value_at(shown);
-    let slider_label = label.to_owned();
-    let slider_enabled = enabled && ui.is_enabled();
-    response.widget_info(move || WidgetInfo::slider(slider_enabled, slider_value, slider_label.clone()));
-    response.on_hover_text(tr("더블클릭하면 기본값으로 돌아갑니다."));
 
-    // Number field (Lightroom-style: focus selects all, ↑/↓ fine-adjusts live, Shift+↑/↓ 10×, Esc reverts).
+    let zero = spec.position(origin);
+    let dragging = response.is_pointer_button_down_on();
     let field_id = base.with("value");
     let focused = ui.memory(|m| m.has_focus(field_id));
-    let shown_value = spec.value_at(shown);
+    let hover = (response.hovered() || label_hovered) && illuminated;
+    if hover || dragging {
+        ui.painter().rect_filled(rect.expand2(Vec2::new(5.0, 0.5)), CornerRadius::same(5), t::BUTTON);
+    }
+
+    // Number field (Lightroom-style: focus selects all, ↑/↓ fine-adjusts live, Shift+↑/↓ 10×, Esc reverts).
+    let shown_before_field = event.set.map_or(position, |v| spec.position(v));
+    let shown_value = spec.value_at(shown_before_field);
     let percentage = matches!(spec.key, "dcp_amount" | "profile_amount" | "preset_amount");
     let mut text: String = if focused {
         ui.data(|d| d.get_temp::<String>(field_id)).unwrap_or_else(|| spec.format(shown_value))
@@ -627,37 +786,37 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     };
     let nudged_before = arrow_nudge != 0 && !escape_pressed && !has_text_event;
     if nudged_before {
-        apply_nudge(&mut text, shown, &mut event);
+        apply_nudge(&mut text, shown_before_field, &mut event);
     }
+    let shown = event.set.map_or(position, |v| spec.position(v));
+    let changed = shown != zero;
+    let row_font = if changed && illuminated { t::bold(font_size) } else { t::font(font_size) };
     let frame = if focused {
-        egui::Frame::new().fill(t::INPUT_BG).stroke(Stroke::new(1.0, t::CHECKED_BORDER))
+        egui::Frame::new().corner_radius(3).fill(t::INPUT_BG).stroke(Stroke::new(1.0, t::CHECKED_BORDER))
     } else {
         egui::Frame::new().stroke(Stroke::new(1.0, Color32::TRANSPARENT))
     }
     .inner_margin(egui::Margin::symmetric(2, 0));
-    let field_rect = Rect::from_center_size(value_rect.center(), Vec2::new(value_rect.width(), field_height));
-    let output = ui
-        .scope_builder(egui::UiBuilder::new().max_rect(field_rect), |ui| {
-            egui::TextEdit::singleline(&mut text)
-                .id(field_id)
-                .frame(frame)
-                .align(Align2::RIGHT_CENTER)
-                .desired_width(field_rect.width())
-                .min_size(field_rect.size())
-                .text_color(if focused {
-                    t::BRAND
-                } else if illuminated && changed {
-                    t::LIT
-                } else if illuminated {
-                    t::VALUE
-                } else {
-                    t::BUTTON_DISABLED_TEXT
-                })
-                .font(if changed && illuminated { t::bold(t::FONT_SIZE) } else { t::font(t::FONT_SIZE) })
-                .interactive(enabled)
-                .show(ui)
+    let mut field_ui = ui.new_child(egui::UiBuilder::new().max_rect(field_rect));
+    field_ui.spacing_mut().interact_size.y = field_rect.height();
+    let output = egui::TextEdit::singleline(&mut text)
+        .id(field_id)
+        .frame(frame)
+        .align(Align2::RIGHT_CENTER)
+        .desired_width(field_rect.width())
+        .min_size(field_rect.size())
+        .text_color(if focused {
+            t::BRAND
+        } else if illuminated && changed {
+            t::LIT
+        } else if illuminated {
+            t::VALUE
+        } else {
+            t::BUTTON_DISABLED_TEXT
         })
-        .inner;
+        .font(row_font.clone())
+        .interactive(enabled)
+        .show(&mut field_ui);
     let field = output.response.response;
     let select_all = |state: &egui::text_edit::TextEditState, text: &str| {
         let mut state = state.clone();
@@ -714,6 +873,81 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     field.on_hover_text(crate::text::tr(
         "숫자를 입력하거나 ↑/↓(Shift: 10배) 키로 미세 조정한 뒤 Enter 또는 다른 곳을 클릭해 적용합니다.",
     ));
+
+    // Paint label (exact shared baseline with value, aligned with track.left()) and full-width meter track
+    let painter = ui.painter();
+    let label_color = if !illuminated {
+        t::PANEL_OFF_TEXT
+    } else if changed {
+        t::BRAND
+    } else {
+        t::SECTION
+    };
+    let max_label_w = (field_rect.left() - track.left() - 4.0).max(8.0);
+    let mut label_galley = galley(ui, label, row_font.clone(), label_color);
+    if label_galley.size().x > max_label_w {
+        label_galley = elided(ui, label, row_font, label_color, max_label_w);
+    }
+    let label_y = output.galley_pos.y + (output.galley.size().y - label_galley.size().y) * 0.5;
+    painter.galley(Pos2::new(track.left(), label_y), label_galley, label_color);
+
+    let gradient_rail =
+        matches!(spec.key, "temperature" | "raw_kelvin" | "kelvin" | "wb_reference" | "tint" | "raw_tint");
+    let rail_half = if gradient_rail && illuminated { 1.0 } else { 0.5 };
+    let rail =
+        Rect::from_min_max(Pos2::new(track.left(), rail_y - rail_half), Pos2::new(track.right(), rail_y + rail_half));
+    paint_rail(painter, rail, spec.key, illuminated);
+    for x in [track.left(), track.right()] {
+        painter.vline(x, rail_y - 2.5..=rail_y + 2.5, Stroke::new(1.0, t::INPUT_BORDER));
+    }
+    if hover || dragging {
+        for i in 1..20 {
+            let x = egui::lerp(track.x_range(), i as f32 / 20.0);
+            painter.vline(x, rail_y - 5.0..=rail_y - 1.0, Stroke::new(1.0, t::TICK));
+        }
+    }
+    let zero_color = if !illuminated {
+        t::DOT_OFF
+    } else if changed {
+        t::ZERO_LIT
+    } else {
+        t::INPUT_BORDER
+    };
+    painter.vline(x_of(zero), rail_y - 3.5..=rail_y + 3.5, Stroke::new(1.0, zero_color));
+    let ink = if !illuminated {
+        t::DOT_OFF
+    } else if changed {
+        t::LIT
+    } else {
+        t::HANDLE
+    };
+    let center = Pos2::new(x_of(shown), rail_y);
+    if changed {
+        painter.hline(x_of(zero).min(center.x)..=x_of(zero).max(center.x), rail_y, Stroke::new(3.0, ink));
+    }
+    let needle_h = if changed {
+        if compact_h {
+            9.0
+        } else {
+            11.0
+        }
+    } else if compact_h {
+        7.0
+    } else {
+        9.0
+    };
+    let needle = Rect::from_center_size(center, Vec2::new(if dragging { 4.0 } else { 3.0 }, needle_h));
+    if changed && illuminated {
+        let glow = Color32::from_rgba_unmultiplied(t::LIT.r(), t::LIT.g(), t::LIT.b(), 102);
+        painter.add(egui::epaint::RectShape::filled(needle.expand(1.0), 2, glow).with_blur_width(6.0));
+    }
+    painter.rect_filled(needle, 1, ink);
+
+    let slider_value = spec.value_at(shown);
+    let slider_label = label.to_owned();
+    let slider_enabled = enabled && ui.is_enabled();
+    response.widget_info(move || WidgetInfo::slider(slider_enabled, slider_value, slider_label.clone()));
+    response.on_hover_text(tr("더블클릭하면 기본값으로 돌아갑니다."));
     event
 }
 
