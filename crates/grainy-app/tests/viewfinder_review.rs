@@ -97,11 +97,16 @@ fn review_screens() {
         let basic = h.get_by_label(&grainy_i18n::tr("기본")).rect();
         println!("PANEL {suffix} height={}", film.top() - basic.top());
         let id = |s| egui::Id::unique(("adjustment", s)).with("slider");
+        let vid = |s| egui::Id::unique(("adjustment", s)).with("value");
         let first = h.ctx.read_response(id("temperature")).unwrap().rect;
+        let first_val = h.ctx.read_response(vid("temperature")).unwrap().rect;
+        let second_val = h.ctx.read_response(vid("tint")).unwrap().rect;
         let last = h.ctx.read_response(id("saturation")).unwrap().rect;
         println!(
-            "GEOMETRY {suffix} WBtop={} saturationBottom={} saturationVisible={:?} trackWidth={}",
-            first.top(),
+            "GEOMETRY {suffix} rowHeight={} rowPitch={} WBtop={} saturationBottom={} saturationVisible={:?} trackWidth={}",
+            first.bottom() - first_val.top(),
+            second_val.top() - first_val.top(),
+            first_val.top(),
             last.bottom(),
             h.ctx.read_response(id("saturation")).unwrap().interact_rect,
             first.width()
@@ -127,31 +132,60 @@ fn review_screens() {
         dialog.show_advanced = true;
         h.state_mut().open_dialog(Box::new(dialog));
         shot(&mut h, &dir, &format!("export-{suffix}"));
-        if lang == Language::English {
-            continue;
-        }
         h.key_press(egui::Key::Escape);
         h.run_steps(3);
-        h.state_mut().open_tool(Tool::Crop);
-        shot(&mut h, &dir, "crop-ko");
+        if lang == Language::Korean {
+            h.state_mut().open_tool(Tool::Crop);
+            shot(&mut h, &dir, "crop-ko");
+        }
         h.state_mut().open_tool(Tool::Masks);
         grainy_app::masks::actions::create_mask(h.state_mut(), "linear");
         grainy_app::masks::actions::stroke(h.state_mut(), &[[0.3, 0.4], [0.7, 0.6]], false);
-        shot(&mut h, &dir, "masks-ko");
-        h.state_mut().open_tool(Tool::Edit);
-        h.state_mut().set_foldout("presets", true);
-        h.state_mut().state::<grainy_app::commands::presets::PresetState>().open.insert("others".into());
-        shot(&mut h, &dir, "presets-ko");
+        shot(&mut h, &dir, &format!("masks-{suffix}"));
+        if lang == Language::Korean {
+            h.state_mut().open_tool(Tool::Edit);
+            h.state_mut().set_expanded_panels(&["metadata"]);
+            shot(&mut h, &dir, "metadata-ko");
+            h.state_mut().set_expanded_panels(&["basic"]);
+            h.state_mut().set_foldout("presets", true);
+            h.state_mut().state::<grainy_app::commands::presets::PresetState>().open.insert("others".into());
+            shot(&mut h, &dir, "presets-ko");
+            h.state_mut().run("sync.choose_items");
+            shot(&mut h, &dir, "copy-dialog-ko");
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+        }
         h.state_mut().set_mode(Mode::Library);
         let dialog =
             grainy_app::dialogs::filter::FilterDialog::new("상세 필터", &json!({"rating_min":3}), |_, _| {}).unwrap();
         h.state_mut().open_dialog(Box::new(dialog));
-        shot(&mut h, &dir, "filter-ko");
-        h.key_press(egui::Key::Escape);
-        h.run_steps(3);
-        h.get_by_label("설정").click();
-        shot(&mut h, &dir, "settings-ko");
+        shot(&mut h, &dir, &format!("filter-{suffix}"));
+        if lang == Language::Korean {
+            h.key_press(egui::Key::Escape);
+            h.run_steps(3);
+            h.get_by_label("설정").click();
+            shot(&mut h, &dir, "settings-ko");
+        }
     }
+    // First-start empty Library screen
+    grainy_i18n::set_language(Language::Korean);
+    let empty_dir = dir.parent().unwrap_or(&dir).join("_empty_library_shot");
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let empty_for_app = empty_dir.clone();
+    let mut empty_h = Harness::builder()
+        .with_size(egui::vec2(1600., 1000.))
+        .with_pixels_per_point(1.0)
+        .with_context_setup(|ctx| {
+            grainy_app::fonts::install(ctx);
+            grainy_app::theme::apply(ctx);
+        })
+        .wgpu()
+        .build_eframe(move |cc| GrainyApp::with_library(&cc.egui_ctx, &empty_for_app, None));
+    common::snapshot::settle(&mut empty_h);
+    empty_h.render().unwrap().save(dir.join("library-empty-ko.png")).unwrap();
+    drop(empty_h);
+    let _ = std::fs::remove_dir_all(&empty_dir);
 }
 
 #[test]
@@ -209,16 +243,18 @@ fn six_meter_states() {
     h.state_mut().set_expanded_panels(&["basic"]);
     h.step();
     let id = egui::Id::unique(("adjustment", "exposure")).with("slider");
+    let vid = egui::Id::unique(("adjustment", "exposure")).with("value");
     let rect = h.ctx.read_response(id).unwrap().rect;
+    let row_bounds = rect.union(h.ctx.read_response(vid).unwrap().rect).expand2(egui::vec2(8., 3.));
     let outside = egui::pos2(160., 420.);
     let save_row = |h: &mut Harness<'_, GrainyApp>, name: &str, warm: bool| {
         let screen = h.render().unwrap();
         let row = image::imageops::crop_imm(
             &screen,
-            rect.left() as u32 - 2,
-            rect.top() as u32,
-            rect.width() as u32 + 64,
-            rect.height() as u32,
+            row_bounds.left().max(0.0) as u32,
+            row_bounds.top().max(0.0) as u32,
+            row_bounds.width() as u32,
+            row_bounds.height() as u32,
         )
         .to_image();
         let has_light = row.pixels().any(|p| p.0[..3] == [255, 215, 156]);
