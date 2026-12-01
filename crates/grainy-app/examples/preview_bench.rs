@@ -21,7 +21,7 @@
 #[path = "preview_bench/interactive.rs"]
 mod interactive;
 
-#[cfg(all(windows, feature = "zoom-diagnostics"))]
+#[cfg(windows)]
 #[path = "preview_bench/native.rs"]
 mod native;
 
@@ -442,6 +442,12 @@ fn main() {
             | "view-hover"
             | "view-idle"
             | "native-frame"
+            | "native-key"
+            | "native-button"
+            | "native-double"
+            | "native-delay-step"
+            | "native-export"
+            | "native-idle"
             | "view-export"
             | "view-click"
             | "view-stroke"
@@ -459,13 +465,14 @@ fn main() {
             grainy_app::logger::init();
             grainy_app::hdr::enable();
         }
-        if group == "native-frame" {
-            #[cfg(all(windows, feature = "zoom-diagnostics"))]
-            native::run(path, scratch.path());
-            #[cfg(not(all(windows, feature = "zoom-diagnostics")))]
-            panic!("native-frame requires Windows and the zoom-diagnostics feature");
-            #[cfg(all(windows, feature = "zoom-diagnostics"))]
-            return;
+        if group.starts_with("native-") {
+            #[cfg(windows)]
+            {
+                native::run(path, group, scratch.path());
+                return;
+            }
+            #[cfg(not(windows))]
+            panic!("{group} requires Windows");
         }
         interactive::interactive(path, &profile, group, scratch.path());
         return;
