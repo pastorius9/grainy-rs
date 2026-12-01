@@ -154,6 +154,27 @@ pub fn default_viewport() -> ViewportBuilder {
         .with_drag_and_drop(true)
 }
 
+/// Shared device and surface setup for the application and native frame diagnostics.
+pub fn native_options(viewport: ViewportBuilder) -> eframe::NativeOptions {
+    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
+    setup.device_descriptor = std::sync::Arc::new(|adapter| {
+        let limits = adapter.limits();
+        eframe::wgpu::DeviceDescriptor {
+            label: Some("Grainy shared wgpu device"),
+            required_limits: limits,
+            ..Default::default()
+        }
+    });
+    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+        // A window whose picture could not be set up (a size the GPU cannot draw) sets it up again.
+        on_surface_status: on_surface_status(),
+        ..Default::default()
+    };
+    eframe::NativeOptions { viewport, renderer: eframe::Renderer::Wgpu, wgpu_options, ..Default::default() }
+}
+
 /// `main`'s window: `builder` with the stored size, position and mode of the data folder.
 pub fn viewport(builder: ViewportBuilder, data_folder: &std::path::Path) -> ViewportBuilder {
     match load(data_folder) {

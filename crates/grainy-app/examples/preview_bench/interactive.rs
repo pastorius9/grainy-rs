@@ -66,7 +66,7 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
     );
     if case.starts_with("view-") {
         use eframe::egui_wgpu;
-        let target_format = wgpu::TextureFormat::Rgba8Unorm;
+        let target_format = wgpu::TextureFormat::Bgra8Unorm;
         let renderer = egui_wgpu::Renderer::new(&device, target_format, Default::default());
         let state = egui_wgpu::RenderState {
             available_adapters: vec![adapter.clone()],
@@ -306,7 +306,6 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
     use eframe::{egui, wgpu};
     use grainy_app::{paths::Arguments, render::Resolution, GrainyApp, Mode};
     let ctx = egui::Context::default();
-    grainy_app::hdr::enable();
     let (wake, repaints) = mpsc::channel();
     ctx.set_request_repaint_callback(move |request| {
         if request.viewport_id == egui::ViewportId::ROOT {
@@ -407,6 +406,8 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
     let inactive = std::env::var("GRAINY_BENCH_INACTIVE").unwrap_or_default();
     let minimized = std::cell::Cell::new(inactive == "minimized");
     let focused = std::cell::Cell::new(inactive != "unfocused");
+    let mut probe_rgb = std::env::var_os("GRAINY_BENCH_POINTER").is_some();
+    let mut first_rgb = None;
     let mut frame = |app: &mut GrainyApp, events: Vec<egui::Event>| {
         let now = Instant::now();
         if now.saturating_duration_since(next_tick) >= tick {
@@ -441,13 +442,31 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
         let old_id = app.frame().map(|f| f.id);
         eframe::App::raw_input_hook(app, &ctx, &mut input);
         if minimized.get() && inactive == "minimize-after-ready" {
-            ctx.run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut host));
+            let _ = ctx.run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut host));
             return (None, false);
         }
         let mut output = ctx.run_ui(input, |ui| {
             eframe::App::logic(app, ui.ctx(), &mut host);
             eframe::App::ui(app, ui, &mut host);
         });
+        if probe_rgb {
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let value = &text.galley.job.text;
+                    if value.starts_with("R ") && value.contains("%  G ") {
+                        if let Some(first) = &first_rgb {
+                            if value != first {
+                                eprintln!("# sampled RGB changed {first} -> {value}");
+                                probe_rgb = false;
+                            }
+                        } else {
+                            first_rgb = Some(value.clone());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         if case == "view-hover" {
             let mut rows = preset_rows.borrow_mut();
             rows.clear();
@@ -541,6 +560,17 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
     if case == "view-idle" {
         let id = fit.id;
         wait_at_fit(&mut app, &mut frame, dwell, &repaints);
+        if inactive == "ai" {
+            let service = app.state::<grainy_app::ai::AiState>().connection.as_ref().unwrap().service.clone();
+            let job = service.new_job("zoom-diagnostic", 1);
+            preview_event("bench_ai_busy", id);
+            frame(&mut app, vec![]);
+            wait_at_fit(&mut app, &mut frame, dwell, &repaints);
+            assert!(job.running());
+            service.end_job(&job, "done", None, None);
+            preview_event("bench_ai_done", id);
+            frame(&mut app, vec![]);
+        }
         if inactive == "minimize-after-ready" {
             minimized.set(true);
             frame(&mut app, vec![]);
@@ -756,7 +786,7 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
                     settle = elapsed(last_move);
                     previous = id;
                     quiet = 0;
-                } else if app.renderer.idle() {
+                } else if app.idle() {
                     quiet += 1;
                 }
                 assert!(elapsed(last_move) < 30_000.);
@@ -890,9 +920,6 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
                     f.tile_uv,
                     f.millis
                 );
-                if let Some(status) = app.renderer.gpu_status().filter(|_| f.gpu.is_none()) {
-                    println!("# GPU status {}", status.text);
-                }
                 let label = match visit {
                     1 => "repeat key",
                     2 => "neighbour key",
@@ -1025,6 +1052,8 @@ fn wait_at_fit<T>(
     let mut frames = 0;
     let mut one_second = false;
     let mut timer_frames = 0;
+    let mut folder_frames = 0;
+    let watched = std::env::var_os("GRAINY_BENCH_WATCH").is_some();
     while Instant::now() < end {
         if start.elapsed() < motion {
             let r = app.photo_rect().expect("photo");
@@ -1043,6 +1072,12 @@ fn wait_at_fit<T>(
                 Err(_) if Instant::now() < end => {
                     frame(app, vec![]);
                     timer_frames += usize::from(one_second);
+                    if watched
+                        && one_second
+                        && app.egui.repaint_causes().iter().any(|c| c.file.ends_with("folder_watch.rs"))
+                    {
+                        folder_frames += 1;
+                    }
                 }
                 Err(_) => break,
             }
@@ -1051,7 +1086,7 @@ fn wait_at_fit<T>(
         one_second = false;
         frames += 1;
     }
-    println!("# dwell frames {frames}, one-second timers {timer_frames}");
+    println!("# dwell frames {frames}, one-second timers {timer_frames}, folder timers {folder_frames}");
 }
 
 fn canvas_digest(

@@ -168,6 +168,13 @@ impl PreviewGpu {
                 fn grainy_idle_tile_budget(vendor: u32, device: u32, window: u64) -> bool;
             }
             let info = gpu.adapter_info();
+            #[cfg(feature = "zoom-diagnostics")]
+            if crate::display::is_simulated_window(window) {
+                unsafe extern "C" {
+                    fn grainy_idle_tile_budget_test(vendor: u32, device: u32, window: u64) -> bool;
+                }
+                return unsafe { grainy_idle_tile_budget_test(info.vendor, info.device, window) }.then_some(gpu);
+            }
             if unsafe { grainy_idle_tile_budget(info.vendor, info.device, window) } {
                 return Some(gpu);
             }

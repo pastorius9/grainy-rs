@@ -14,7 +14,11 @@ fn main() {
             windows_resource::compile("native/grainy.rc", Some("native"));
         }
         println!("cargo:rerun-if-changed=native/hdr_display.cpp");
-        cc::Build::new()
+        let mut native = cc::Build::new();
+        if std::env::var_os("CARGO_FEATURE_ZOOM_DIAGNOSTICS").is_some() {
+            native.define("GRAINY_ZOOM_DIAGNOSTICS", None);
+        }
+        native
             .cpp(true)
             .std("c++17")
             .flag_if_supported("/EHsc")

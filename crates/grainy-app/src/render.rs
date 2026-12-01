@@ -224,7 +224,7 @@ impl Default for SoftProof {
 
 /// The monitor's ICC profile (`Renderer::set_monitor`), read when a job starts.
 pub trait Renderer {
-    /// Start a new document with fresh source caches and its own offline packet directory.
+    /// Update the offline packet directory when the library location changes.
     fn set_library(&mut self, _folder: Option<PathBuf>) {}
 
     /// A different document generation may reuse the same asset directory and photo IDs.

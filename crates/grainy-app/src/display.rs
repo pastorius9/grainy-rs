@@ -332,11 +332,19 @@ pub fn system_place(ctx: &eframe::egui::Context) -> Option<([f64; 4], Option<[f6
     })
 }
 
-/// Explicit opt-in for a frame-loop diagnostic with no native handle. The native
+/// Explicit opt-in for an offscreen or disabled-window frame-loop diagnostic. The native
 /// adapter, power and memory checks still run. This type is absent in normal builds.
 #[cfg(feature = "zoom-diagnostics")]
 #[derive(Default)]
 pub struct SimulatedActiveWindow;
+
+#[cfg(all(windows, feature = "zoom-diagnostics"))]
+static SIMULATED_HWND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(windows, feature = "zoom-diagnostics"))]
+pub(crate) fn is_simulated_window(window: u64) -> bool {
+    window != 0 && SIMULATED_HWND.load(std::sync::atomic::Ordering::Relaxed) == window
+}
 
 /// Before every frame: the monitor the window is on, looked up when the window moved (or every [`SCREEN_CHECK`]);
 /// a different monitor asks for its profile (`DisplayTarget.bind` / `screenChanged` -> `schedule`). Without a
@@ -354,6 +362,10 @@ pub fn watch_window(cx: &mut AppContext, frame: &eframe::Frame) {
     let screen = match native_window(frame) {
         Some(Native::Windows(handle)) => {
             cx.actual_window = Some(handle as usize as u64);
+            #[cfg(all(windows, feature = "zoom-diagnostics"))]
+            if cx.state_ref::<SimulatedActiveWindow>().is_some() {
+                SIMULATED_HWND.store(handle as usize as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             #[cfg(windows)]
             crate::native_hdr::bind(cx, handle);
             grainy_platform::monitor::screen_of_window(handle).unwrap_or_default()
