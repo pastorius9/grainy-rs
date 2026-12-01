@@ -353,7 +353,7 @@ pub fn watch_window(cx: &mut AppContext, frame: &eframe::Frame) {
     }
     let screen = match native_window(frame) {
         Some(Native::Windows(handle)) => {
-            cx.actual_window = Some(handle as u64);
+            cx.actual_window = Some(handle as usize as u64);
             #[cfg(windows)]
             crate::native_hdr::bind(cx, handle);
             grainy_platform::monitor::screen_of_window(handle).unwrap_or_default()

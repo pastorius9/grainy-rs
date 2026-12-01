@@ -297,6 +297,13 @@ fn status_bar(ui: &mut Ui, cx: &mut AppContext) {
 }
 
 impl eframe::App for GrainyApp {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // eframe can deliver only logic passes while the native window is hidden.
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.cx.renderer.hint_actual(None, false);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         crate::window_state::keep_drawable(ui.ctx(), frame);
         crate::display::watch_window(&mut self.cx, frame);

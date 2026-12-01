@@ -1129,16 +1129,12 @@ impl AppContext {
                 && frame.id == self.requests
                 && frame.photo == self.doc.current_id()
                 && self.dialogs.is_empty()
-                && !self.exporting()
+                && !crate::folders::busy(self)
+                && !self.jobs.running(crate::commands::import::COPY_KIND)
+                && !crate::ai::busy(self)
                 && self.wanted.is_some_and(|w| w.preset_hover == 0 && w.crop == grainy_engine::Crop::Cropped)
                 && self.egui.input(|i| i.viewport().minimized != Some(true)))
-            .then_some(crate::render::ActualHint {
-                fit_id: frame.id,
-                window: self.actual_window,
-                roi,
-                viewport,
-                clipping: [self.clip_shadows, self.clip_highlights],
-            })
+            .then_some(crate::render::ActualHint { fit_id: frame.id, window: self.actual_window, roi, viewport })
         });
         let allow_start = hint.is_some()
             && self.renderer.idle()

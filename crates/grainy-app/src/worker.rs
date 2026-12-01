@@ -5,7 +5,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -42,12 +42,18 @@ struct WarmTile {
     cache: grainy_engine::gpu::GpuCache,
 }
 
+// Only the preview worker advances this state. The UI reads it to pause or promote.
+const WAITING: u8 = 0;
+const PREPARING: u8 = 1;
+const READY: u8 = 2;
+const SKIPPED: u8 = 3;
+
 struct IdleTile {
     hint: crate::render::ActualHint,
     fit: PreviewJob,
     deadline: Instant,
     work: Arc<grainy_gpu::IdleWork>,
-    ready: AtomicBool,
+    phase: AtomicU8,
 }
 
 impl IdleTile {
@@ -73,7 +79,7 @@ struct QueuedPreview {
 #[derive(Default)]
 struct Queues {
     idle_tile: Option<Arc<IdleTile>>,
-    attempted_hint: Option<crate::render::ActualHint>,
+    allow_tile: bool,
     preview: Option<QueuedPreview>,
     /// Neighbours of the open photo to read ahead (the preview thread does it when it has nothing else to do).
     prefetch: Vec<PrefetchJob>,
@@ -82,6 +88,28 @@ struct Queues {
     side: Vec<SideJob>,
     /// Jobs taken and not answered yet.
     running: usize,
+}
+
+impl Queues {
+    fn eligible_tile(&self, decoded: bool) -> Option<&Arc<IdleTile>> {
+        self.idle_tile.as_ref().filter(|p| {
+            decoded
+                && self.allow_tile
+                && p.phase.load(Ordering::Acquire) == WAITING
+                && self.running == 0
+                && self.side.is_empty()
+                && self.thumbnails.is_empty()
+        })
+    }
+
+    fn cancel_tiles(&self) {
+        if let Some(plan) = &self.idle_tile {
+            plan.work.cancel();
+        }
+        if let Some(plan) = self.preview.as_ref().and_then(|p| p.warm.as_ref()) {
+            plan.work.cancel();
+        }
+    }
 }
 
 struct Shared {
@@ -113,9 +141,19 @@ struct Shared {
 }
 
 impl Shared {
+    fn stop(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let queues = lock(&self.queues);
+        queues.cancel_tiles();
+        self.preview_ready.notify_all();
+        self.thumbnail_ready.notify_all();
+        self.side_ready.notify_all();
+    }
+
     fn answer(&self, reply: Reply) {
         lock(&self.replies).push(reply);
         lock(&self.queues).running -= 1;
+        self.preview_ready.notify_one();
         if let Some(waker) = lock(&self.waker).clone() {
             waker();
         }
@@ -219,14 +257,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.shared.shutdown.store(true, Ordering::SeqCst);
-        let queues = lock(&self.shared.queues);
-        if let Some(plan) = &queues.idle_tile {
-            plan.work.cancel();
-        }
-        self.shared.preview_ready.notify_all();
-        self.shared.thumbnail_ready.notify_all();
-        self.shared.side_ready.notify_all();
+        self.shared.stop();
     }
 }
 
@@ -235,17 +266,7 @@ impl Renderer for Worker {
         if self.shared.library == library {
             return;
         }
-        // Stop old worker threads before spawning the replacement worker so both don't contend on GPU/CPU.
-        self.shared.shutdown.store(true, Ordering::SeqCst);
-        {
-            let queues = lock(&self.shared.queues);
-            if let Some(plan) = &queues.idle_tile {
-                plan.work.cancel();
-            }
-            self.shared.preview_ready.notify_all();
-            self.shared.thumbnail_ready.notify_all();
-            self.shared.side_ready.notify_all();
-        }
+        self.shared.stop();
         let gpu = self.shared.gpu.as_ref().map(|c| crate::gpu_worker::Control::new(c.requested()));
         let next = Self::start(gpu, self.shared.shared_wgpu.clone(), library);
         *lock(&next.shared.monitor) = lock(&self.shared.monitor).clone();
@@ -282,8 +303,10 @@ impl Renderer for Worker {
         }
         let tile_roi = *lock(&self.shared.tile_roi);
         let warm = queues.idle_tile.take().and_then(|plan| {
-            if plan.matches(&job, tile_roi) {
-                grainy_core::timing::preview_event("idle_tile_join", job.id);
+            let phase = plan.phase.load(Ordering::Acquire);
+            if matches!(phase, PREPARING | READY) && plan.matches(&job, tile_roi) {
+                let stage = if phase == READY { "idle_tile_promote_ready" } else { "idle_tile_join" };
+                grainy_core::timing::preview_event(stage, job.id);
                 plan.work.promote();
                 Some(plan)
             } else {
@@ -298,33 +321,37 @@ impl Renderer for Worker {
 
     fn hint_actual(&mut self, hint: Option<crate::render::ActualHint>, allow_start: bool) {
         let mut queues = lock(&self.shared.queues);
-        // Mouse zoom is recognized on release. A completed tile costs no work to hold
-        // through the press. An unfinished tile yields to any pointer action.
-        let hint = hint.filter(|&h| {
-            allow_start || queues.idle_tile.as_ref().is_some_and(|p| p.hint == h && p.ready.load(Ordering::Acquire))
-        });
-        if queues.idle_tile.as_ref().map(|p| p.hint) == hint
-            || (queues.idle_tile.is_none() && queues.attempted_hint == hint)
-        {
-            return;
-        }
-        if let Some(old) = queues.idle_tile.take() {
+        let permission_changed = queues.allow_tile != allow_start;
+        queues.allow_tile = allow_start;
+        let retiring = queues.idle_tile.is_some();
+        if let Some(old) = &queues.idle_tile {
+            let same = hint == Some(old.hint);
+            let in_flight = old.phase.load(Ordering::Acquire) == PREPARING;
+            if same && (allow_start || !in_flight) {
+                if permission_changed {
+                    self.shared.preview_ready.notify_one();
+                }
+                return;
+            }
             grainy_core::timing::preview_event("idle_tile_disarmed", old.fit.id);
             old.work.cancel();
+            queues.idle_tile = None;
         }
         if let (Some(hint), Some(fit)) = (hint, self.last_preview.as_ref()) {
-            if fit.id == hint.fit_id && fit.resolution == Resolution::Fit && queues.attempted_hint != Some(hint) {
+            if fit.id == hint.fit_id && fit.resolution == Resolution::Fit {
                 grainy_core::timing::preview_event("idle_tile_armed", fit.id);
                 queues.idle_tile = Some(Arc::new(IdleTile {
                     hint,
                     fit: fit.clone(),
                     deadline: Instant::now() + Duration::from_millis(2250),
                     work: Arc::default(),
-                    ready: AtomicBool::new(false),
+                    phase: AtomicU8::new(WAITING),
                 }));
             }
         }
-        self.shared.preview_ready.notify_one();
+        if retiring || hint.is_some() || permission_changed {
+            self.shared.preview_ready.notify_one();
+        }
     }
 
     fn prefetch(&mut self, jobs: Vec<PrefetchJob>) {
@@ -456,13 +483,7 @@ mod idle_tile_tests {
     }
 
     fn hint() -> ActualHint {
-        ActualHint {
-            fit_id: 5,
-            window: None,
-            roi: [0.3, 0.3, 0.7, 0.7],
-            viewport: [1000., 700., 1.],
-            clipping: [false, false],
-        }
+        ActualHint { fit_id: 5, window: None, roi: [0.3, 0.3, 0.7, 0.7], viewport: [1000., 700., 1.] }
     }
 
     #[test]
@@ -504,19 +525,45 @@ mod idle_tile_tests {
         worker.hint_actual(Some(hint()), true);
         let first = lock(&worker.shared.queues).idle_tile.clone().unwrap();
         worker.hint_actual(Some(hint()), false);
-        assert!(first.work.cancelled());
-
+        assert!(!first.work.cancelled(), "a paused deadline survives");
+        {
+            let mut q = lock(&worker.shared.queues);
+            assert!(q.eligible_tile(true).is_none());
+            q.allow_tile = true;
+            assert!(q.eligible_tile(false).is_none());
+            q.running = 1;
+            assert!(q.eligible_tile(true).is_none());
+            q.running = 0;
+            assert!(q.eligible_tile(true).is_some());
+            first.phase.store(PREPARING, Ordering::Release);
+        }
+        worker.hint_actual(Some(hint()), false);
+        assert!(first.work.cancelled(), "unfinished dispatches yield");
         worker.hint_actual(Some(hint()), true);
         let ready = lock(&worker.shared.queues).idle_tile.clone().unwrap();
-        ready.ready.store(true, Ordering::Release);
+        ready.phase.store(READY, Ordering::Release);
         worker.hint_actual(Some(hint()), false);
         assert!(!ready.work.cancelled());
-        worker.hint_actual(Some(ActualHint { clipping: [true, true], ..hint() }), false);
+        worker.hint_actual(None, false);
         assert!(ready.work.cancelled());
         assert!(lock(&worker.shared.queues).idle_tile.is_none());
-        lock(&worker.shared.queues).attempted_hint = Some(hint());
-        worker.hint_actual(Some(hint()), true);
-        assert!(lock(&worker.shared.queues).idle_tile.is_none());
+    }
+
+    #[test]
+    fn stopping_cancels_a_tile_already_transferred_to_the_foreground_queue() {
+        let plan = Arc::new(IdleTile {
+            hint: hint(),
+            fit: fit(),
+            deadline: Instant::now(),
+            work: Arc::default(),
+            phase: AtomicU8::new(PREPARING),
+        });
+        let queues = Queues {
+            preview: Some(QueuedPreview { job: fit(), view: None, tile_roi: None, warm: Some(plan.clone()) }),
+            ..Default::default()
+        };
+        queues.cancel_tiles();
+        assert!(plan.work.cancelled());
     }
 
     #[test]
@@ -540,7 +587,7 @@ mod idle_tile_tests {
     fn repeated_views_arm_once_and_display_changes_cancel_in_flight_work() {
         let mut worker = Worker::with_gpu(true);
         worker.last_preview = Some(fit());
-        for change in 0..8 {
+        for change in 0..7 {
             worker.hint_actual(Some(hint()), true);
             let plan = lock(&worker.shared.queues).idle_tile.clone().unwrap();
             worker.hint_actual(Some(hint()), true);
@@ -548,11 +595,10 @@ mod idle_tile_tests {
             match change {
                 0 => worker.hint_actual(Some(ActualHint { viewport: [999., 700., 1.], ..hint() }), true),
                 1 => worker.hint_actual(Some(ActualHint { viewport: [1000., 700., 2.], ..hint() }), true),
-                2 => worker.hint_actual(Some(ActualHint { clipping: [true, false], ..hint() }), true),
-                3 => worker.set_monitor(Some(grainy_cms::profile("sRGB").unwrap())),
-                4 => worker.set_soft_proof(crate::render::SoftProof { enabled: true, ..Default::default() }),
-                5 => worker.set_hdr_view(crate::hdr::View { visualize: true, ..Default::default() }),
-                6 => worker.hint_actual(Some(ActualHint { window: Some(123), ..hint() }), true),
+                2 => worker.set_monitor(Some(grainy_cms::profile("sRGB").unwrap())),
+                3 => worker.set_soft_proof(crate::render::SoftProof { enabled: true, ..Default::default() }),
+                4 => worker.set_hdr_view(crate::hdr::View { visualize: true, ..Default::default() }),
+                5 => worker.hint_actual(Some(ActualHint { window: Some(123), ..hint() }), true),
                 _ => worker.set_gpu_enabled(false),
             }
             assert!(plan.work.cancelled());
@@ -997,6 +1043,7 @@ impl PreviewState {
         view: Option<usize>,
         tile_roi: Option<[f32; 4]>,
     ) -> Result<Frame, String> {
+        let promotion = self.promotion.take();
         let started = Instant::now();
         let zero_copy_gpu = self.gpu.as_ref().is_some_and(|g| g.has_shared_device());
         // A new monitor's LittleCMS bounds depend only on its profile. Build them alongside
@@ -1015,7 +1062,7 @@ impl PreviewState {
         } else {
             self.source(job)?
         };
-        if let Some(warm) = self.promotion.take() {
+        if let Some(warm) = promotion {
             if warm.source.ptr_eq(&Arc::downgrade(&self.sources[at].photo))
                 && self.gpu.as_mut().is_some_and(|gpu| gpu.accept_full_cache(warm.cache))
             {
@@ -1356,44 +1403,38 @@ fn preview_loop(shared: &Arc<Shared>) {
                     queues = lock(&shared.queues);
                     continue;
                 }
-                let tile = queues.idle_tile.as_ref().filter(|p| queues.attempted_hint != Some(p.hint)).cloned();
-                // A busy decoder will signal this condition variable exactly once. Never
-                // block a foreground request or poll for the decoded original.
-                let tile = tile.filter(|_| {
-                    !state
-                        .zoom_source
-                        .as_ref()
-                        .is_some_and(|slot| slot.started.load(Ordering::Acquire) && slot.decoded.get().is_none())
-                });
-                let tile_at = tile.as_ref().map(|p| p.deadline);
-                if let Some(plan) = tile.filter(|p| p.deadline <= Instant::now()) {
-                    queues.attempted_hint = Some(plan.hint);
-                    let quiet = queues.running == 0 && queues.side.is_empty() && queues.thumbnails.is_empty();
+                let now = Instant::now();
+                if prepare_at.is_some_and(|at| at <= now) {
+                    prepare_at = None;
+                    if state.zoom_source.as_ref().is_some_and(|slot| !ZoomSource::start(slot, shared)) {
+                        prepare_at = Some(now + Duration::from_millis(250));
+                    }
+                    continue;
+                }
+                // A decoder or a competing worker signals completion. An expired tile
+                // deadline must neither consume the attempt nor spin while blocked.
+                let decoded = state.zoom_source.as_ref().is_some_and(|s| s.decoded.get().is_some_and(Option::is_some));
+                let tile = queues.eligible_tile(decoded);
+                let tile_at = tile.map(|p| p.deadline);
+                if let Some(plan) = tile.filter(|p| p.deadline <= now).cloned() {
+                    plan.phase.store(PREPARING, Ordering::Release);
                     drop(queues);
-                    if quiet {
-                        if let Ok(Some(tile)) = caught(|| Ok(state.warm_tile(&plan))) {
-                            plan.ready.store(true, Ordering::Release);
-                            grainy_core::timing::preview_event("idle_tile_ready", plan.fit.id);
-                            prepared = Some((plan, tile));
-                        }
+                    if let Ok(Some(tile)) = caught(|| Ok(state.warm_tile(&plan))) {
+                        plan.phase.store(READY, Ordering::Release);
+                        grainy_core::timing::preview_event("idle_tile_ready", plan.fit.id);
+                        prepared = Some((plan, tile));
+                    } else {
+                        plan.phase.store(SKIPPED, Ordering::Release);
                     }
                     queues = lock(&shared.queues);
                     continue;
                 }
                 if let Some(deadline) = prepare_at.into_iter().chain(tile_at).min() {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        prepare_at = None;
-                        if state.zoom_source.as_ref().is_some_and(|slot| !ZoomSource::start(slot, shared)) {
-                            prepare_at = Some(now + Duration::from_millis(250));
-                        }
-                    } else {
-                        queues = shared
-                            .preview_ready
-                            .wait_timeout(queues, deadline - now)
-                            .unwrap_or_else(|e| e.into_inner())
-                            .0;
-                    }
+                    queues = shared
+                        .preview_ready
+                        .wait_timeout(queues, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
                 } else {
                     queues = shared.preview_ready.wait(queues).unwrap_or_else(|e| e.into_inner());
                 }
@@ -1420,7 +1461,7 @@ fn preview_loop(shared: &Arc<Shared>) {
             Ok(())
         });
         let QueuedPreview { job, view, tile_roi, warm } = queued;
-        state.promotion =
+        let promotion =
             warm.and_then(|plan| prepared.take_if(|(owner, _)| Arc::ptr_eq(owner, &plan)).map(|(_, tile)| tile));
         let monitor = lock(&shared.monitor).clone();
         let soft_proof = lock(&shared.soft_proof).clone();
@@ -1436,9 +1477,10 @@ fn preview_loop(shared: &Arc<Shared>) {
         }
         let mut zoom_candidate = None;
         grainy_core::timing::preview_event(if tile_roi.is_some() { "worker_tile" } else { "worker_whole" }, job.id);
-        let reply = match opening
-            .and_then(|()| caught(|| state.render(&job, monitor.as_ref(), &soft_proof, hdr_view, view, tile_roi)))
-        {
+        let reply = match opening.and_then(|()| {
+            state.promotion = promotion;
+            caught(|| state.render(&job, monitor.as_ref(), &soft_proof, hdr_view, view, tile_roi))
+        }) {
             Ok(mut frame) => {
                 if view.is_some() && frame.gpu.is_some() {
                     zoom_candidate = Some(frame.original);
@@ -1859,6 +1901,7 @@ fn side_loop(shared: &Shared) {
         };
         lock(&shared.side_replies).push(frame);
         lock(&shared.queues).running -= 1;
+        shared.preview_ready.notify_one();
         if let Some(waker) = lock(&shared.waker).clone() {
             waker();
         }

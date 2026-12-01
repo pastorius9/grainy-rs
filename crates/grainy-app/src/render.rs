@@ -417,5 +417,4 @@ pub struct ActualHint {
     pub window: Option<u64>,
     pub roi: [f32; 4],
     pub viewport: [f32; 3],
-    pub clipping: [bool; 2],
 }
