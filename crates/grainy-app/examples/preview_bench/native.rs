@@ -60,7 +60,7 @@ impl Probe {
                     for shape in list.all_entries() {
                         if let egui::Shape::Text(text) = &shape.shape {
                             let value = &text.galley.job.text;
-                            if self.button_pos.is_none() && value == "1:1" {
+                            if value == "1:1" && shape.clip_rect.contains(text.visual_bounding_rect().center()) {
                                 self.button_pos = Some(text.visual_bounding_rect().center());
                             }
                             if self.probe_rgb && value.starts_with("R ") && value.contains("%  G ") {
@@ -524,10 +524,12 @@ pub(super) fn run(path: &Path, case: &str, scratch: &Path) {
     grainy_app::hdr::enable();
     grainy_app::session_state::lock_library(&args).unwrap();
 
+    // Use the app's minimum width (1100x650) so the Develop toolbar buttons do not overlap
+    // while keeping the nonactivating diagnostic window small relative to 1920x1080.
     let viewport =
         grainy_app::window_state::viewport(grainy_app::window_state::default_viewport(), &scratch.join("app"))
-            .with_inner_size([900., 600.])
-            .with_min_inner_size([900., 600.])
+            .with_inner_size([1100., 650.])
+            .with_min_inner_size([1100., 650.])
             .with_active(false);
     // Match main.rs's wgpu setup inline so dc270ce9 links against this same native runner.
     let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
