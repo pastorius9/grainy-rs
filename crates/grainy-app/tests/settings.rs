@@ -338,8 +338,12 @@ fn the_about_box_says_what_the_oracles_says() {
         // The version line names the Rust build and its own version.
         assert_eq!(case["box"]["text"], format!("Grainy {APP_VERSION}"));
         assert_eq!(message.text, format!("Grainy RS {RS_VERSION}"));
-        // The oracle's notice, then the Lensfun attribution the Rust app adds for its built-in lens database.
-        let oracle = case["box"]["informative"].as_str().unwrap();
+        // The original notice with the RS package location, followed by both bundled data credits.
+        let oracle = case["box"]["informative"]
+            .as_str()
+            .unwrap()
+            .replace("THIRD_PARTY_LICENSES folder", "THIRD_PARTY_NOTICES.txt file")
+            .replace("THIRD_PARTY_LICENSES 폴더", "THIRD_PARTY_NOTICES.txt 파일");
         assert_eq!(
             message.informative,
             format!(

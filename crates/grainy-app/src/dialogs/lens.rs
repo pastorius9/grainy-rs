@@ -498,13 +498,16 @@ fn form(ui: &mut egui::Ui, choice: &mut LensChoice, state: &mut Fields) {
                 "aperture" => &mut choice.aperture,
                 _ => &mut choice.distance,
             };
-            spin_box(ui, key, spin, special, 280.0, &mut state.editing);
+            let label_width = special.map_or(0.0, |s| widgets::galley(ui, s, t::font(t::FONT_SIZE), t::TEXT).size().x);
+            let field_width = (label_width + 18.0).max(280.0).min(width);
+            spin_box(ui, key, spin, special, field_width, &mut state.editing);
         });
     }
 }
 
 fn field_frame() -> egui::Frame {
     egui::Frame::new()
+        .corner_radius(5)
         .fill(t::INPUT_BG)
         .stroke(Stroke::new(1.0, t::INPUT_BORDER))
         .inner_margin(egui::Margin::symmetric(7, 6))

@@ -650,10 +650,9 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
     let mut open_advanced = false;
     let mut clear_all = false;
     let query = cx.doc.query();
-    let any_active = state.has_criteria()
-        || !query.search.is_empty()
-        || query.mode != "all"
-        || query.rules.as_object().is_some_and(|m| !m.is_empty());
+    let has_rules = query.rules.as_object().is_some_and(|m| !m.is_empty());
+    let advanced_active = has_rules && query.rules != state.applied_rules;
+    let any_active = state.has_criteria() || !query.search.is_empty() || query.mode != "all" || has_rules;
 
     // Row 1: Lightroom-style Filter Bar header (Text | Attribute | Metadata | None + controls)
     ui.horizontal(|ui| {
@@ -697,7 +696,7 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let adv_label = tr("상세…");
-            if chip_button(ui, &adv_label, false, &tr("상세 필터")).clicked() {
+            if chip_button(ui, &adv_label, advanced_active, &tr("상세 필터")).clicked() {
                 open_advanced = true;
             }
             if any_active {
