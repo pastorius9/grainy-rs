@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use grainy_codecs::ColorManager;
 use grainy_core::Settings;
-use grainy_engine::files::{load_photo, AnalysisSeed, Photo, PreparedFull};
+use grainy_engine::files::{load_photo, AnalysisSeed, Photo, PreparedFull, VerifiedFull};
 use grainy_engine::{develop, develop_cached, Crop, DevelopmentCache, Options, Output};
 use serde_json::{Map, Value};
 
@@ -138,6 +138,57 @@ struct Shared {
     view: Mutex<Option<usize>>,
     /// Normalized `[u0, v0, u1, v1]` viewport region for true 1:1 tile rendering (`Renderer::set_tile_roi`).
     tile_roi: Mutex<Option<[f32; 4]>>,
+    #[cfg(test)]
+    test_ops: Arc<TestOps>,
+}
+
+#[cfg(test)]
+type BgDecodeHook = Arc<dyn Fn(&Path, &Settings) -> Option<PreparedFull> + Send + Sync>;
+#[cfg(test)]
+type VerifyHook = Arc<dyn Fn(&PreparedFull, &Path, &Settings, &dyn Fn() -> bool) -> Option<VerifiedFull> + Send + Sync>;
+#[cfg(test)]
+type LoadFitHook =
+    Arc<dyn Fn(&Path, &Settings) -> Result<(grainy_engine::files::Loaded, Option<AnalysisSeed>), String> + Send + Sync>;
+#[cfg(test)]
+type LoadFullHook = Arc<dyn Fn(&Path, &Settings, u64, Resolution) -> Result<Source, String> + Send + Sync>;
+#[cfg(test)]
+type SpawnVerifyHook =
+    Arc<dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>> + Send + Sync>;
+
+#[cfg(test)]
+struct TestOps {
+    bg_decode: Option<BgDecodeHook>,
+    verify: Option<VerifyHook>,
+    load_fit: Option<LoadFitHook>,
+    load_full: Option<LoadFullHook>,
+    spawn_verify: Option<SpawnVerifyHook>,
+    on_publish: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    on_wait_enter: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_verify_accept: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    zoom_delay: Duration,
+    allow_cpu_zoom: bool,
+    decode_busy: Option<Arc<AtomicBool>>,
+    verify_gate: Option<Arc<VerifierGate>>,
+}
+
+#[cfg(test)]
+impl Default for TestOps {
+    fn default() -> Self {
+        Self {
+            bg_decode: None,
+            verify: None,
+            load_fit: None,
+            load_full: None,
+            spawn_verify: None,
+            on_publish: None,
+            on_wait_enter: None,
+            on_verify_accept: None,
+            zoom_delay: Duration::from_millis(750),
+            allow_cpu_zoom: false,
+            decode_busy: None,
+            verify_gate: None,
+        }
+    }
 }
 
 impl Shared {
@@ -194,6 +245,55 @@ impl Worker {
         shared_wgpu: Option<crate::gpu_worker::SharedWgpu>,
         library: Option<PathBuf>,
     ) -> Self {
+        #[cfg(test)]
+        {
+            Self::start_with_ops(gpu, shared_wgpu, library, Arc::new(TestOps::default()))
+        }
+        #[cfg(not(test))]
+        {
+            Self::start_inner(gpu, shared_wgpu, library)
+        }
+    }
+
+    #[cfg(test)]
+    fn start_with_ops(
+        gpu: Option<Arc<crate::gpu_worker::Control>>,
+        shared_wgpu: Option<crate::gpu_worker::SharedWgpu>,
+        library: Option<PathBuf>,
+        test_ops: Arc<TestOps>,
+    ) -> Self {
+        let shared = Arc::new(Shared {
+            library,
+            analysis_seed: Mutex::default(),
+            queues: Mutex::new(Queues::default()),
+            preview_ready: Condvar::new(),
+            thumbnail_ready: Condvar::new(),
+            side_ready: Condvar::new(),
+            side_replies: Mutex::new(Vec::new()),
+            replies: Mutex::new(Vec::new()),
+            waker: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+            renders: AtomicU64::new(0),
+            thumbnails: AtomicUsize::new(0),
+            prefetched: AtomicUsize::new(0),
+            gpu,
+            shared_wgpu,
+            monitor: Mutex::new(None),
+            soft_proof: Mutex::new(crate::render::SoftProof::default()),
+            hdr_view: Mutex::new(crate::hdr::View::default()),
+            view: Mutex::new(None),
+            tile_roi: Mutex::new(None),
+            test_ops,
+        });
+        Self::spawn_threads(shared)
+    }
+
+    #[cfg(not(test))]
+    fn start_inner(
+        gpu: Option<Arc<crate::gpu_worker::Control>>,
+        shared_wgpu: Option<crate::gpu_worker::SharedWgpu>,
+        library: Option<PathBuf>,
+    ) -> Self {
         let shared = Arc::new(Shared {
             library,
             analysis_seed: Mutex::default(),
@@ -216,6 +316,10 @@ impl Worker {
             view: Mutex::new(None),
             tile_roi: Mutex::new(None),
         });
+        Self::spawn_threads(shared)
+    }
+
+    fn spawn_threads(shared: Arc<Shared>) -> Self {
         let preview = shared.clone();
         let spawned = std::thread::Builder::new().name("grainy-preview".into()).spawn(move || preview_loop(&preview));
         if let Err(error) = spawned {
@@ -271,6 +375,9 @@ impl Renderer for Worker {
     fn replace_document(&mut self, library: Option<PathBuf>) {
         self.shared.stop();
         let gpu = self.shared.gpu.as_ref().map(|c| crate::gpu_worker::Control::new(c.requested()));
+        #[cfg(test)]
+        let next = Self::start_with_ops(gpu, self.shared.shared_wgpu.clone(), library, self.shared.test_ops.clone());
+        #[cfg(not(test))]
         let next = Self::start(gpu, self.shared.shared_wgpu.clone(), library);
         *lock(&next.shared.monitor) = lock(&self.shared.monitor).clone();
         *lock(&next.shared.soft_proof) = lock(&self.shared.soft_proof).clone();
@@ -563,9 +670,18 @@ mod idle_tile_tests {
         let shared = worker.shared.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let cancelled = AtomicBool::new(false);
-            let answer = wait_for_validation(&shared, &OnceLock::new(), &cancelled);
-            tx.send(matches!(answer, Validation::Superseded) && cancelled.load(Ordering::Acquire)).unwrap();
+            let job = fit();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let verifying = Verifying {
+                path: job.path.clone(),
+                key: LoadSettings::new(&job.path, &job.settings),
+                cancelled: cancelled.clone(),
+                outcome: Arc::new(OnceLock::new()),
+                handle: None,
+            };
+            let answer = wait_for_verify_step(&shared, &verifying);
+            drop(verifying);
+            tx.send(matches!(answer, VerifyWait::SupersededOther) && cancelled.load(Ordering::Acquire)).unwrap();
         });
         drop(worker);
         assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap());
@@ -594,13 +710,23 @@ mod idle_tile_tests {
             hdr_view: Default::default(),
             view: Default::default(),
             tile_roi: Default::default(),
+            test_ops: Arc::new(TestOps::default()),
         });
         let (tx, rx) = std::sync::mpsc::channel();
         let wait_shared = shared.clone();
         let waiter = std::thread::spawn(move || {
-            let cancelled = AtomicBool::new(false);
-            let answer = wait_for_validation(&wait_shared, &OnceLock::new(), &cancelled);
-            tx.send((matches!(answer, Validation::Superseded), cancelled.load(Ordering::Acquire))).unwrap();
+            let other_path = PathBuf::from("other.dng");
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let verifying = Verifying {
+                path: other_path.clone(),
+                key: LoadSettings::new(&other_path, &grainy_core::defaults()),
+                cancelled: cancelled.clone(),
+                outcome: Arc::new(OnceLock::new()),
+                handle: None,
+            };
+            let answer = wait_for_verify_step(&wait_shared, &verifying);
+            drop(verifying);
+            tx.send((matches!(answer, VerifyWait::SupersededOther), cancelled.load(Ordering::Acquire))).unwrap();
         });
         {
             let mut q = lock(&shared.queues);
@@ -611,30 +737,30 @@ mod idle_tile_tests {
         waiter.join().unwrap();
         assert!(lock(&shared.replies).is_empty(), "superseded validation must not emit Reply::Failed");
 
-        // While a previous OS read still holds the single verifier slot, another request must
-        // fall back to Reload instead of spawning a second reader thread or using an unverified source.
-        static STALLED_BUSY: AtomicBool = AtomicBool::new(true);
-        let slot = Arc::new(ZoomSource {
-            path: PathBuf::from("stalled.nef"),
-            settings: grainy_core::defaults(),
-            key: LoadSettings::new(Path::new("stalled.nef"), &grainy_core::defaults()),
-            started: AtomicBool::new(true),
-            decoded: OnceLock::new(),
-        });
-        let answer = validate_original_with_slot(&shared, slot, &fit(), &STALLED_BUSY);
-        assert!(matches!(answer, Validation::Reload));
-        assert!(STALLED_BUSY.load(Ordering::Acquire));
+        // While a previous OS read still holds the single verifier slot, another request waits
+        // briefly and then falls back to Reload instead of spawning a second reader thread.
+        lock(&shared.queues).preview = None;
+        let stalled_gate = Arc::new(VerifierGate::new());
+        assert!(stalled_gate.try_acquire());
+        let gate_ref = GateRef::Shared(stalled_gate.clone());
+        let path = PathBuf::from("stalled.nef");
+        let key = LoadSettings::new(&path, &grainy_core::defaults());
+        let answer = acquire_verifier_gate(&shared, &path, &key, &gate_ref);
+        assert!(matches!(answer, GateWait::TimedOut));
+        assert!(!stalled_gate.try_acquire());
+        stalled_gate.release();
     }
 
     #[test]
     fn original_validation_joins_on_normal_finish_and_rejects_modified_files() {
-        static TEST_BUSY: AtomicBool = AtomicBool::new(false);
+        let gate = Arc::new(VerifierGate::new());
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("verify.dng");
         std::fs::copy(grainy_testkit::root().join("golden/rawload/_files/bayer0.dng"), &path).unwrap();
         let settings = grainy_core::defaults();
         let prepared = PreparedFull::load(&path, &settings).unwrap();
-        let worker = Worker::new();
+        let ops = Arc::new(TestOps { verify_gate: Some(gate.clone()), ..Default::default() });
+        let worker = Worker::start_with_ops(None, None, None, ops.clone());
         let job = PreviewJob {
             id: 2,
             photo: 1,
@@ -643,30 +769,40 @@ mod idle_tile_tests {
             resolution: Resolution::Full,
             crop: Crop::Cropped,
         };
-        let slot = Arc::new(ZoomSource {
+        let key = LoadSettings::new(&path, &settings);
+        let mut state = PreviewState::new(None, None);
+        state.worker = Arc::downgrade(&worker.shared);
+        state.zoom_source = Some(Arc::new(ZoomSource {
             path: path.clone(),
             settings: settings.clone(),
-            key: LoadSettings::new(&path, &settings),
+            key: key.clone(),
             started: AtomicBool::new(true),
+            done: AtomicBool::new(true),
             decoded: OnceLock::from(Some(prepared.clone())),
-        });
-        assert!(matches!(validate_original_with_slot(&worker.shared, slot, &job, &TEST_BUSY), Validation::Ready(_)));
-        assert!(!TEST_BUSY.load(Ordering::Acquire), "normal completion must join and release the verifier slot");
+            test_ops: ops.clone(),
+        }));
+        assert!(matches!(state.resolve_prepared_full(&worker.shared, &job, &key), PreparedDecision::Ready { .. }));
+        assert!(gate.try_acquire(), "normal completion must join and release the verifier slot");
+        gate.release();
 
         let mtime = path.metadata().unwrap().modified().unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[0] ^= 1;
         std::fs::write(&path, bytes).unwrap();
         std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
-        let slot = Arc::new(ZoomSource {
+        let key = LoadSettings::new(&path, &settings);
+        state.zoom_source = Some(Arc::new(ZoomSource {
             path: path.clone(),
             settings: settings.clone(),
-            key: LoadSettings::new(&path, &settings),
+            key: key.clone(),
             started: AtomicBool::new(true),
+            done: AtomicBool::new(true),
             decoded: OnceLock::from(Some(prepared)),
-        });
-        assert!(matches!(validate_original_with_slot(&worker.shared, slot, &job, &TEST_BUSY), Validation::Reload));
-        assert!(!TEST_BUSY.load(Ordering::Acquire));
+            test_ops: ops,
+        }));
+        assert!(matches!(state.resolve_prepared_full(&worker.shared, &job, &key), PreparedDecision::Reload));
+        assert!(gate.try_acquire());
+        gate.release();
     }
 
     #[test]
@@ -864,26 +1000,71 @@ struct WholeStats {
     channels: crate::histogram::Channels,
 }
 
-/// One speculative original. A foreground zoom can join the decode. Changing photos drops
-/// the slot, so queued old work is skipped and an already running unpack releases its result.
+/// One speculative original. A foreground zoom can join the decode on `preview_ready`.
+/// Changing photos or load settings drops the slot so queued old work is skipped.
 struct ZoomSource {
     path: PathBuf,
     settings: Settings,
     key: LoadSettings,
     started: AtomicBool,
+    done: AtomicBool,
     decoded: OnceLock<Option<PreparedFull>>,
+    #[cfg(test)]
+    test_ops: Arc<TestOps>,
+}
+
+enum DecodeBusyRef {
+    Static(&'static AtomicBool),
+    #[cfg(test)]
+    Shared(Arc<AtomicBool>),
+}
+
+impl DecodeBusyRef {
+    fn clear(&self) {
+        match self {
+            Self::Static(b) => b.store(false, Ordering::Release),
+            #[cfg(test)]
+            Self::Shared(b) => b.store(false, Ordering::Release),
+        }
+    }
+}
+
+struct DecodeGuard {
+    slot: std::sync::Weak<ZoomSource>,
+    worker: std::sync::Weak<Shared>,
+    busy: DecodeBusyRef,
+}
+
+impl Drop for DecodeGuard {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.upgrade() {
+            let _ = slot.decoded.set(None);
+            slot.done.store(true, Ordering::Release);
+        }
+        self.busy.clear();
+        if let Some(worker) = self.worker.upgrade() {
+            let _queues = lock(&worker.queues);
+            worker.preview_ready.notify_all();
+        }
+    }
 }
 
 impl ZoomSource {
     const PIXEL_BUDGET: usize = 512 * 1024 * 1024;
 
-    fn decode(&self) -> Option<&PreparedFull> {
-        self.decoded
-            .get_or_init(|| {
-                let _span = grainy_core::timing::Span::new("preview.zoom_source");
-                PreparedFull::load(&self.path, &self.settings).ok().filter(|p| p.fits_read_ahead(Self::PIXEL_BUDGET))
-            })
-            .as_ref()
+    fn run_decode(&self) {
+        let _span = grainy_core::timing::Span::new("preview.zoom_source");
+        let result = caught(|| {
+            #[cfg(test)]
+            if let Some(hook) = &self.test_ops.bg_decode {
+                return Ok(hook(&self.path, &self.settings));
+            }
+            Ok(PreparedFull::load(&self.path, &self.settings).ok().filter(|p| p.fits_read_ahead(Self::PIXEL_BUDGET)))
+        })
+        .ok()
+        .flatten();
+        let _ = self.decoded.set(result);
+        self.done.store(true, Ordering::Release);
     }
 
     fn start(slot: &Arc<Self>, shared: &Arc<Shared>) -> bool {
@@ -897,22 +1078,35 @@ impl ZoomSource {
             rayon::ThreadPoolBuilder::new().num_threads(3).thread_name(|i| format!("grainy-zoom-{i}")).build().ok()
         });
         if let Some(pool) = pool {
-            if BUSY.swap(true, Ordering::AcqRel) {
-                return false;
-            }
+            #[cfg(test)]
+            let busy = match &shared.test_ops.decode_busy {
+                Some(b) => {
+                    if b.swap(true, Ordering::AcqRel) {
+                        return false;
+                    }
+                    DecodeBusyRef::Shared(Arc::clone(b))
+                }
+                None => {
+                    if BUSY.swap(true, Ordering::AcqRel) {
+                        return false;
+                    }
+                    DecodeBusyRef::Static(&BUSY)
+                }
+            };
+            #[cfg(not(test))]
+            let busy = {
+                if BUSY.swap(true, Ordering::AcqRel) {
+                    return false;
+                }
+                DecodeBusyRef::Static(&BUSY)
+            };
             slot.started.store(true, Ordering::Release);
             let weak = Arc::downgrade(slot);
             let worker = Arc::downgrade(shared);
             pool.spawn(move || {
+                let _guard = DecodeGuard { slot: weak.clone(), worker, busy };
                 if let Some(slot) = weak.upgrade() {
-                    let _ = caught(|| Ok(slot.decode().is_some()));
-                }
-                BUSY.store(false, Ordering::Release);
-                if let Some(worker) = worker.upgrade() {
-                    let queues = lock(&worker.queues);
-                    if queues.idle_tile.is_some() {
-                        worker.preview_ready.notify_one();
-                    }
+                    slot.run_decode();
                 }
             });
         }
@@ -920,97 +1114,337 @@ impl ZoomSource {
     }
 }
 
-type ValidatedSource = (Arc<Photo>, grainy_codecs::Metadata);
-
-enum Validation {
-    Ready(ValidatedSource),
-    Reload,
-    Superseded,
+/// Process-wide slot limiting original-content verification to at most one thread across all
+/// open libraries, with interruptible wakeup for workers waiting on another original's check.
+struct GateState {
+    busy: bool,
+    waiters: Vec<std::sync::Weak<Shared>>,
 }
 
-struct BusyGuard(&'static AtomicBool);
-
-impl Drop for BusyGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
+struct VerifierGate {
+    state: Mutex<GateState>,
 }
 
-/// A filesystem read may block inside the OS even after cancellation. At most one
-/// validation can outlive its request, across all libraries. The preview lane wakes
-/// immediately on a new request or shutdown and never joins a stalled file read;
-/// normal completions join before returning so no reader thread lingers.
-fn validate_original(shared: &Arc<Shared>, slot: Arc<ZoomSource>, job: &PreviewJob) -> Validation {
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    validate_original_with_slot(shared, slot, job, &BUSY)
-}
+impl VerifierGate {
+    const fn new() -> Self {
+        Self { state: Mutex::new(GateState { busy: false, waiters: Vec::new() }) }
+    }
 
-fn validate_original_with_slot(
-    shared: &Arc<Shared>,
-    slot: Arc<ZoomSource>,
-    job: &PreviewJob,
-    busy: &'static AtomicBool,
-) -> Validation {
-    if slot.decoded.get().is_some_and(Option::is_none) {
-        return Validation::Reload;
+    fn try_acquire(&self) -> bool {
+        let mut s = lock(&self.state);
+        if s.busy {
+            return false;
+        }
+        s.busy = true;
+        true
     }
-    if busy.swap(true, Ordering::AcqRel) {
-        return Validation::Reload;
+
+    /// Try to acquire while the caller holds `shared.queues`; if busy, register `shared` so
+    /// `release` wakes it under its own `queues` lock without losing a notification.
+    fn try_acquire_or_register(&self, shared: &Arc<Shared>) -> bool {
+        let mut s = lock(&self.state);
+        if !s.busy {
+            s.busy = true;
+            return true;
+        }
+        let me = Arc::downgrade(shared);
+        s.waiters.retain(|w| w.strong_count() > 0 && !w.ptr_eq(&me));
+        s.waiters.push(me);
+        false
     }
-    let result = Arc::new(OnceLock::new());
-    let output = result.clone();
-    let worker = Arc::downgrade(shared);
-    let path = job.path.clone();
-    let settings = job.settings.clone();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let stop = Arc::clone(&cancelled);
-    let spawned = std::thread::Builder::new().name("grainy-verify-original".into()).spawn(move || {
-        let _guard = BusyGuard(busy);
-        let decoded = caught(|| {
-            if stop.load(Ordering::Acquire) {
-                return Ok(None);
+
+    fn release(&self) {
+        let waiters = {
+            let mut s = lock(&self.state);
+            s.busy = false;
+            std::mem::take(&mut s.waiters)
+        };
+        for weak in waiters {
+            if let Some(worker) = weak.upgrade() {
+                let _q = lock(&worker.queues);
+                worker.preview_ready.notify_all();
             }
-            Ok(slot.decode().and_then(|d| d.take_matching_while(&path, &settings, || stop.load(Ordering::Acquire))))
-        })
-        .ok()
-        .flatten();
-        if let Some(worker) = worker.upgrade() {
-            let _queues = lock(&worker.queues);
-            let _ = output.set(decoded);
-            worker.preview_ready.notify_all();
         }
-    });
-    let Ok(handle) = spawned else {
-        busy.store(false, Ordering::Release);
-        return Validation::Reload;
-    };
-    let outcome = wait_for_validation(shared, &result, &cancelled);
-    if !matches!(outcome, Validation::Superseded) {
-        // I/O already completed before `result` was populated; join so no reader thread lingers.
-        let _ = handle.join();
     }
-    outcome
 }
 
-fn wait_for_validation(
-    shared: &Shared,
-    result: &OnceLock<Option<ValidatedSource>>,
-    cancelled: &AtomicBool,
-) -> Validation {
-    let mut q = lock(&shared.queues);
-    loop {
-        if shared.shutdown.load(Ordering::Acquire) || q.preview.is_some() {
-            cancelled.store(true, Ordering::Release);
-            return Validation::Superseded;
+static VERIFIER_GATE: VerifierGate = VerifierGate::new();
+
+const VERIFIER_BUSY_WAIT: Duration = Duration::from_millis(250);
+
+enum GateRef {
+    Static(&'static VerifierGate),
+    #[cfg(test)]
+    Shared(Arc<VerifierGate>),
+}
+
+impl GateRef {
+    fn try_acquire(&self) -> bool {
+        match self {
+            Self::Static(g) => g.try_acquire(),
+            #[cfg(test)]
+            Self::Shared(g) => g.try_acquire(),
         }
-        if let Some(source) = result.get() {
-            return match source.clone() {
-                Some(validated) => Validation::Ready(validated),
-                None => Validation::Reload,
+    }
+
+    fn try_acquire_or_register(&self, shared: &Arc<Shared>) -> bool {
+        match self {
+            Self::Static(g) => g.try_acquire_or_register(shared),
+            #[cfg(test)]
+            Self::Shared(g) => g.try_acquire_or_register(shared),
+        }
+    }
+
+    fn release(&self) {
+        match self {
+            Self::Static(g) => g.release(),
+            #[cfg(test)]
+            Self::Shared(g) => g.release(),
+        }
+    }
+
+    fn clone_ref(&self) -> Self {
+        match self {
+            Self::Static(g) => Self::Static(g),
+            #[cfg(test)]
+            Self::Shared(g) => Self::Shared(Arc::clone(g)),
+        }
+    }
+}
+
+fn verifier_gate(shared: &Shared) -> GateRef {
+    #[cfg(test)]
+    if let Some(gate) = &shared.test_ops.verify_gate {
+        return GateRef::Shared(Arc::clone(gate));
+    }
+    #[cfg(not(test))]
+    let _ = shared;
+    GateRef::Static(&VERIFIER_GATE)
+}
+
+#[derive(Clone)]
+enum VerifyOutcome {
+    Ready(VerifiedFull),
+    Rejected,
+}
+
+/// Active or completed verification of the current `zoom_source` for `(path, key)`.
+/// Kept across compatible requests (including Fit) so the check is never restarted or repeated.
+struct Verifying {
+    path: PathBuf,
+    key: LoadSettings,
+    cancelled: Arc<AtomicBool>,
+    outcome: Arc<OnceLock<VerifyOutcome>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Verifying {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        // Only join after the verifier finished its OS read and recorded an outcome.
+        if self.outcome.get().is_some() {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+struct VerifierGuard {
+    gate: GateRef,
+    worker: std::sync::Weak<Shared>,
+    outcome: Arc<OnceLock<VerifyOutcome>>,
+    pending: Option<VerifyOutcome>,
+}
+
+impl Drop for VerifierGuard {
+    fn drop(&mut self) {
+        let outcome = self.pending.take().unwrap_or(VerifyOutcome::Rejected);
+        if let Some(worker) = self.worker.upgrade() {
+            let _queues = lock(&worker.queues);
+            let _ = self.outcome.set(outcome);
+            worker.preview_ready.notify_all();
+        } else {
+            let _ = self.outcome.set(outcome);
+        }
+        self.gate.release();
+    }
+}
+
+fn same_original_in_memory(path: &Path, key: &LoadSettings, next: &PreviewJob) -> bool {
+    next.path == path && key.matches_settings(&next.path, &next.settings)
+}
+
+enum DecodeWait {
+    Done,
+    SupersededSame,
+    SupersededOther,
+}
+
+fn wait_for_decode_step(shared: &Shared, slot: &ZoomSource) -> DecodeWait {
+    let mut q = lock(&shared.queues);
+    #[cfg(test)]
+    let mut notified = false;
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return DecodeWait::SupersededOther;
+        }
+        if let Some(next) = &q.preview {
+            return if same_original_in_memory(&slot.path, &slot.key, &next.job) {
+                DecodeWait::SupersededSame
+            } else {
+                DecodeWait::SupersededOther
             };
+        }
+        if slot.done.load(Ordering::Acquire) {
+            return DecodeWait::Done;
+        }
+        #[cfg(test)]
+        if !notified {
+            notified = true;
+            if let Some(hook) = &shared.test_ops.on_wait_enter {
+                hook();
+            }
         }
         q = shared.preview_ready.wait(q).unwrap_or_else(|e| e.into_inner());
     }
+}
+
+enum GateWait {
+    Acquired,
+    SupersededSame,
+    SupersededOther,
+    TimedOut,
+}
+
+fn acquire_verifier_gate(shared: &Arc<Shared>, path: &Path, key: &LoadSettings, gate: &GateRef) -> GateWait {
+    if gate.try_acquire() {
+        return GateWait::Acquired;
+    }
+    let deadline = Instant::now() + VERIFIER_BUSY_WAIT;
+    let mut q = lock(&shared.queues);
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return GateWait::SupersededOther;
+        }
+        if let Some(next) = &q.preview {
+            return if same_original_in_memory(path, key, &next.job) {
+                GateWait::SupersededSame
+            } else {
+                GateWait::SupersededOther
+            };
+        }
+        if gate.try_acquire_or_register(shared) {
+            return GateWait::Acquired;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return GateWait::TimedOut;
+        }
+        q = shared
+            .preview_ready
+            .wait_timeout(q, deadline.saturating_duration_since(now))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+enum VerifyWait {
+    Done,
+    SupersededSame,
+    SupersededOther,
+}
+
+fn wait_for_verify_step(shared: &Shared, v: &Verifying) -> VerifyWait {
+    let mut q = lock(&shared.queues);
+    #[cfg(test)]
+    let mut notified = false;
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return VerifyWait::SupersededOther;
+        }
+        if let Some(next) = &q.preview {
+            if !same_original_in_memory(&v.path, &v.key, &next.job) {
+                return VerifyWait::SupersededOther;
+            }
+        }
+        if let Some(outcome) = v.outcome.get() {
+            if matches!(outcome, VerifyOutcome::Ready(_))
+                && q.preview.as_ref().is_some_and(|n| n.job.resolution == Resolution::Fit)
+            {
+                return VerifyWait::SupersededSame;
+            }
+            return VerifyWait::Done;
+        }
+        if q.preview.is_some() {
+            return VerifyWait::SupersededSame;
+        }
+        #[cfg(test)]
+        if !notified {
+            notified = true;
+            if let Some(hook) = &shared.test_ops.on_wait_enter {
+                hook();
+            }
+        }
+        q = shared.preview_ready.wait(q).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+fn spawn_verifier(
+    shared: &Arc<Shared>,
+    gate: GateRef,
+    prepared: PreparedFull,
+    job: &PreviewJob,
+    key: &LoadSettings,
+) -> Option<Verifying> {
+    let outcome = Arc::new(OnceLock::new());
+    let output = Arc::clone(&outcome);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancelled);
+    let worker = Arc::downgrade(shared);
+    let path = job.path.clone();
+    let settings = job.settings.clone();
+    let guard_gate = gate.clone_ref();
+    #[cfg(test)]
+    let test_ops = Arc::clone(&shared.test_ops);
+    let body = move || {
+        let mut guard = VerifierGuard { gate: guard_gate, worker, outcome: output, pending: None };
+        let verified = caught(|| {
+            if stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            #[cfg(test)]
+            if let Some(hook) = &test_ops.verify {
+                let is_cancelled = || stop.load(Ordering::Acquire);
+                return Ok(hook(&prepared, &path, &settings, &is_cancelled));
+            }
+            Ok(prepared.verify_while(&path, &settings, || stop.load(Ordering::Acquire)))
+        })
+        .ok()
+        .flatten();
+        guard.pending = Some(match verified {
+            Some(v) => VerifyOutcome::Ready(v),
+            None => VerifyOutcome::Rejected,
+        });
+    };
+    #[cfg(test)]
+    let spawned = match &shared.test_ops.spawn_verify {
+        Some(hook) => hook(Box::new(body)),
+        None => std::thread::Builder::new().name("grainy-verify-original".into()).spawn(body),
+    };
+    #[cfg(not(test))]
+    let spawned = std::thread::Builder::new().name("grainy-verify-original".into()).spawn(body);
+    let Ok(handle) = spawned else {
+        gate.release();
+        return None;
+    };
+    Some(Verifying { path: job.path.clone(), key: key.clone(), cancelled, outcome, handle: Some(handle) })
+}
+
+enum PreparedDecision {
+    Ready { photo: Arc<Photo>, metadata: grainy_codecs::Metadata, newer_full_waiting: bool },
+    Reload,
+    Superseded,
 }
 
 impl WholeStats {
@@ -1037,6 +1471,7 @@ struct PreviewState {
     /// Whole-frame histogram and clipping channels of the open photo, retained across 1:1 viewport tiles.
     last_stats: Option<WholeStats>,
     zoom_source: Option<Arc<ZoomSource>>,
+    verifying: Option<Verifying>,
 }
 
 /// A fit source is reduced to the view only when that saves at least this share of its long side.
@@ -1066,6 +1501,143 @@ impl PreviewState {
             gpu: gpu.map(|c| crate::gpu_worker::PreviewGpu::with_shared(c, shared_wgpu)),
             last_stats: None,
             zoom_source: None,
+            verifying: None,
+        }
+    }
+
+    fn reap_finished_verifying(&mut self) {
+        if self.verifying.as_ref().is_some_and(|v| matches!(v.outcome.get(), Some(VerifyOutcome::Rejected))) {
+            self.verifying = None;
+            self.zoom_source = None;
+        } else if let Some(v) = &mut self.verifying {
+            if v.outcome.get().is_some() {
+                if let Some(handle) = v.handle.take() {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+
+    fn resolve_prepared_full(
+        &mut self,
+        shared: &Arc<Shared>,
+        job: &PreviewJob,
+        key: &LoadSettings,
+    ) -> PreparedDecision {
+        loop {
+            if self.verifying.as_ref().is_some_and(|v| v.path == job.path && v.key == *key) {
+                let wait = {
+                    let v = self.verifying.as_ref().expect("checked above");
+                    wait_for_verify_step(shared, v)
+                };
+                match wait {
+                    VerifyWait::Done => {
+                        let Some(v) = self.verifying.take() else {
+                            return PreparedDecision::Reload;
+                        };
+                        self.zoom_source = None;
+                        let outcome = v.outcome.get().cloned();
+                        drop(v);
+                        match outcome {
+                            Some(VerifyOutcome::Ready(verified)) => {
+                                #[cfg(test)]
+                                if let Some(hook) = &shared.test_ops.on_verify_accept {
+                                    hook(&job.path);
+                                }
+                                if LoadSettings::new(&job.path, &job.settings) != *key {
+                                    let superseded = {
+                                        let q = lock(&shared.queues);
+                                        shared.shutdown.load(Ordering::Acquire) || q.preview.is_some()
+                                    };
+                                    return if superseded {
+                                        PreparedDecision::Superseded
+                                    } else {
+                                        PreparedDecision::Reload
+                                    };
+                                }
+                                let newer_full_waiting = {
+                                    let q = lock(&shared.queues);
+                                    if shared.shutdown.load(Ordering::Acquire)
+                                        || q.preview
+                                            .as_ref()
+                                            .is_some_and(|n| !same_original_in_memory(&job.path, key, &n.job))
+                                    {
+                                        return PreparedDecision::Superseded;
+                                    }
+                                    q.preview.as_ref().is_some_and(|n| n.job.resolution == Resolution::Full)
+                                };
+                                #[cfg(test)]
+                                if let Some(hook) = &shared.test_ops.on_publish {
+                                    hook(&job.path);
+                                }
+                                let (photo, metadata) = verified.publish();
+                                return PreparedDecision::Ready { photo, metadata, newer_full_waiting };
+                            }
+                            Some(VerifyOutcome::Rejected) | None => {
+                                let superseded = {
+                                    let q = lock(&shared.queues);
+                                    shared.shutdown.load(Ordering::Acquire) || q.preview.is_some()
+                                };
+                                return if superseded {
+                                    PreparedDecision::Superseded
+                                } else {
+                                    PreparedDecision::Reload
+                                };
+                            }
+                        }
+                    }
+                    VerifyWait::SupersededSame => return PreparedDecision::Superseded,
+                    VerifyWait::SupersededOther => {
+                        self.verifying = None;
+                        self.zoom_source = None;
+                        return PreparedDecision::Superseded;
+                    }
+                }
+            }
+
+            let Some(slot) = self.zoom_source.as_ref().filter(|s| s.path == job.path && s.key == *key).cloned() else {
+                return PreparedDecision::Reload;
+            };
+            if !slot.started.load(Ordering::Acquire) {
+                self.zoom_source = None;
+                return PreparedDecision::Reload;
+            }
+            if !slot.done.load(Ordering::Acquire) {
+                match wait_for_decode_step(shared, &slot) {
+                    DecodeWait::Done => {}
+                    DecodeWait::SupersededSame => return PreparedDecision::Superseded,
+                    DecodeWait::SupersededOther => {
+                        self.zoom_source = None;
+                        return PreparedDecision::Superseded;
+                    }
+                }
+            }
+            let Some(prepared) = slot.decoded.get().and_then(Option::as_ref).cloned() else {
+                self.zoom_source = None;
+                return PreparedDecision::Reload;
+            };
+            if LoadSettings::new(&job.path, &job.settings) != *key {
+                self.zoom_source = None;
+                return PreparedDecision::Reload;
+            }
+            let gate = verifier_gate(shared);
+            match acquire_verifier_gate(shared, &slot.path, &slot.key, &gate) {
+                GateWait::Acquired => {}
+                GateWait::SupersededSame => return PreparedDecision::Superseded,
+                GateWait::SupersededOther => {
+                    self.zoom_source = None;
+                    return PreparedDecision::Superseded;
+                }
+                GateWait::TimedOut => {
+                    self.zoom_source = None;
+                    return PreparedDecision::Reload;
+                }
+            }
+            let Some(verifying) = spawn_verifier(shared, gate, prepared, job, key) else {
+                self.zoom_source = None;
+                return PreparedDecision::Reload;
+            };
+            self.verifying = Some(verifying);
         }
     }
 
@@ -1105,6 +1677,9 @@ impl PreviewState {
             let _span = grainy_core::timing::Span::new("preview.source_key");
             LoadSettings::new(&job.path, &job.settings)
         };
+        if self.verifying.as_ref().is_some_and(|v| v.path != job.path || v.key != key) {
+            self.verifying = None;
+        }
         if self.zoom_source.as_ref().is_some_and(|slot| slot.path != job.path || slot.key != key) {
             self.zoom_source = None;
         }
@@ -1130,6 +1705,19 @@ impl PreviewState {
             offline_for(&job.path, self.library.as_deref(), Some(job.photo as i64))
         };
         let source = if job.resolution == Resolution::Fit && offline.is_none() {
+            #[cfg(test)]
+            let (loaded, seed) = if let Some(hook) = self.worker.upgrade().and_then(|s| s.test_ops.load_fit.clone()) {
+                hook(&job.path, &job.settings)?
+            } else {
+                grainy_engine::files::load_preview(
+                    &job.path,
+                    PREVIEW_SIZE,
+                    crate::commands::auto_source::SIZE,
+                    &job.settings,
+                )
+                .map_err(|e| e.to_string())?
+            };
+            #[cfg(not(test))]
             let (loaded, seed) = grainy_engine::files::load_preview(
                 &job.path,
                 PREVIEW_SIZE,
@@ -1148,24 +1736,42 @@ impl PreviewState {
                 loaded.metadata,
             )
         } else if job.resolution == Resolution::Full && offline.is_none() {
-            let prepared = match self.zoom_source.take().filter(|s| s.started.load(Ordering::Acquire)) {
-                Some(slot) => match self.worker.upgrade() {
-                    Some(shared) => match validate_original(&shared, slot, job) {
-                        Validation::Ready(validated) => Some(validated),
-                        Validation::Reload => None,
-                        Validation::Superseded => return Ok(None),
-                    },
-                    None => slot.decode().and_then(|d| d.take_matching(&job.path, &job.settings)),
+            let mut yield_to_newer_full = false;
+            let prepared = match self.worker.upgrade() {
+                Some(shared) => match self.resolve_prepared_full(&shared, job, &key) {
+                    PreparedDecision::Ready { photo, metadata, newer_full_waiting } => {
+                        yield_to_newer_full = newer_full_waiting;
+                        Some((photo, metadata))
+                    }
+                    PreparedDecision::Reload => None,
+                    PreparedDecision::Superseded => return Ok(None),
                 },
-                None => None,
+                None => self
+                    .zoom_source
+                    .take()
+                    .and_then(|slot| slot.decoded.get().and_then(Option::as_ref).cloned())
+                    .and_then(|d| d.take_matching(&job.path, &job.settings)),
             };
             match prepared {
                 Some((photo, metadata)) => {
                     grainy_core::timing::preview_event("prepared_hit", job.id);
-                    loaded_source(&job.path, key, self.tokens, job.resolution, usize::MAX, photo, metadata)
+                    let source =
+                        loaded_source(&job.path, key, self.tokens, job.resolution, usize::MAX, photo, metadata);
+                    if self.sources.len() >= PREVIEW_SOURCES {
+                        self.sources.remove(0);
+                    }
+                    self.sources.push(source);
+                    return Ok((!yield_to_newer_full).then(|| self.sources.len() - 1));
                 }
                 None => {
                     grainy_core::timing::preview_event("foreground_decode", job.id);
+                    #[cfg(test)]
+                    if let Some(hook) = self.worker.upgrade().and_then(|s| s.test_ops.load_full.clone()) {
+                        hook(&job.path, &job.settings, self.tokens, job.resolution)?
+                    } else {
+                        load(&job.path, None, &job.settings, self.tokens, job.resolution, None)?
+                    }
+                    #[cfg(not(test))]
                     load(&job.path, None, &job.settings, self.tokens, job.resolution, None)?
                 }
             }
@@ -1230,7 +1836,10 @@ impl PreviewState {
             settings: job.settings.clone(),
             key: LoadSettings::new(&job.path, &job.settings),
             started: AtomicBool::new(false),
+            done: AtomicBool::new(false),
             decoded: OnceLock::new(),
+            #[cfg(test)]
+            test_ops: self.worker.upgrade().map(|s| s.test_ops.clone()).unwrap_or_default(),
         }));
         true
     }
@@ -1283,7 +1892,7 @@ impl PreviewState {
         let zero_copy_gpu = self.gpu.as_ref().is_some_and(|g| g.has_shared_device());
         // A new monitor's LittleCMS bounds depend only on its profile. Build them alongside
         // the cold RAW decode when CPU monitor conversion will be needed.
-        let at = if let Some(profile) = monitor.filter(|p| {
+        let at = match if let Some(profile) = monitor.filter(|p| {
             !zero_copy_gpu
                 && !self.monitor.is_cached(p)
                 && !job.settings.bool("hdr")
@@ -1292,20 +1901,39 @@ impl PreviewState {
             let mut cache = std::mem::take(&mut self.monitor);
             let (source, bounds) = rayon::join(|| self.source(job), || cache.table(profile).map(|_| ()));
             self.monitor = cache;
-            bounds?;
-            source?
+            bounds.and_then(|()| source)
         } else {
-            self.source(job)?
-        };
-        let Some(at) = at else {
-            return Ok(None);
+            self.source(job)
+        } {
+            Ok(Some(at)) => at,
+            other => {
+                if promotion.is_some() {
+                    drop(promotion);
+                    if let Some(gpu) = &self.gpu {
+                        gpu.poll_device();
+                    }
+                }
+                return other.map(|_| None);
+            }
         };
         if let Some(warm) = promotion {
-            if warm.source.ptr_eq(&Arc::downgrade(&self.sources[at].photo))
-                && self.gpu.as_mut().is_some_and(|gpu| gpu.accept_full_cache(warm.cache))
-            {
-                self.sources[at].token = warm.token;
-                grainy_core::timing::preview_event("idle_tile_hit", job.id);
+            let adopted = if warm.source.ptr_eq(&Arc::downgrade(&self.sources[at].photo)) {
+                let token = warm.token;
+                if self.gpu.as_mut().is_some_and(|gpu| gpu.accept_full_cache(warm.cache)) {
+                    self.sources[at].token = token;
+                    grainy_core::timing::preview_event("idle_tile_hit", job.id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                drop(warm);
+                false
+            };
+            if !adopted {
+                if let Some(gpu) = &self.gpu {
+                    gpu.poll_device();
+                }
             }
         }
         let effective = grainy_engine::working_settings(&job.settings.0);
@@ -1622,13 +2250,24 @@ fn preview_loop(shared: &Arc<Shared>) {
                     queues.running += 1;
                     break job;
                 }
-                if prepared.as_ref().is_some_and(|(p, _)| p.work.cancelled()) {
+                if prepared.as_ref().is_some_and(|(p, _)| {
+                    p.work.cancelled() || queues.idle_tile.as_ref().is_none_or(|cur| !Arc::ptr_eq(cur, p))
+                }) {
                     drop(queues);
                     prepared = None;
                     if let Some(gpu) = &state.gpu {
                         gpu.poll_device();
                     }
                     grainy_core::timing::preview_event("idle_tile_released", 0);
+                    queues = lock(&shared.queues);
+                    continue;
+                }
+                if state.verifying.as_ref().is_some_and(|v| {
+                    v.outcome.get().is_some()
+                        && (v.handle.is_some() || matches!(v.outcome.get(), Some(VerifyOutcome::Rejected)))
+                }) {
+                    drop(queues);
+                    state.reap_finished_verifying();
                     queues = lock(&shared.queues);
                     continue;
                 }
@@ -1664,7 +2303,10 @@ fn preview_loop(shared: &Arc<Shared>) {
                 }
                 // A decoder or a competing worker signals completion. An expired tile
                 // deadline must neither consume the attempt nor spin while blocked.
-                let decoded = state.zoom_source.as_ref().is_some_and(|s| s.decoded.get().is_some_and(Option::is_some));
+                let decoded = state
+                    .zoom_source
+                    .as_ref()
+                    .is_some_and(|s| s.done.load(Ordering::Acquire) && s.decoded.get().is_some_and(Option::is_some));
                 let tile = queues.eligible_tile(decoded);
                 let tile_at = tile.map(|p| p.deadline);
                 if let Some(plan) = tile.filter(|p| p.deadline <= now).cloned() {
@@ -1746,7 +2388,11 @@ fn preview_loop(shared: &Arc<Shared>) {
             })
         }) {
             Ok(Some(mut frame)) => {
-                if view.is_some() && frame.gpu.is_some() {
+                #[cfg(test)]
+                let allow_zoom = frame.gpu.is_some() || shared.test_ops.allow_cpu_zoom;
+                #[cfg(not(test))]
+                let allow_zoom = frame.gpu.is_some();
+                if view.is_some() && allow_zoom {
                     zoom_candidate = Some(frame.original);
                 }
                 // A failed shared device leaves the worker on CPU. A viewport request arriving
@@ -1799,7 +2445,11 @@ fn preview_loop(shared: &Arc<Shared>) {
         grainy_core::timing::preview_event("answer", job.id);
         shared.answer(reply);
         if zoom_candidate.is_some_and(|original| state.prepare_zoom(&job, original)) {
-            prepare_at = Some(Instant::now() + Duration::from_millis(750));
+            #[cfg(test)]
+            let delay = shared.test_ops.zoom_delay;
+            #[cfg(not(test))]
+            let delay = Duration::from_millis(750);
+            prepare_at = Some(Instant::now() + delay);
         }
     }
 }
@@ -2365,3 +3015,7 @@ fn offline_sources_are_scoped_to_the_requesting_library() {
     assert_eq!(offline_for(&source, Some(&b), Some(9)), Some((b, 9)));
     assert_eq!(offline_for(&source, None, None), None);
 }
+
+#[cfg(test)]
+#[path = "worker_verify_tests.rs"]
+mod zoom_verify_tests;

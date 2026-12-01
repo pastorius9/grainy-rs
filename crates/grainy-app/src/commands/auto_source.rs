@@ -40,6 +40,15 @@ impl LoadSettings {
             camera: raw && grainy_raw::rawcolor::enabled(s),
         }
     }
+
+    /// Compare only the in-memory load settings (working space and RAW color mode), with no I/O.
+    pub(crate) fn matches_settings(&self, path: &Path, s: &Settings) -> bool {
+        let raw = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .is_some_and(|ext| RAW_EXTENSIONS.iter().any(|raw| raw.eq_ignore_ascii_case(ext)));
+        self.space == s.str("working_space") && self.camera == (raw && grainy_raw::rawcolor::enabled(s))
+    }
 }
 
 pub(super) struct Slot {
