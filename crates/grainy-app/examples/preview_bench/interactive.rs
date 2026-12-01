@@ -396,6 +396,8 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
     prefs.save("rs_version_seen", grainy_platform::json::Value::Str(env!("CARGO_PKG_VERSION").into())).unwrap();
     prefs.save("update_check", grainy_platform::json::Value::Bool(true)).unwrap();
     let mut app = GrainyApp::from_arguments_with_wgpu(&ctx, Some(state.clone()), args);
+    #[cfg(feature = "zoom-diagnostics")]
+    app.state::<grainy_app::display::SimulatedActiveWindow>();
     let mut host = eframe::Frame::_new_kittest();
     let tick = Duration::from_secs_f64(1. / 60.);
     let mut next_tick = Instant::now();

@@ -232,6 +232,9 @@ impl Drop for Worker {
 
 impl Renderer for Worker {
     fn set_library(&mut self, library: Option<PathBuf>) {
+        if self.shared.library == library {
+            return;
+        }
         // Stop old worker threads before spawning the replacement worker so both don't contend on GPU/CPU.
         self.shared.shutdown.store(true, Ordering::SeqCst);
         {
@@ -359,11 +362,17 @@ impl Renderer for Worker {
     }
 
     fn set_monitor(&mut self, profile: Option<grainy_cms::Profile>) {
+        if *lock(&self.shared.monitor) == profile {
+            return;
+        }
         self.hint_actual(None, false);
         *lock(&self.shared.monitor) = profile;
     }
 
     fn set_soft_proof(&mut self, proof: crate::render::SoftProof) {
+        if *lock(&self.shared.soft_proof) == proof {
+            return;
+        }
         self.hint_actual(None, false);
         *lock(&self.shared.soft_proof) = proof;
         if let Some(job) = self.last_preview.clone() {
@@ -372,6 +381,9 @@ impl Renderer for Worker {
     }
 
     fn set_hdr_view(&mut self, view: crate::hdr::View) {
+        if *lock(&self.shared.hdr_view) == view {
+            return;
+        }
         self.hint_actual(None, false);
         *lock(&self.shared.hdr_view) = view;
     }
@@ -402,9 +414,9 @@ impl Renderer for Worker {
     }
 
     fn set_gpu_enabled(&mut self, enabled: bool) {
-        self.hint_actual(None, false);
-        if let Some(control) = &self.shared.gpu {
+        if let Some(control) = self.shared.gpu.as_ref().filter(|c| c.requested() != enabled) {
             control.set_enabled(enabled);
+            self.hint_actual(None, false);
             if let Some(job) = self.last_preview.clone() {
                 self.preview(job);
             }
@@ -508,8 +520,25 @@ mod idle_tile_tests {
     }
 
     #[test]
+    fn unchanged_renderer_settings_preserve_an_armed_deadline() {
+        let mut worker = Worker::with_gpu(true);
+        worker.last_preview = Some(fit());
+        worker.hint_actual(Some(hint()), true);
+        let plan = lock(&worker.shared.queues).idle_tile.clone().unwrap();
+        worker.set_library(None);
+        worker.set_hdr_view(Default::default());
+        worker.set_monitor(None);
+        worker.set_soft_proof(Default::default());
+        worker.set_gpu_enabled(true);
+        worker.set_view_size(None);
+        worker.set_tile_roi(None);
+        assert!(Arc::ptr_eq(&plan, lock(&worker.shared.queues).idle_tile.as_ref().unwrap()));
+        assert!(!plan.work.cancelled());
+    }
+
+    #[test]
     fn repeated_views_arm_once_and_display_changes_cancel_in_flight_work() {
-        let mut worker = Worker::new();
+        let mut worker = Worker::with_gpu(true);
         worker.last_preview = Some(fit());
         for change in 0..8 {
             worker.hint_actual(Some(hint()), true);
@@ -520,9 +549,9 @@ mod idle_tile_tests {
                 0 => worker.hint_actual(Some(ActualHint { viewport: [999., 700., 1.], ..hint() }), true),
                 1 => worker.hint_actual(Some(ActualHint { viewport: [1000., 700., 2.], ..hint() }), true),
                 2 => worker.hint_actual(Some(ActualHint { clipping: [true, false], ..hint() }), true),
-                3 => worker.set_monitor(None),
-                4 => worker.set_soft_proof(Default::default()),
-                5 => worker.set_hdr_view(Default::default()),
+                3 => worker.set_monitor(Some(grainy_cms::profile("sRGB").unwrap())),
+                4 => worker.set_soft_proof(crate::render::SoftProof { enabled: true, ..Default::default() }),
+                5 => worker.set_hdr_view(crate::hdr::View { visualize: true, ..Default::default() }),
                 6 => worker.hint_actual(Some(ActualHint { window: Some(123), ..hint() }), true),
                 _ => worker.set_gpu_enabled(false),
             }

@@ -332,11 +332,21 @@ pub fn system_place(ctx: &eframe::egui::Context) -> Option<([f64; 4], Option<[f6
     })
 }
 
+/// Explicit opt-in for a frame-loop diagnostic with no native handle. The native
+/// adapter, power and memory checks still run. This type is absent in normal builds.
+#[cfg(feature = "zoom-diagnostics")]
+#[derive(Default)]
+pub struct SimulatedActiveWindow;
+
 /// Before every frame: the monitor the window is on, looked up when the window moved (or every [`SCREEN_CHECK`]);
 /// a different monitor asks for its profile (`DisplayTarget.bind` / `screenChanged` -> `schedule`). Without a
 /// native window (tests, other systems) the screen keeps its name (empty: the system default).
 pub fn watch_window(cx: &mut AppContext, frame: &eframe::Frame) {
     cx.actual_window.get_or_insert(0);
+    #[cfg(feature = "zoom-diagnostics")]
+    if native_window(frame).is_none() && cx.state_ref::<SimulatedActiveWindow>().is_some() {
+        cx.actual_window = None;
+    }
     let place = window_place(&cx.egui);
     if !cx.state::<ScreenWatch>().due(place, Instant::now()) {
         return;

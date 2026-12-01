@@ -717,6 +717,9 @@ impl AppContext {
     }
 
     pub(crate) fn set_soft_proof(&mut self, proof: crate::render::SoftProof) {
+        if self.soft_proof == proof {
+            return;
+        }
         self.base_wanted = None;
         self.soft_proof = proof.clone();
         self.renderer.set_soft_proof(proof);
@@ -1128,7 +1131,7 @@ impl AppContext {
                 && self.dialogs.is_empty()
                 && !self.exporting()
                 && self.wanted.is_some_and(|w| w.preset_hover == 0 && w.crop == grainy_engine::Crop::Cropped)
-                && self.egui.input(|i| i.focused && i.viewport().minimized != Some(true)))
+                && self.egui.input(|i| i.viewport().minimized != Some(true)))
             .then_some(crate::render::ActualHint {
                 fit_id: frame.id,
                 window: self.actual_window,
@@ -1141,7 +1144,7 @@ impl AppContext {
             && self.renderer.idle()
             && self.jobs.jobs_idle()
             && !self.doc.listing_pending()
-            && self.egui.input(|i| !i.pointer.any_down());
+            && self.egui.input(|i| i.focused && !i.pointer.any_down());
         self.renderer.hint_actual(hint, allow_start);
     }
 
