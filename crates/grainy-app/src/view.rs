@@ -27,7 +27,7 @@ impl AppContext {
     pub(crate) fn center(&mut self, ui: &mut Ui, tools: &mut [Box<dyn CanvasTool>]) {
         if self.mode == Mode::Develop && self.bars {
             Panel::bottom("filmstrip")
-                .frame(Frame::new().fill(t::STATUS_BG).inner_margin(Margin::symmetric(3, 3)))
+                .frame(Frame::new().fill(t::STRIP).inner_margin(Margin::symmetric(6, 4)))
                 .show_separator_line(false)
                 .resizable(false)
                 .exact_size(132.0)
@@ -472,8 +472,6 @@ impl AppContext {
 
     fn filmstrip(&mut self, ui: &mut Ui) {
         let current = self.doc.current_index();
-        let fit = (ui.available_width() / self.doc.len().clamp(1, 10) as f32).floor();
-        let cell_step = fit.clamp(72.0, STRIP_CELL.x + 6.0);
         egui::ScrollArea::horizontal().id_salt("filmstrip").auto_shrink([false, false]).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -481,7 +479,7 @@ impl AppContext {
                 if count == 0 {
                     return;
                 }
-                let step = Vec2::new(cell_step, STRIP_CELL.y);
+                let step = STRIP_CELL + Vec2::new(6.0, 0.0);
                 let (area, _) = ui.allocate_exact_size(Vec2::new(step.x * count as f32, step.y), Sense::hover());
                 let rect = |index: usize| Rect::from_min_size(area.min + Vec2::new(index as f32 * step.x, 0.0), step);
                 if self.scroll_to_current {

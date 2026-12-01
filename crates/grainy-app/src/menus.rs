@@ -177,8 +177,9 @@ fn entries(ui: &mut Ui, cx: &mut AppContext, list: &[Entry]) {
 impl AppContext {
     pub(crate) fn menu_bar(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+            ui.visuals_mut().widgets.inactive.fg_stroke = egui::Stroke::new(1.0, crate::theme::SECTION);
             ui.menu_button(tr(TITLES[0]), |ui| self.file_menu(ui));
             ui.menu_button(tr(TITLES[1]), |ui| self.edit_menu(ui));
             ui.menu_button(tr(TITLES[2]), |ui| {

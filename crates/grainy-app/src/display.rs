@@ -623,7 +623,7 @@ pub fn status_button(ui: &mut eframe::egui::Ui, cx: &mut AppContext) {
         let state = cx.state::<DisplayState>();
         (state.button_text(), state.tooltip())
     };
-    let mut response = crate::widgets::button(ui, &text);
+    let mut response = crate::widgets::Button::new(&text).kind(crate::widgets::Kind::Quiet).height(22.0).show(ui);
     if !tooltip.is_empty() {
         response = response.on_hover_text(tooltip);
     }
