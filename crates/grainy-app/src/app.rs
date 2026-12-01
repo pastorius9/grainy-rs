@@ -173,7 +173,7 @@ impl GrainyApp {
             ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
         }
         if cx.bars {
-            let vertical = if compact { 4 } else { 7 };
+            let vertical = if compact { 3 } else { 6 };
             let head_panel = Panel::top("header")
                 .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin {
                     left: 20,
@@ -216,10 +216,10 @@ impl GrainyApp {
             let panels = &mut self.panels;
             let develop = Panel::right("develop_column")
                 .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin {
-                    left: 10,
-                    right: 10,
-                    top: if compact { 2 } else { 6 },
-                    bottom: if compact { 4 } else { 6 },
+                    left: 0,
+                    right: 0,
+                    top: if compact { 3 } else { 5 },
+                    bottom: if compact { 3 } else { 5 },
                 }))
                 .show_separator_line(false)
                 .resizable(true)
@@ -278,8 +278,8 @@ fn header(ui: &mut Ui, cx: &mut AppContext, compact: bool) {
         if feedback.clone().on_hover_text(tr("문제점이나 개선 아이디어 보내기")).clicked() {
             cx.run("feedback.open");
         }
-        ui.add_space(8.0);
-        if crate::widgets::button(ui, &tr("AI에게 시키기")).clicked() {
+        ui.add_space(6.0);
+        if Button::new(&tr("AI에게 시키기")).kind(Kind::Feedback).show(ui).clicked() {
             cx.run("ai.ask");
         }
         crate::dialogs::update::header_button(ui, cx);
