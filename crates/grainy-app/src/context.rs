@@ -1016,25 +1016,57 @@ impl AppContext {
     /// Stores committed edits once no preview render is waiting to reach the screen.
     /// Explicit flushes (`commit_document`, photo switch, export, exit) remain synchronous.
     pub(crate) fn flush_when_ready(&mut self) {
-        if self.doc.origin_ready_to_poll() {
-            self.flush();
-            self.egui.request_repaint();
-            if let Some(wait) = self.doc.next_reset_deadline() {
-                self.egui.request_repaint_after(wait);
+        let preview_busy = self.answered < self.requests || self.frame_presented;
+        let dragging = self.doc.edit().dirty() || self.egui.dragged_id().is_some();
+        if self.doc.edit().has_journal() {
+            if preview_busy {
+                self.egui.request_repaint();
+                self.schedule_reset_deadline(dragging);
+                return;
             }
+            self.flush();
+            if self.doc.origin_ready_to_poll() {
+                self.egui.request_repaint();
+            }
+            self.schedule_reset_deadline(dragging);
+            return;
+        }
+        if self.doc.origin_ready_to_poll() {
+            if preview_busy {
+                if self.frame_presented {
+                    self.egui.request_repaint();
+                }
+                self.schedule_reset_deadline(dragging);
+                return;
+            }
+            if dragging {
+                return;
+            }
+            let status_before = self.status.clone();
+            let version_before = self.doc.edit().version();
+            let had_pending = self.doc.edit().pending_exposure.is_some();
+            self.flush();
+            let resolved_light = had_pending && self.doc.edit().pending_exposure.is_none();
+            if self.doc.origin_ready_to_poll()
+                || self.status != status_before
+                || self.doc.edit().version() != version_before
+                || resolved_light
+            {
+                self.egui.request_repaint();
+            }
+        }
+        self.schedule_reset_deadline(dragging);
+    }
+
+    fn schedule_reset_deadline(&self, dragging: bool) {
+        if dragging {
             return;
         }
         if let Some(wait) = self.doc.next_reset_deadline() {
-            self.egui.request_repaint_after(wait);
+            if !wait.is_zero() {
+                self.egui.request_repaint_after(wait);
+            }
         }
-        if !self.doc.edit().has_journal() {
-            return;
-        }
-        if self.answered < self.requests || self.frame_presented {
-            self.egui.request_repaint();
-            return;
-        }
-        self.flush();
     }
 
     /// Collects the renderer's replies and sends the requests the screen needs now.

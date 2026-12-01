@@ -443,20 +443,35 @@ impl EditState {
         }
     }
 
-    pub(crate) fn poll_exposure(&mut self) {
-        if let Some(value) = self.pending_exposure.as_ref().and_then(|p| p.exposure()) {
+    pub(crate) fn poll_exposure(&mut self) -> bool {
+        let Some(probe) = self.pending_exposure.as_mut() else {
+            return false;
+        };
+        if !probe.needs_poll() {
+            return false;
+        }
+        if let Some(value) = probe.exposure() {
             self.pending_exposure = None;
             if let Some(base) = self.origin.as_mut() {
                 Arc::make_mut(base).set("exposure", value);
             }
-            self.invalidate();
+            self.changed.take();
+            true
+        } else {
+            probe.mark_settled();
+            false
         }
     }
 
     pub(crate) fn resolve_linear_raw(&mut self, linear: bool) {
         if let Some(pending) = &self.pending_exposure {
+            let value = pending.exposure_for(linear);
             pending.resolve_known(linear);
-            self.poll_exposure();
+            self.pending_exposure = None;
+            if let Some(base) = self.origin.as_mut() {
+                Arc::make_mut(base).set("exposure", value);
+            }
+            self.changed.take();
         }
     }
 

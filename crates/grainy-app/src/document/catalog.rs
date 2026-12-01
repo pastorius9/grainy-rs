@@ -1465,7 +1465,7 @@ impl Document for CatalogDocument {
     }
 
     fn origin_ready_to_poll(&self) -> bool {
-        if self.edit.pending_exposure.as_ref().is_some_and(|p| !p.is_pending()) {
+        if self.edit.pending_exposure.as_ref().is_some_and(origin::DngExposure::needs_poll) {
             return true;
         }
         if self.deferred_resets.is_empty() {
@@ -2517,6 +2517,8 @@ pub mod import {
 
 #[cfg(test)]
 mod origin_tests;
+#[cfg(test)]
+mod reset_fix_tests;
 
 #[cfg(test)]
 #[test]

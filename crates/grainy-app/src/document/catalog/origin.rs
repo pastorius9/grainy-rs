@@ -254,6 +254,7 @@ pub(crate) struct DngExposure {
     kind: Arc<OnceLock<ProbeResult>>,
     #[cfg(test)]
     legacy_slot: Option<Arc<OnceLock<DngKind>>>,
+    settled: bool,
     linear: f64,
     mosaic: f64,
     pool: Arc<DngProbePool>,
@@ -290,6 +291,7 @@ impl DngExposure {
             kind,
             #[cfg(test)]
             legacy_slot: None,
+            settled: false,
             linear,
             mosaic,
             pool,
@@ -305,6 +307,7 @@ impl DngExposure {
             fingerprint: None,
             kind: Arc::new(OnceLock::new()),
             legacy_slot: Some(kind),
+            settled: false,
             linear,
             mosaic,
             pool: DngProbePool::global(),
@@ -332,6 +335,18 @@ impl DngExposure {
 
     pub(crate) fn is_pending(&self) -> bool {
         self.state() == DngKind::Pending
+    }
+
+    pub(crate) fn needs_poll(&self) -> bool {
+        !self.settled && !self.is_pending()
+    }
+
+    pub(crate) fn mark_settled(&mut self) {
+        self.settled = true;
+    }
+
+    pub(crate) fn exposure_for(&self, linear: bool) -> f64 {
+        if linear { self.linear } else { self.mosaic }
     }
 
     pub(crate) fn finished_at(&self) -> Option<Instant> {
