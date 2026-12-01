@@ -126,16 +126,14 @@ impl App for Probe {
                 window.set_enable(false);
             }
         }
-        if matches!(self.phase, Phase::WaitCatalog) {
-            if self.app.document().index_of(self.imported_ids[0]).is_some() {
-                self.indices = self.imported_ids.iter().map(|id| self.app.document().index_of(*id).unwrap()).collect();
-                self.app.select_photo(self.indices[0]);
-                self.app.set_mode(Mode::Develop);
-                if self.no_sides && self.app.sides_visible() {
-                    self.app.run("view.sides");
-                }
-                self.phase = Phase::WaitFit;
+        if matches!(self.phase, Phase::WaitCatalog) && self.app.document().index_of(self.imported_ids[0]).is_some() {
+            self.indices = self.imported_ids.iter().map(|id| self.app.document().index_of(*id).unwrap()).collect();
+            self.app.select_photo(self.indices[0]);
+            self.app.set_mode(Mode::Develop);
+            if self.no_sides && self.app.sides_visible() {
+                self.app.run("view.sides");
             }
+            self.phase = Phase::WaitFit;
         }
         self.app.ui(ui, frame);
         self.inspect_painted(ui.ctx());

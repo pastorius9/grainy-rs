@@ -1042,6 +1042,15 @@ struct PreviewState {
 /// A fit source is reduced to the view only when that saves at least this share of its long side.
 const REDUCE_BELOW: f64 = 0.85;
 
+struct RenderInputs<'a> {
+    monitor: Option<&'a grainy_cms::Profile>,
+    soft_proof: &'a crate::render::SoftProof,
+    hdr_view: crate::hdr::View,
+    view: Option<usize>,
+    tile_roi: Option<[f32; 4]>,
+    promotion: Option<WarmTile>,
+}
+
 impl PreviewState {
     fn new(gpu: Option<Arc<crate::gpu_worker::Control>>, shared_wgpu: Option<crate::gpu_worker::SharedWgpu>) -> Self {
         // Grows to a few copies of the source (a full-size frame), at most 1.5 GB.
@@ -1268,16 +1277,8 @@ impl PreviewState {
         Ok(())
     }
 
-    fn render(
-        &mut self,
-        job: &PreviewJob,
-        monitor: Option<&grainy_cms::Profile>,
-        soft_proof: &crate::render::SoftProof,
-        hdr_view: crate::hdr::View,
-        view: Option<usize>,
-        tile_roi: Option<[f32; 4]>,
-        promotion: Option<WarmTile>,
-    ) -> Result<Option<Frame>, String> {
+    fn render(&mut self, job: &PreviewJob, inputs: RenderInputs<'_>) -> Result<Option<Frame>, String> {
+        let RenderInputs { monitor, soft_proof, hdr_view, view, tile_roi, promotion } = inputs;
         let started = Instant::now();
         let zero_copy_gpu = self.gpu.as_ref().is_some_and(|g| g.has_shared_device());
         // A new monitor's LittleCMS bounds depend only on its profile. Build them alongside
@@ -1580,12 +1581,20 @@ fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
     }
     let profile = grainy_cms::profile("Display P3").unwrap();
     let proof = crate::render::SoftProof::default();
-    let first = state.render(&job, Some(&profile), &proof, Default::default(), None, None, None).unwrap().unwrap();
+    let inputs = |monitor| RenderInputs {
+        monitor,
+        soft_proof: &proof,
+        hdr_view: Default::default(),
+        view: None,
+        tile_roi: None,
+        promotion: None,
+    };
+    let first = state.render(&job, inputs(Some(&profile))).unwrap().unwrap();
     assert_eq!((first.hits, first.misses), (0, 1), "one tone operation in the cold neutral frame");
     job.resolution = Resolution::Full;
-    state.render(&job, None, &proof, Default::default(), None, None, None).unwrap().unwrap();
+    state.render(&job, inputs(None)).unwrap().unwrap();
     job.resolution = Resolution::Fit;
-    let plain = state.render(&job, None, &proof, Default::default(), None, None, None).unwrap().unwrap();
+    let plain = state.render(&job, inputs(None)).unwrap().unwrap();
     assert_eq!((plain.hits, plain.misses), (1, 1));
     assert_eq!(plain.bins, first.bins);
     assert_eq!(plain.clipping, first.clipping);
@@ -1722,7 +1731,19 @@ fn preview_loop(shared: &Arc<Shared>) {
         let mut zoom_candidate = None;
         grainy_core::timing::preview_event(if tile_roi.is_some() { "worker_tile" } else { "worker_whole" }, job.id);
         let reply = match opening.and_then(|()| {
-            caught(|| state.render(&job, monitor.as_ref(), &soft_proof, hdr_view, view, tile_roi, promotion))
+            caught(|| {
+                state.render(
+                    &job,
+                    RenderInputs {
+                        monitor: monitor.as_ref(),
+                        soft_proof: &soft_proof,
+                        hdr_view,
+                        view,
+                        tile_roi,
+                        promotion,
+                    },
+                )
+            })
         }) {
             Ok(Some(mut frame)) => {
                 if view.is_some() && frame.gpu.is_some() {
