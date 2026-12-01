@@ -1661,7 +1661,8 @@ fn p5_repro_replaced_or_relinked_file_drops_stale_linear_raw_and_preview_color_s
     origin::remember_dng_linear(&dng, old_fp, true);
     assert_eq!(origin::cached_dng_linear(&dng, old_fp), Some(true));
 
-    // Case A: File replaced on disk (different file_fingerprint, no linear_raw in new metadata).
+    // Case A: File replaced on disk (different bytes + file_fingerprint, no linear_raw in new metadata).
+    std::fs::write(&dng, b"replaced-file-different-size-and-content").unwrap();
     let mut replaced_meta = doc.photo_info(id).as_object().unwrap().clone();
     replaced_meta.remove("linear_raw");
     replaced_meta.remove("preview_color_space");
@@ -1910,4 +1911,472 @@ fn p5_late_metadata_after_id_reuse_or_library_switch_never_corrupts_other_photo(
         cx.doc.photo_info(id_lib2).get("linear_raw").is_none(),
         "late metadata job from library 1 corrupted library 2!"
     );
+}
+
+#[test]
+fn p6_auto_sync_whole_reset_all_copy_group_variants_and_undo() {
+    use crate::commands::sync::{default_copy_keys, SyncState};
+    use crate::dialogs::copy_items::keys_of;
+    use crate::{context::AppContext, render::TestCard};
+
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let open_nef = temp.path().join("open.nef");
+    let nef_info = json!({
+        "format": "NEF",
+        "make": "NIKON",
+        "camera": "Z6",
+        "iso": 800,
+        "raw_default_applied": ["RAW 기본 현상", "RAW 기본값: Z6 Base"]
+    });
+    // Custom RAW rule for Nikon Z6 so open RAW and peer linear DNG have genuinely different starting points.
+    let rule = json!({
+        "scope": "model",
+        "camera": grainy_raw::raw_defaults::camera_key(&nef_info),
+        "enabled": true,
+        "name": "Z6 Base",
+        "values": {"exposure": 0.25, "contrast": 12, "clarity": 8, "sharpen": 45}
+    });
+    catalog.save_preference("raw_defaults_v1", &json!([rule])).unwrap();
+    let (open_start, _) = grainy_raw::raw_defaults::resolve(&nef_info, &[rule], Some(&open_nef), None).unwrap();
+    let open_id = catalog.add(open_nef.to_str().unwrap(), Some(&open_start), Some(&nef_info), false).unwrap() as u64;
+
+    let peer1_dng = temp.path().join("peer1.dng");
+    std::fs::copy(linear_fixture(), &peer1_dng).unwrap();
+    let peer1_id =
+        import::import_files(&catalog, std::slice::from_ref(&peer1_dng), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap()
+            .added[0] as u64;
+
+    // Peer 2: already at its own starting point -> MUST NOT change or add history/undo!
+    let peer2_nef = temp.path().join("peer2-unchanged.nef");
+    let peer2_info = json!({"format": "NEF", "iso": 400, "raw_default_applied": ["RAW 기본 현상"]});
+    let (peer2_start, _) = grainy_raw::raw_defaults::resolve(&peer2_info, &[], Some(&peer2_nef), None).unwrap();
+    let peer2_id =
+        catalog.add(peer2_nef.to_str().unwrap(), Some(&peer2_start), Some(&peer2_info), false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let peer1_start = doc.stored_settings_of(peer1_id).unwrap();
+    assert_eq!(open_start.f64("exposure"), 0.25);
+    assert_eq!(peer1_start.f64("exposure"), 0.75);
+
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+
+    // Helper: seed open photo + peer1 with edits in included & excluded groups, masks, healing, crop, turned-off panels.
+    let seed = |cx: &mut AppContext| {
+        cx.state::<SyncState>().auto = false;
+        let mut o = open_start.clone();
+        o.set("exposure", 2.0);
+        o.set("contrast", -25);
+        o.set("sharpen", 90);
+        o.set("masks", json!([{"name": "open-mask"}]));
+        o.set("retouch", json!([{"type": "heal", "radius": 0.08}]));
+        o.set("crop", json!([0.05, 0.05, 0.95, 0.95]));
+        o.set("panels_off", json!(["detail"]));
+        let o = grainy_core::normalized(&o.0);
+
+        let mut p1 = peer1_start.clone();
+        p1.set("exposure", -1.75);
+        p1.set("contrast", 40);
+        p1.set("clarity", 33); // NOT changed on open photo -> must stay 33!
+        p1.set("sharpen", 85);
+        p1.set("masks", json!([{"name": "peer1-mask"}]));
+        p1.set("retouch", json!([{"type": "clone", "radius": 0.15}]));
+        p1.set("crop", json!([0.1, 0.2, 0.85, 0.9]));
+        p1.set("panels_off", json!(["curve", "masks", "healing", "detail"]));
+        let p1 = grainy_core::normalized(&p1.0);
+
+        cx.doc.edit_photos(&[open_id, peer1_id], &[o.clone(), p1.clone()], "Seed").unwrap();
+        cx.doc.select(cx.doc.index_of(open_id).unwrap());
+        cx.doc.toggle_selected(cx.doc.index_of(peer1_id).unwrap());
+        cx.doc.toggle_selected(cx.doc.index_of(peer2_id).unwrap());
+        cx.flush();
+        (o, p1)
+    };
+
+    // 1) Default copy groups (masks, healing, crop excluded).
+    let (o_before, p1_before) = seed(&mut cx);
+    let peer1_hist_before = cx.doc.metadata_catalog().unwrap().develop_history(peer1_id as i64).unwrap().len();
+    let peer2_hist_before = cx.doc.metadata_catalog().unwrap().develop_history(peer2_id as i64).unwrap().len();
+    cx.state::<SyncState>().copy_keys = default_copy_keys();
+    cx.state::<SyncState>().auto = true;
+    cx.run("develop.reset");
+    cx.flush();
+
+    // Open photo fully reset to Z6 custom start.
+    assert!(settings_eq(cx.settings(), &crate::state::full_reset_settings(open_start.clone())));
+    // Peer 1: ONLY exposure, contrast, sharpen (and detail panel switch which moved on open photo) reset to peer1_start!
+    let mut expected_p1_default = p1_before.clone();
+    expected_p1_default.set("exposure", peer1_start.f64("exposure"));
+    expected_p1_default.set("contrast", peer1_start.f64("contrast"));
+    expected_p1_default.set("sharpen", peer1_start.f64("sharpen"));
+    expected_p1_default.set("panels_off", json!(["curve", "masks", "healing"]));
+    let expected_p1_default = grainy_core::normalized(&expected_p1_default.0);
+    let actual_p1 = cx.doc.stored_settings_of(peer1_id).unwrap();
+    assert!(
+        settings_eq(&actual_p1, &expected_p1_default),
+        "default groups diff: {:?}",
+        crate::state::changed_keys(&expected_p1_default, &actual_p1)
+    );
+    // Peer 2: unchanged (0 new history entries) and exact changed count = 2!
+    assert!(settings_eq(&cx.doc.stored_settings_of(peer2_id).unwrap(), &peer2_start));
+    assert_eq!(
+        cx.status(),
+        "Auto Sync · 2장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 각 사진의 보정 기록에서 복원하세요."
+    );
+    let peer1_hist = cx.doc.metadata_catalog().unwrap().develop_history(peer1_id as i64).unwrap();
+    assert_eq!(peer1_hist.len(), peer1_hist_before + 1);
+    assert_eq!(peer1_hist[0]["label"], "Auto Sync");
+    assert_eq!(cx.doc.metadata_catalog().unwrap().develop_history(peer2_id as i64).unwrap().len(), peer2_hist_before);
+
+    // Undo on open photo restores o_before without affecting peer1; Undo on peer1 restores p1_before!
+    assert!(cx.doc.edit_mut().undo());
+    cx.flush();
+    assert!(settings_eq(cx.settings(), &o_before));
+    assert!(settings_eq(&cx.doc.stored_settings_of(peer1_id).unwrap(), &expected_p1_default));
+    cx.doc.select(cx.doc.index_of(peer1_id).unwrap());
+    let depth_before_undo = cx.doc.edit().depth();
+    assert!(cx.doc.edit_mut().undo());
+    cx.flush();
+    assert!(
+        settings_eq(cx.settings(), &p1_before),
+        "peer1 undo diff (depth={depth_before_undo:?}): {:?}",
+        crate::state::changed_keys(&p1_before, cx.settings())
+    );
+
+    // 2) Masks, healing, and crop INCLUDED in copy groups.
+    let (_o2, p1_before2) = seed(&mut cx);
+    let mut with_locals = default_copy_keys();
+    with_locals.extend(keys_of(&[("크롭·회전", true), ("마스크", true), ("복구", true)]));
+    cx.state::<SyncState>().copy_keys = with_locals;
+    cx.state::<SyncState>().auto = true;
+    cx.run("develop.reset");
+    cx.flush();
+    let mut expected_p1_locals = p1_before2.clone();
+    expected_p1_locals.set("exposure", peer1_start.f64("exposure"));
+    expected_p1_locals.set("contrast", peer1_start.f64("contrast"));
+    expected_p1_locals.set("sharpen", peer1_start.f64("sharpen"));
+    expected_p1_locals.set("masks", json!([]));
+    expected_p1_locals.set("retouch", json!([]));
+    expected_p1_locals.set("crop", Value::Null);
+    expected_p1_locals.set("panels_off", json!(["curve"]));
+    let actual_p1_locals = cx.doc.stored_settings_of(peer1_id).unwrap();
+    assert!(
+        settings_eq(&actual_p1_locals, &expected_p1_locals),
+        "with locals diff: {:?}",
+        crate::state::changed_keys(&expected_p1_locals, &actual_p1_locals)
+    );
+
+    // 3) Narrow group: ONLY 디테일 selected -> only sharpen and detail panel switch change on peer1!
+    let (_o3, p1_before3) = seed(&mut cx);
+    cx.state::<SyncState>().copy_keys = keys_of(&[("디테일", true)]);
+    cx.state::<SyncState>().auto = true;
+    cx.run("develop.reset");
+    cx.flush();
+    let mut expected_p1_detail = p1_before3.clone();
+    expected_p1_detail.set("sharpen", peer1_start.f64("sharpen"));
+    expected_p1_detail.set("panels_off", json!(["curve", "masks", "healing"]));
+    let expected_p1_detail = grainy_core::normalized(&expected_p1_detail.0);
+    let actual_p1_detail = cx.doc.stored_settings_of(peer1_id).unwrap();
+    assert!(
+        settings_eq(&actual_p1_detail, &expected_p1_detail),
+        "detail-only diff: {:?}",
+        crate::state::changed_keys(&expected_p1_detail, &actual_p1_detail)
+    );
+
+    // 4) Empty copy groups -> peer1 MUST be 100% identical!
+    let (_o4, p1_before4) = seed(&mut cx);
+    cx.state::<SyncState>().copy_keys.clear();
+    cx.state::<SyncState>().auto = true;
+    cx.set_status("");
+    cx.run("develop.reset");
+    cx.flush();
+    let actual_p1_none = cx.doc.stored_settings_of(peer1_id).unwrap();
+    assert!(
+        settings_eq(&actual_p1_none, &p1_before4),
+        "empty groups must leave peer identical: {:?}",
+        crate::state::changed_keys(&p1_before4, &actual_p1_none)
+    );
+    assert!(!cx.status().contains("Auto Sync"));
+}
+
+#[test]
+fn p6_auto_sync_whole_reset_mixed_both_directions_jpeg_only_and_loose_files() {
+    use crate::commands::sync::{auto_changes, auto_synced, default_copy_keys, fitted, SyncState};
+    use crate::session::Session;
+    use crate::{context::AppContext, render::TestCard};
+
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+
+    let dng = temp.path().join("photo.dng");
+    std::fs::copy(linear_fixture(), &dng).unwrap();
+    let dng_id =
+        import::import_files(&catalog, std::slice::from_ref(&dng), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap()
+            .added[0] as u64;
+
+    let jpg1 = temp.path().join("a.jpg");
+    let jpg2 = temp.path().join("b.jpg");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([100, 110, 120])).save(&jpg1).unwrap();
+    image::RgbImage::from_pixel(16, 16, image::Rgb([130, 140, 150])).save(&jpg2).unwrap();
+    let jpg1_id =
+        import::import_files(&catalog, std::slice::from_ref(&jpg1), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap()
+            .added[0] as u64;
+    let jpg2_id =
+        import::import_files(&catalog, std::slice::from_ref(&jpg2), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap()
+            .added[0] as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let dng_start = doc.stored_settings_of(dng_id).unwrap();
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+
+    // A) RAW open -> JPEG peer: when RAW exposure is already at its starting value (+0.75),
+    //    resetting RAW MUST NOT change JPEG's exposure (-1.4)! Only contrast changes on JPEG!
+    let mut dng_edited = dng_start.clone();
+    dng_edited.set("contrast", 28); // exposure stays 0.75!
+    let mut jpg_edited = grainy_core::defaults();
+    jpg_edited.set("exposure", -1.4);
+    jpg_edited.set("contrast", 35);
+    jpg_edited.set("masks", json!([{"name": "jpg-mask"}]));
+    jpg_edited.set("crop", json!([0.1, 0.1, 0.9, 0.9]));
+    cx.doc.edit_photos(&[dng_id, jpg1_id], &[dng_edited, jpg_edited.clone()], "SeedA").unwrap();
+    cx.doc.select(cx.doc.index_of(dng_id).unwrap());
+    cx.doc.toggle_selected(cx.doc.index_of(jpg1_id).unwrap());
+    cx.flush();
+    cx.state::<SyncState>().copy_keys = default_copy_keys();
+    cx.state::<SyncState>().auto = true;
+    cx.run("develop.reset");
+    cx.flush();
+
+    let mut expected_jpg_a = jpg_edited.clone();
+    expected_jpg_a.set("contrast", 0);
+    let actual_jpg_a = cx.doc.stored_settings_of(jpg1_id).unwrap();
+    assert!(
+        settings_eq(&actual_jpg_a, &expected_jpg_a),
+        "RAW->JPEG must not touch exposure when RAW exposure was already at start: {:?}",
+        crate::state::changed_keys(&expected_jpg_a, &actual_jpg_a)
+    );
+
+    // B) JPEG open -> RAW peer: resetting open JPEG (exposure + contrast + masks edited) resets ONLY
+    //    exposure (to +0.75 linear DNG start!) and contrast (to 0) on peer RAW, keeping peer RAW's masks/crop!
+    cx.state::<SyncState>().auto = false;
+    let mut jpg_open = grainy_core::defaults();
+    jpg_open.set("exposure", 1.1);
+    jpg_open.set("contrast", -20);
+    jpg_open.set("masks", json!([{"name": "j-mask"}]));
+    let mut dng_peer = dng_start.clone();
+    dng_peer.set("exposure", -2.2);
+    dng_peer.set("contrast", 45);
+    dng_peer.set("clarity", 22);
+    dng_peer.set("masks", json!([{"name": "dng-mask"}]));
+    dng_peer.set("crop", json!([0.2, 0.2, 0.8, 0.8]));
+    cx.doc.edit_photos(&[jpg1_id, dng_id], &[jpg_open, dng_peer.clone()], "SeedB").unwrap();
+    cx.doc.select(cx.doc.index_of(jpg1_id).unwrap());
+    cx.doc.toggle_selected(cx.doc.index_of(dng_id).unwrap());
+    cx.flush();
+    cx.state::<SyncState>().auto = true;
+    cx.run("develop.reset");
+    cx.flush();
+
+    let mut expected_dng_b = dng_peer.clone();
+    expected_dng_b.set("exposure", 0.75);
+    expected_dng_b.set("contrast", 0);
+    let actual_dng_b = cx.doc.stored_settings_of(dng_id).unwrap();
+    assert!(
+        settings_eq(&actual_dng_b, &expected_dng_b),
+        "JPEG->RAW diff: {:?}",
+        crate::state::changed_keys(&expected_dng_b, &actual_dng_b)
+    );
+
+    // C) JPEG-only selection: MUST match exact 0.7.0 / 97f5c1cd path!
+    cx.state::<SyncState>().auto = false;
+    let mut j1 = grainy_core::defaults();
+    j1.set("exposure", 0.9);
+    j1.set("contrast", 15);
+    j1.set("grain", 20);
+    j1.set("panels_off", json!(["effects"]));
+    let mut j2 = grainy_core::defaults();
+    j2.set("exposure", -0.8);
+    j2.set("contrast", -30);
+    j2.set("grain", 40);
+    j2.set("masks", json!([{"name": "j2-mask"}]));
+    j2.set("panels_off", json!(["effects", "curve"]));
+    cx.doc.edit_photos(&[jpg1_id, jpg2_id], &[j1.clone(), j2.clone()], "SeedC").unwrap();
+    cx.doc.select(cx.doc.index_of(jpg1_id).unwrap());
+    cx.doc.toggle_selected(cx.doc.index_of(jpg2_id).unwrap());
+    cx.flush();
+    let keys = default_copy_keys();
+    let expected_commit = crate::state::Commit {
+        label: "보정 변경".into(),
+        whole_reset: true,
+        slider_reset: None,
+        previous: j1,
+        settings: grainy_core::defaults(),
+    };
+    let (changes, panels) = auto_changes(&expected_commit, &keys);
+    let info2 = cx.doc.photo_info(jpg2_id);
+    let expected_j2 = fitted(&auto_synced(&changes, &panels, &expected_commit.settings, &j2, &info2).unwrap(), &info2).unwrap();
+
+    cx.state::<SyncState>().auto = true;
+    cx.run("develop.reset");
+    cx.flush();
+    let actual_j2 = cx.doc.stored_settings_of(jpg2_id).unwrap();
+    assert!(
+        settings_eq(&actual_j2, &expected_j2),
+        "JPEG->JPEG diverged from 0.7.0/97f5c1cd: {:?}",
+        crate::state::changed_keys(&expected_j2, &actual_j2)
+    );
+
+    // D) Direct photo.reset / sync.reset_selected resets EVERY selected photo completely (including masks/crop!)
+    //    and skips already-unchanged photos in the changed-photo count.
+    cx.state::<SyncState>().auto = false;
+    cx.doc.edit_photos(&[jpg1_id, dng_id, jpg2_id], &[grainy_core::defaults(), dng_peer.clone(), j2.clone()], "SeedD").unwrap();
+    cx.doc.select(cx.doc.index_of(jpg1_id).unwrap());
+    cx.doc.toggle_selected(cx.doc.index_of(dng_id).unwrap());
+    cx.doc.toggle_selected(cx.doc.index_of(jpg2_id).unwrap());
+    cx.flush();
+    cx.run("photo.reset");
+    cx.flush();
+    // jpg1 was already at defaults -> only dng and jpg2 changed -> exact count = 2!
+    assert!(settings_eq(&cx.doc.stored_settings_of(dng_id).unwrap(), &crate::state::full_reset_settings(dng_start.clone())));
+    assert!(settings_eq(&cx.doc.stored_settings_of(jpg2_id).unwrap(), &grainy_core::defaults()));
+    assert_eq!(
+        cx.status(),
+        "보정 초기화 · 2장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 각 사진의 보정 기록에서 복원하세요."
+    );
+    // Undo on dng_id restores dng_peer completely (including masks & crop).
+    cx.doc.select(cx.doc.index_of(dng_id).unwrap());
+    assert_eq!(cx.doc.history_rows()[0].label, "보정 초기화 이전");
+    assert!(cx.doc.edit_mut().undo());
+    cx.flush();
+    assert!(settings_eq(cx.settings(), &dng_peer));
+
+    // E) Loose files without a library (`Session`): Auto Sync whole reset respects copy groups,
+    //    reports loose-file Undo advice, and Undo on each photo restores exact prior settings!
+    let mut session = Session::default();
+    session.add([dng.clone(), jpg1.clone()]);
+    let mut scx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(session));
+    let sid0 = scx.doc.photos()[0].id;
+    let sid1 = scx.doc.photos()[1].id;
+    let mut s0 = grainy_core::defaults();
+    s0.set("contrast", 25);
+    s0.set("masks", json!([{"name": "s0-mask"}]));
+    let mut s1 = grainy_core::defaults();
+    s1.set("exposure", -1.2);
+    s1.set("contrast", 40);
+    s1.set("masks", json!([{"name": "s1-mask"}]));
+    s1.set("crop", json!([0.1, 0.1, 0.9, 0.9]));
+    scx.doc.edit_photos(&[sid0, sid1], &[s0.clone(), s1.clone()], "SeedLoose").unwrap();
+    scx.doc.select(0);
+    scx.doc.toggle_selected(1);
+    scx.flush();
+    scx.state::<SyncState>().copy_keys = default_copy_keys();
+    scx.state::<SyncState>().auto = true;
+    scx.run("develop.reset");
+    scx.flush();
+
+    let mut expected_s1 = s1.clone();
+    expected_s1.set("contrast", 0); // exposure stayed 0 on s0, masks/crop left out of default groups!
+    let actual_s1 = scx.doc.stored_settings_of(sid1).unwrap();
+    assert!(
+        settings_eq(&actual_s1, &expected_s1),
+        "loose Session Auto Sync diff: {:?}",
+        crate::state::changed_keys(&expected_s1, &actual_s1)
+    );
+    assert_eq!(
+        scx.status(),
+        "Auto Sync · 2장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 한 장씩 열어 실행 취소하세요."
+    );
+    // Undo on loose open photo & peer photo restore exact prior settings.
+    assert!(scx.doc.edit_mut().undo());
+    scx.flush();
+    assert!(settings_eq(scx.settings(), &s0));
+    scx.doc.select(1);
+    assert!(scx.doc.edit_mut().undo());
+    scx.flush();
+    assert!(settings_eq(scx.settings(), &s1));
+}
+
+#[test]
+fn p6_apply_relinks_and_real_mosaic_dng_replacement_drop_stale_linear_raw() {
+    use crate::document::catalog::files::FileOp;
+    use grainy_library::folder_locations::Plan;
+
+    let temp = tempfile::tempdir().unwrap();
+    let old_dir = temp.path().join("old");
+    let new_dir = temp.path().join("new");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::create_dir_all(&new_dir).unwrap();
+
+    let old_dng = old_dir.join("shot.dng");
+    let new_jpg = new_dir.join("shot.jpg");
+    std::fs::copy(linear_fixture(), &old_dng).unwrap();
+    image::RgbImage::from_pixel(16, 16, image::Rgb([80, 90, 100])).save(&new_jpg).unwrap();
+
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let id = import::import_files(&catalog, std::slice::from_ref(&old_dng), &[], &AtomicBool::new(false), &|_, _, _| {})
+        .unwrap()
+        .added[0] as u64;
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    assert_eq!(doc.photo_info(id)["linear_raw"], json!(true));
+    assert!(doc.photo_info(id).get("preview_color_space").is_some());
+
+    let plan = Plan {
+        source: old_dir.to_string_lossy().into_owned(),
+        destination: new_dir.to_string_lossy().into_owned(),
+        updates: vec![(new_jpg.to_string_lossy().into_owned(), id as i64)],
+        found: 1,
+        missing: 0,
+    };
+    doc.file_op(FileOp::ApplyRelinks { plans: vec![plan] }).unwrap();
+    doc.refresh_now().unwrap();
+    let stored = doc.photo_info(id);
+    assert_eq!(stored["raw_default_applied"], json!(["RAW 기본 현상"]));
+    assert!(stored.get("linear_raw").is_none(), "ApplyRelinks kept stale linear_raw: {stored}");
+    assert!(stored.get("preview_color_space").is_none(), "ApplyRelinks kept stale preview_color_space: {stored}");
+    assert!(doc.edit().raw_origin().is_none());
+
+    // If a real mosaic DNG sample is available (GRAINY_RESET_SAMPLES), verify replacing a linear DNG
+    // on disk with a real mosaic DNG updates linear_raw to false and origin exposure from 0.75 to 1.5!
+    if let Ok(samples_dir) = std::env::var("GRAINY_RESET_SAMPLES") {
+        let mosaic_sample = std::fs::read_dir(&samples_dir).ok().and_then(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| {
+                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"))
+                        && grainy_raw::raw_defaults::dng_linear_kind(p) == Some(false)
+                })
+        });
+        if let Some(mosaic_src) = mosaic_sample {
+            let swap_dng = temp.path().join("swap.dng");
+            std::fs::copy(linear_fixture(), &swap_dng).unwrap();
+            let swap_id = import::import_files(
+                doc.catalog(),
+                std::slice::from_ref(&swap_dng),
+                &[],
+                &AtomicBool::new(false),
+                &|_, _, _| {},
+            )
+            .unwrap()
+            .added[0] as u64;
+            doc.refresh_now().unwrap();
+            doc.select(doc.index_of(swap_id).unwrap());
+            assert_eq!(doc.photo_info(swap_id)["linear_raw"], json!(true));
+            assert_eq!(doc.edit().origin().f64("exposure"), 0.75);
+
+            // Replace linear DNG bytes on disk with the real mosaic DNG!
+            std::fs::copy(&mosaic_src, &swap_dng).unwrap();
+            let (rows, _) = crate::commands::metadata::refresh_rows(doc.catalog(), &|| false).unwrap();
+            crate::commands::metadata::store_rows(doc.catalog(), &rows).unwrap();
+            doc.reload_open_origin();
+            assert_eq!(doc.photo_info(swap_id)["linear_raw"], json!(false));
+            assert_eq!(doc.edit().origin().f64("exposure"), 1.5);
+        }
+    }
 }

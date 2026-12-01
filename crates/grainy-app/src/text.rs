@@ -1021,6 +1021,19 @@ mod tests {
             ("DNG 내장 게인 맵", "Embedded DNG gain map"),
             ("프리셋 강도", "Preset amount"),
             ("그림자 색조", "Shadows Tint"),
+            ("원본 파일을 확인한 뒤 초기화합니다.", "This photo will be reset after its original file is checked."),
+            (
+                "원본 파일이 응답하지 않아 초기화하지 못했습니다.",
+                "Could not reset because the original file did not respond.",
+            ),
+            (
+                "원본 파일이 없어 RAW 기본 보정으로 초기화할 수 없습니다.",
+                "Cannot reset to RAW defaults because the original file is missing.",
+            ),
+            (
+                "원본 파일을 읽을 수 없어 RAW 기본 보정으로 초기화할 수 없습니다.",
+                "Cannot reset to RAW defaults because the original file cannot be read.",
+            ),
         ] {
             assert_eq!(tr(source), english);
         }
