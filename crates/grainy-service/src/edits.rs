@@ -365,6 +365,9 @@ pub fn raw_retarget(settings: &Value, info: &Value, fitting: &dyn Fitting) -> Re
     Ok(Value::Object(result))
 }
 
+/// Native preset list keys and their panel switches, in save-dialog order.
+pub const PRESET_LOCALS: [(&str, &str); 2] = [("masks", "masks"), ("retouch", "healing")];
+
 /// The inclusion flag in every version of the native catalog format is the list itself.
 pub fn preset_includes(preset: &Value, key: &str) -> bool {
     preset.get(key).and_then(Value::as_array).is_some_and(|items| !items.is_empty())
@@ -385,15 +388,20 @@ pub fn preset_settings(preset: &Value, settings: &Value, record: &Value, fitting
     // Built-ins have empty lists. Old and new saved presets opt in independently
     // with a nonempty list. Adobe resolution already starts from the photo.
     if preset.get("_adobe_preset").is_none() {
-        for (key, panel) in [("masks", "masks"), ("retouch", "healing")] {
+        for (key, panel) in PRESET_LOCALS {
             if preset_includes(preset, key) {
                 continue;
             }
             if let Some(own) = settings.get(key) {
                 value.insert(key.into(), own.clone());
             }
-            let disabled = settings["panels_off"].as_array().is_some_and(|off| off.iter().any(|p| p == panel));
-            if let Some(off) = value.get_mut("panels_off").and_then(Value::as_array_mut) {
+            let disabled =
+                settings.get("panels_off").and_then(Value::as_array).is_some_and(|off| off.iter().any(|p| p == panel));
+            if !value.get("panels_off").is_some_and(Value::is_array) {
+                if disabled {
+                    value.insert("panels_off".into(), Value::Array(vec![panel.into()]));
+                }
+            } else if let Some(off) = value.get_mut("panels_off").and_then(Value::as_array_mut) {
                 if disabled && !off.iter().any(|p| p == panel) {
                     off.push(panel.into());
                 } else if !disabled {
@@ -466,4 +474,100 @@ pub fn copied_settings(
         })?;
     }
     normalized(&raw_retarget(&value, info, fitting)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Plain;
+    use serde_json::json;
+
+    #[test]
+    fn sparse_preset_preserves_target_disabled_local_panels() {
+        let mut target = grainy_core::defaults();
+        target.set("masks", json!([{"name": "sky"}]));
+        target.set("retouch", json!([{"type": "heal", "radius": 0.1}]));
+        target.set("panels_off", json!(["masks", "healing"]));
+        let target_val = Value::Object(target.0.clone());
+        let record = json!({"path": "photo.png", "info": {"format": "png"}});
+
+        // Sparse preset with no panels_off key and no local items must keep both lists and switches.
+        let sparse = json!({"exposure": 0.4});
+        let applied = preset_settings(&sparse, &target_val, &record, &Plain).unwrap();
+        assert_eq!(applied["masks"], target_val["masks"]);
+        assert_eq!(applied["retouch"], target_val["retouch"]);
+        let off = applied["panels_off"].as_array().unwrap();
+        assert!(off.contains(&json!("masks")) && off.contains(&json!("healing")), "{off:?}");
+
+        // Sparse preset with masks (no panels_off -> masks panel ON) turns masks ON while keeping healing OFF.
+        let masks_only = json!({"exposure": 0.4, "masks": [{"name": "saved"}]});
+        let applied = preset_settings(&masks_only, &target_val, &record, &Plain).unwrap();
+        assert_eq!(applied["masks"], json!([{"name": "saved"}]));
+        assert_eq!(applied["retouch"], target_val["retouch"]);
+        let off = applied["panels_off"].as_array().unwrap();
+        assert!(!off.contains(&json!("masks")) && off.contains(&json!("healing")), "{off:?}");
+    }
+
+    #[test]
+    fn preset_panel_switches_follow_each_local_item_independently() {
+        let record = json!({"path": "photo.png", "info": {"format": "png"}});
+        for (key, panel) in PRESET_LOCALS {
+            for included in [false, true] {
+                for preset_off in [false, true] {
+                    for target_off in [false, true] {
+                        let mut preset = grainy_core::defaults();
+                        if included {
+                            preset.set(key, json!([{"name": "saved"}]));
+                        }
+                        if preset_off {
+                            preset.set("panels_off", json!([panel]));
+                        }
+                        let mut target = grainy_core::defaults();
+                        target.set(key, json!([{"name": "own"}]));
+                        if target_off {
+                            target.set("panels_off", json!([panel]));
+                        }
+                        let applied = preset_settings(
+                            &Value::Object(preset.0.clone()),
+                            &Value::Object(target.0.clone()),
+                            &record,
+                            &Plain,
+                        )
+                        .unwrap();
+                        let expected_list = if included { preset.value(key) } else { target.value(key) };
+                        let expected_off = if included { preset_off } else { target_off };
+                        assert_eq!(&applied[key], expected_list, "{key} inc={included}");
+                        assert_eq!(
+                            applied["panels_off"].as_array().unwrap().contains(&json!(panel)),
+                            expected_off,
+                            "{panel} inc={included} p_off={preset_off} t_off={target_off}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_keys_treats_empty_groups_like_missing_with_safe_default() {
+        let missing = copy_keys(None).unwrap();
+        let empty = copy_keys(Some(&[])).unwrap();
+        assert_eq!(missing, empty);
+        assert!(!missing.contains("masks"));
+        assert!(!missing.contains("retouch"));
+        assert!(!missing.contains("crop"));
+
+        let source = Value::Object(grainy_core::defaults().0);
+        let mut target = grainy_core::defaults();
+        target.set("masks", json!([{"name": "own"}]));
+        target.set("retouch", json!([{"type": "heal", "radius": 0.1}]));
+        target.set("panels_off", json!(["masks", "healing"]));
+        let target_val = Value::Object(target.0);
+        for keys in [&missing, &empty] {
+            let result = copied_settings(&source, &target_val, &json!({}), keys, &Plain).unwrap();
+            assert_eq!(result["masks"], target_val["masks"]);
+            assert_eq!(result["retouch"], target_val["retouch"]);
+            assert_eq!(result["panels_off"], target_val["panels_off"]);
+        }
+    }
 }
