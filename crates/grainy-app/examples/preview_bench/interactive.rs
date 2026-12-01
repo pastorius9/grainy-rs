@@ -311,7 +311,7 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
     ctx.set_request_repaint_callback(move |request| {
         if request.viewport_id == egui::ViewportId::ROOT {
             if let Some(at) = Instant::now().checked_add(request.delay) {
-                let _ = wake.send((request.current_cumulative_pass_nr, at));
+                let _ = wake.send((request.current_cumulative_pass_nr, at, request.delay));
             }
         }
     });
@@ -400,10 +400,13 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
     app.state::<grainy_app::display::SimulatedActiveWindow>();
     let mut host = eframe::Frame::_new_kittest();
     let tick = Duration::from_secs_f64(1. / 60.);
-    let mut next_tick = Instant::now();
+    let clock = Instant::now();
+    let mut next_tick = clock;
     let preset_rows = std::cell::RefCell::new(Vec::<(String, egui::Pos2)>::new());
     let viewport = std::cell::Cell::new((1920., 1080., 1.));
     let inactive = std::env::var("GRAINY_BENCH_INACTIVE").unwrap_or_default();
+    let minimized = std::cell::Cell::new(inactive == "minimized");
+    let focused = std::cell::Cell::new(inactive != "unfocused");
     let mut frame = |app: &mut GrainyApp, events: Vec<egui::Event>| {
         let now = Instant::now();
         if now.saturating_duration_since(next_tick) >= tick {
@@ -420,12 +423,13 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width / scale, height / scale))),
             events,
-            focused: inactive != "unfocused",
+            time: Some(clock.elapsed().as_secs_f64()),
+            focused: focused.get(),
             ..Default::default()
         };
         let root = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
         root.native_pixels_per_point = Some(scale);
-        root.minimized = Some(inactive == "minimized");
+        root.minimized = Some(minimized.get());
         root.inner_rect = input.screen_rect;
         root.outer_rect = input.screen_rect;
         root.monitor_size = Some(egui::vec2(width / scale, height / scale));
@@ -435,7 +439,15 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
             preview_event("ui_input", app.frame().map_or(0, |f| f.id));
         }
         let old_id = app.frame().map(|f| f.id);
-        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut host));
+        eframe::App::raw_input_hook(app, &ctx, &mut input);
+        if minimized.get() && inactive == "minimize-after-ready" {
+            ctx.run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut host));
+            return (None, false);
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            eframe::App::logic(app, ui.ctx(), &mut host);
+            eframe::App::ui(app, ui, &mut host);
+        });
         if case == "view-hover" {
             let mut rows = preset_rows.borrow_mut();
             rows.clear();
@@ -529,6 +541,11 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
     if case == "view-idle" {
         let id = fit.id;
         wait_at_fit(&mut app, &mut frame, dwell, &repaints);
+        if inactive == "minimize-after-ready" {
+            minimized.set(true);
+            frame(&mut app, vec![]);
+            preview_event("bench_minimized", id);
+        }
         preview_event("idle_sample_start", id);
         wait_at_fit(&mut app, &mut frame, Duration::from_secs(8), &repaints);
         preview_event("idle_sample_end", id);
@@ -769,6 +786,13 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
         let mut signal = String::new();
         assert!(std::io::stdin().read_line(&mut signal).unwrap() > 0, "missing benchmark input signal");
     }
+    if inactive == "brief-focus" {
+        focused.set(false);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(30., 120.))]);
+        focused.set(true);
+        frame(&mut app, vec![]);
+    }
     let change = std::env::var("GRAINY_BENCH_MUTATION").ok();
     if let Some(change) = change.as_deref() {
         let previous_display = grainy_app::display::revision(&app);
@@ -826,35 +850,9 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
     if case == "view-switch" {
         let _selection = grainy_core::timing::Span::new("bench.select_photo");
         app.select_photo(indices[1]);
-    } else if matches!(case, "view-button" | "view-double") {
-        let pos = if case == "view-double" {
-            let rect = app.photo_rect().expect("visible photo");
-            rect.center() + rect.size() * 0.2
-        } else {
-            opening.0.expect("visible 1:1 toolbar button")
-        };
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Default::default(),
-        };
-        frame(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
-        if case == "view-double" {
-            frame(&mut app, vec![button(false)]);
-            assert_eq!(app.zoom(), grainy_app::Zoom::Fit, "a single canvas click keeps Fit");
-            frame(&mut app, vec![button(true)]);
-        }
+    } else if matches!(case, "view-key" | "view-button" | "view-double") {
+        events = zoom_input(case, &mut app, &mut frame, opening.0);
         start = Instant::now();
-        events.push(button(false));
-    } else if case == "view-key" {
-        events.push(egui::Event::Key {
-            key: egui::Key::Z,
-            physical_key: Some(egui::Key::Z),
-            pressed: true,
-            repeat: false,
-            modifiers: Default::default(),
-        });
     } else {
         app.run("view.zoom_toggle");
     }
@@ -930,7 +928,7 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
                     println!("# histogram and flags {:016x}", hash.finish());
                     println!("# full photo, statistics and clipping {}", frame_digest(f));
                 }
-                if case == "view-key" && visit < last_visit {
+                if matches!(case, "view-key" | "view-button" | "view-double") && visit < last_visit {
                     visit += 1;
                     frame(
                         &mut app,
@@ -960,13 +958,7 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
                         }
                     }
                     wait_at_fit(&mut app, &mut frame, dwell, &repaints);
-                    events.push(egui::Event::Key {
-                        key: egui::Key::Z,
-                        physical_key: Some(egui::Key::Z),
-                        pressed: true,
-                        repeat: false,
-                        modifiers: Default::default(),
-                    });
+                    events = zoom_input(case, &mut app, &mut frame, opening.0);
                     start = Instant::now();
                 } else {
                     return;
@@ -976,12 +968,50 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
     }
 }
 
+fn zoom_input<T>(
+    case: &str,
+    app: &mut grainy_app::GrainyApp,
+    frame: &mut impl FnMut(&mut grainy_app::GrainyApp, Vec<eframe::egui::Event>) -> T,
+    toolbar: Option<eframe::egui::Pos2>,
+) -> Vec<eframe::egui::Event> {
+    use eframe::egui;
+    if case == "view-key" {
+        vec![egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: Some(egui::Key::Z),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]
+    } else {
+        let pos = if case == "view-double" {
+            let rect = app.photo_rect().expect("visible photo");
+            rect.center() + rect.size() * 0.2
+        } else {
+            toolbar.expect("visible 1:1 toolbar button")
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+        if case == "view-double" {
+            frame(app, vec![button(false)]);
+            assert_eq!(app.zoom(), grainy_app::Zoom::Fit, "a single canvas click keeps Fit");
+            frame(app, vec![button(true)]);
+        }
+        vec![button(false)]
+    }
+}
+
 /// Service the same repaint deadlines as the native event loop. Pointer input is local to egui.
 fn wait_at_fit<T>(
     app: &mut grainy_app::GrainyApp,
     frame: &mut impl FnMut(&mut grainy_app::GrainyApp, Vec<eframe::egui::Event>) -> T,
     dwell: Duration,
-    repaints: &mpsc::Receiver<(u64, Instant)>,
+    repaints: &mpsc::Receiver<(u64, Instant, Duration)>,
 ) {
     use eframe::egui;
     let start = Instant::now();
@@ -993,6 +1023,8 @@ fn wait_at_fit<T>(
     };
     let mut deadline = end;
     let mut frames = 0;
+    let mut one_second = false;
+    let mut timer_frames = 0;
     while Instant::now() < end {
         if start.elapsed() < motion {
             let r = app.photo_rect().expect("photo");
@@ -1000,23 +1032,26 @@ fn wait_at_fit<T>(
             frame(app, vec![egui::Event::PointerMoved(pos)]);
         } else {
             match repaints.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok((pass, at)) => {
+                Ok((pass, at, delay)) => {
                     let current = app.egui.cumulative_pass_nr();
-                    if pass == current || pass.checked_add(1) == Some(current) {
-                        deadline = deadline.min(at);
+                    if (pass == current || pass.checked_add(1) == Some(current)) && at < deadline {
+                        deadline = at;
+                        one_second = (0.95..=1.0).contains(&delay.as_secs_f64());
                     }
                     continue;
                 }
                 Err(_) if Instant::now() < end => {
                     frame(app, vec![]);
+                    timer_frames += usize::from(one_second);
                 }
                 Err(_) => break,
             }
         }
         deadline = end;
+        one_second = false;
         frames += 1;
     }
-    println!("# dwell frames {frames}");
+    println!("# dwell frames {frames}, one-second timers {timer_frames}");
 }
 
 fn canvas_digest(
