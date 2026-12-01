@@ -220,6 +220,7 @@ struct Overlay {
 
 enum DeferredTarget {
     Whole,
+    Partial { keys: Vec<String>, panels: Vec<&'static str> },
     Slider(crate::state::SliderReset),
 }
 
@@ -715,6 +716,25 @@ impl CatalogDocument {
                         self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)?;
                     }
                 }
+                DeferredTarget::Partial { keys, panels } => {
+                    let base_full = crate::state::full_reset_settings(base.clone());
+                    if self.current_id() == id {
+                        if !self.edit.dirty() && !self.edit.has_journal() {
+                            self.edit.set_origin(base);
+                            self.edit.pending_exposure = None;
+                            let next = super::apply_reset_keys(self.edit.settings(), &base_full, &keys, &panels);
+                            if !crate::state::settings_eq(self.edit.settings(), &next) {
+                                self.edit.replace(next, &request.label);
+                            }
+                        }
+                    } else {
+                        let own = self.stored_settings(id)?;
+                        let next = super::apply_reset_keys(&own, &base_full, &keys, &panels);
+                        if !crate::state::settings_eq(&own, &next) {
+                            self.edit_photo(id, &next, &request.label)?;
+                        }
+                    }
+                }
                 DeferredTarget::Slider(slider) => {
                     if self.current_id() == id {
                         if !self.edit.dirty() && !self.edit.has_journal() {
@@ -1177,6 +1197,109 @@ impl Document for CatalogDocument {
             let changed = self.edit_photos_changed(&[id], &[grainy_core::defaults()], label)?;
             Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
         }
+    }
+
+    fn reset_photo_keys(
+        &mut self,
+        id: u64,
+        keys: &[String],
+        panels: &[&'static str],
+        moved_panels: &[&'static str],
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        let current = self.open.as_ref().is_some_and(|p| p.id == id);
+        let live = if current { Some(&self.edit) } else { self.memory.get(&id) };
+        let start = if let Some(edit) = live {
+            edit.raw_origin()
+                .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
+        } else {
+            let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
+            origin::read(&self.catalog, &row)?
+        };
+        let Some(mut start) = start else {
+            let own = self.stored_settings_of(id)?;
+            let next = super::apply_reset_keys(&own, &grainy_core::defaults(), keys, panels);
+            let changed = self.edit_photos_changed(&[id], &[next], label)?;
+            return Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed });
+        };
+        let needs_exposure = keys.iter().any(|k| k == "exposure");
+        if needs_exposure {
+            if let Some(probe) = start.pending.take() {
+                if let Some(ev) = probe.exposure() {
+                    start.settings.set("exposure", ev);
+                    if current {
+                        self.edit.poll_exposure();
+                    }
+                } else {
+                    let immediate_keys: Vec<String> = keys.iter().filter(|k| k.as_str() != "exposure").cloned().collect();
+                    let mut immediate_panels =
+                        grainy_core::panel_keys::panels_of(immediate_keys.iter().map(String::as_str));
+                    for &panel in panels {
+                        if moved_panels.contains(&panel) && !immediate_panels.contains(&panel) {
+                            immediate_panels.push(panel);
+                        }
+                    }
+                    let deferred_panels = if panels.contains(&"basic") && !immediate_panels.contains(&"basic") {
+                        vec!["basic"]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut immediate_changed = false;
+                    if !immediate_keys.is_empty() || !immediate_panels.is_empty() {
+                        let base_full = crate::state::full_reset_settings(start.settings.clone());
+                        let own = self.stored_settings_of(id)?;
+                        let next = super::apply_reset_keys(&own, &base_full, &immediate_keys, &immediate_panels);
+                        if !crate::state::settings_eq(&own, &next) {
+                            immediate_changed = if current {
+                                self.edit.replace(next, label);
+                                self.flush()?;
+                                true
+                            } else {
+                                self.edit_photo(id, &next, label)?
+                            };
+                        }
+                    }
+                    let probe = if probe.is_pending() {
+                        probe
+                    } else {
+                        let fresh = probe.reprobe();
+                        if current {
+                            self.edit.pending_exposure = Some(fresh.clone());
+                        }
+                        fresh
+                    };
+                    start.pending = Some(probe);
+                    self.deferred_resets.insert(
+                        id,
+                        DeferredReset {
+                            start,
+                            target: DeferredTarget::Partial {
+                                keys: vec!["exposure".into()],
+                                panels: deferred_panels,
+                            },
+                            token: self.reset_token(id)?,
+                            version: self.versions.get(&id).copied().unwrap_or(0),
+                            label: label.to_owned(),
+                        },
+                    );
+                    return Ok(if immediate_changed { ResetOutcome::ChangedAndWaiting } else { ResetOutcome::Waiting });
+                }
+            }
+        }
+        let base_full = crate::state::full_reset_settings(start.settings);
+        let own = self.stored_settings_of(id)?;
+        let next = super::apply_reset_keys(&own, &base_full, keys, panels);
+        if crate::state::settings_eq(&own, &next) {
+            return Ok(ResetOutcome::Unchanged);
+        }
+        let changed = if current {
+            self.edit.replace(next, label);
+            self.flush()?;
+            true
+        } else {
+            self.edit_photo(id, &next, label)?
+        };
+        Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
     }
 
     fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {

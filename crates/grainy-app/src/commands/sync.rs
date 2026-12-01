@@ -248,6 +248,14 @@ fn synced_with_lenses(
 /// What one commit changed for Auto Sync (`after_commit`): the changed values of the copy set and the panels that
 /// follow them (the changed values' panels and the switched panels the copy set owns).
 pub fn auto_changes(commit: &Commit, keys: &BTreeSet<String>) -> (Map<String, Value>, Vec<&'static str>) {
+    let (changes, panels, _) = auto_changes_with_moved(commit, keys);
+    (changes, panels)
+}
+
+fn auto_changes_with_moved(
+    commit: &Commit,
+    keys: &BTreeSet<String>,
+) -> (Map<String, Value>, Vec<&'static str>, Vec<&'static str>) {
     let selected = grainy_core::settings::copy_keys_with_extensions(keys);
     let keys = &selected;
     let (previous, live) = (&commit.previous.0, &commit.settings.0);
@@ -273,12 +281,16 @@ pub fn auto_changes(commit: &Commit, keys: &BTreeSet<String>) -> (Map<String, Va
     let moved: BTreeSet<String> = off(previous).symmetric_difference(&off(live)).cloned().collect();
     let owned = panels_of(keys.iter().map(String::as_str));
     let mut panels = panels_of(changes.keys().map(String::as_str));
+    let mut moved_owned = Vec::new();
     for panel in owned {
-        if moved.contains(panel) && !panels.contains(&panel) {
-            panels.push(panel);
+        if moved.contains(panel) {
+            moved_owned.push(panel);
+            if !panels.contains(&panel) {
+                panels.push(panel);
+            }
         }
     }
-    (changes, panels)
+    (changes, panels, moved_owned)
 }
 
 /// Port of the values `after_commit` writes to one other photo.
@@ -437,30 +449,25 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
     };
     let selected = grainy_core::settings::copy_keys_with_extensions(&keys);
     let slider_reset = commit.slider_reset.filter(|slider| selected.contains(slider.key));
-    // Rendered-file targets retain the changes the historical reset would have broadcast.
-    let legacy;
-    let source = if commit.whole_reset && cx.edit_state().raw_origin().is_some() {
-        legacy = Commit { settings: grainy_core::defaults(), ..commit.clone() };
-        &legacy
-    } else {
-        commit
-    };
-    let (changes, panels) = auto_changes(source, &keys);
-    if !commit.whole_reset && slider_reset.is_none() && changes.is_empty() && panels.is_empty() {
+    let open_is_raw = cx.doc.index_of(id).is_some_and(|i| cx.doc.photos()[i].is_raw());
+    let (changes, panels, moved_panels) = auto_changes_with_moved(commit, &keys);
+    if slider_reset.is_none() && changes.is_empty() && panels.is_empty() {
         return Ok(());
     }
     cx.state::<SyncState>().syncing = true;
     let mut changed = vec![id];
     let result = (|| {
+        let change_keys: Vec<String> = changes.keys().cloned().collect();
         for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
-            if commit.whole_reset && cx.doc.index_of(target_id).is_some_and(|i| cx.doc.photos()[i].is_raw()) {
-                if cx.doc.reset_photo(target_id, "Auto Sync")? == ResetOutcome::Changed {
+            let target_is_raw = cx.doc.index_of(target_id).is_some_and(|i| cx.doc.photos()[i].is_raw());
+            if commit.whole_reset && (open_is_raw || target_is_raw) {
+                if cx.doc.reset_photo_keys(target_id, &change_keys, &panels, &moved_panels, "Auto Sync")?.changed() {
                     changed.push(target_id);
                 }
                 continue;
             }
             if let Some(slider) = slider_reset {
-                if cx.doc.reset_slider(target_id, slider, "Auto Sync")? == ResetOutcome::Changed {
+                if cx.doc.reset_slider(target_id, slider, "Auto Sync")?.changed() {
                     changed.push(target_id);
                 }
                 continue;
@@ -472,7 +479,7 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
             let value = auto_synced_with_lenses(
                 &changes,
                 &panels,
-                &source.settings,
+                &commit.settings,
                 &target,
                 &cx.doc.photo_info(target_id),
                 loaded_lenses(cx),
@@ -567,6 +574,10 @@ pub fn reset_photos(cx: &mut AppContext) -> Result<usize, String> {
             Ok(ResetOutcome::Changed) => changed.push(id),
             Ok(ResetOutcome::Unchanged) => {}
             Ok(ResetOutcome::Waiting) => waiting += 1,
+            Ok(ResetOutcome::ChangedAndWaiting) => {
+                changed.push(id);
+                waiting += 1;
+            }
             Err(error) => {
                 if changed.is_empty() {
                     return Err(error);

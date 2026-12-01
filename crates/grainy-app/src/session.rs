@@ -435,6 +435,32 @@ impl Document for Session {
         }
     }
 
+    fn reset_photo_keys(
+        &mut self,
+        id: u64,
+        keys: &[String],
+        panels: &[&'static str],
+        _moved_panels: &[&'static str],
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        let index = self.index_of(id).ok_or("photo not found")?;
+        let is_raw = self.edit_of(index).raw_origin().is_some();
+        let base = self.edit_of(index).raw_origin().cloned().unwrap_or_else(grainy_core::defaults);
+        let base = crate::state::full_reset_settings(base);
+        let own = self.settings_of(index).clone();
+        let next = crate::document::apply_reset_keys(&own, &base, keys, panels);
+        if is_raw {
+            if crate::state::settings_eq(&own, &next) {
+                return Ok(ResetOutcome::Unchanged);
+            }
+            self.edit_of_mut(index).replace(next, label);
+            Ok(ResetOutcome::Changed)
+        } else {
+            let changed = self.edit_photos_changed(&[id], &[next], label)?;
+            Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+        }
+    }
+
     fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
         let index = self.index_of(id).ok_or("photo not found")?;
         let edit = self.edit_of_mut(index);

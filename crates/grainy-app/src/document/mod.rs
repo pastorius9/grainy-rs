@@ -239,6 +239,34 @@ pub enum ResetOutcome {
     Unchanged,
     /// Waiting in the background for a legacy DNG header before resetting.
     Waiting,
+    /// Non-exposure keys changed immediately; exposure is still waiting for the legacy DNG header.
+    ChangedAndWaiting,
+}
+
+impl ResetOutcome {
+    pub fn changed(self) -> bool {
+        matches!(self, Self::Changed | Self::ChangedAndWaiting)
+    }
+
+    pub fn waiting(self) -> bool {
+        matches!(self, Self::Waiting | Self::ChangedAndWaiting)
+    }
+}
+
+/// Replaces only `keys` and `panels` switches on `target` with `base`'s values, leaving every
+/// other setting and panel switch untouched.
+pub(crate) fn apply_reset_keys(target: &Settings, base: &Settings, keys: &[String], panels: &[&str]) -> Settings {
+    let mut value = target.0.clone();
+    for key in keys {
+        if let Some(v) = base.0.get(key) {
+            value.insert(key.clone(), v.clone());
+        } else if key == "ai_denoise" || grainy_core::settings::OPTIONAL_KEYS.contains(&key.as_str()) {
+            value.remove(key);
+        }
+    }
+    let off = grainy_core::panel_keys::carried(&value, &base.0, panels);
+    value.insert("panels_off".into(), Value::Array(off));
+    grainy_core::normalized(&value)
 }
 
 /// The list of photos, the selection, the open photo's edits, and where they are stored.
@@ -399,6 +427,23 @@ pub trait Document {
     /// One per-photo undo step, using the document's import policy for this photo.
     fn reset_photo(&mut self, id: u64, label: &str) -> Result<ResetOutcome, String> {
         let changed = self.edit_photos_changed(&[id], &[grainy_core::defaults()], label)?;
+        Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+    }
+
+    /// Resets only `keys` and `panels` switches on `id` to `id`'s own starting point.
+    /// When `id` is a legacy DNG with unknown exposure and `"exposure"` is in `keys`, applies the
+    /// other keys and `moved_panels` immediately and waits only for `"exposure"`.
+    fn reset_photo_keys(
+        &mut self,
+        id: u64,
+        keys: &[String],
+        panels: &[&'static str],
+        _moved_panels: &[&'static str],
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        let own = self.stored_settings_of(id)?;
+        let next = apply_reset_keys(&own, &grainy_core::defaults(), keys, panels);
+        let changed = self.edit_photos_changed(&[id], &[next], label)?;
         Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
     }
 

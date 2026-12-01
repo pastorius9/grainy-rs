@@ -270,7 +270,7 @@ fn mixed_selection_commands_restore_each_start_and_keep_individual_history() {
     for (index, (id, start)) in expected.iter().enumerate() {
         let settings = cx.doc.stored_settings_of(*id as u64).unwrap();
         assert_eq!(settings.f64("exposure"), start.f64("exposure"));
-        if index < 2 {
+        if index == 0 {
             assert!(settings_eq(&settings, start));
         } else {
             assert_eq!(settings.value("crop"), &json!([0.1, 0.1, 0.9, 0.9]));
@@ -706,4 +706,344 @@ fn panel_lights_and_summaries_clear_on_untouched_and_reset_raw() {
     assert_eq!(cx.settings().i64("blacks"), -30);
     assert_eq!(cx.settings().i64("sharpen"), 60);
     assert_eq!(cx.settings().i64("noise_color"), 25);
+}
+
+#[test]
+fn auto_sync_whole_reset_respects_copy_groups_and_real_open_changes() {
+    use crate::{
+        commands::sync::SyncState,
+        context::AppContext,
+        dialogs::copy_items,
+        render::TestCard,
+        session::Session,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+
+    // Open photo 1: mosaic NEF (exposure 1.5, blacks -30, sharpen 60, noise_color 25).
+    let nef_path = temp.path().join("open.nef");
+    let nef_info = json!({"format":"NEF","iso":400,"raw_default_applied":["RAW 기본 현상"]});
+    let (nef_start, _) = grainy_raw::raw_defaults::resolve(&nef_info, &[], Some(&nef_path), None).unwrap();
+    let nef_id = catalog.add(nef_path.to_str().unwrap(), Some(&nef_start), Some(&nef_info), false).unwrap() as u64;
+
+    // Peer photo 2: linear DNG (exposure 0.75, blacks -30, sharpen 60, noise_color 25).
+    let dng_path = temp.path().join("peer.dng");
+    std::fs::copy(linear_fixture(), &dng_path).unwrap();
+    let dng_id =
+        import::import_files(&catalog, std::slice::from_ref(&dng_path), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap()
+            .added[0] as u64;
+    let dng_start = settings_value(&catalog.photo(dng_id as i64).unwrap().unwrap()["settings"]);
+
+    // Peer photo 3: JPEG (general defaults, exposure 0.0).
+    let jpg_path = temp.path().join("peer.jpg");
+    image::RgbImage::from_pixel(32, 24, image::Rgb([90, 110, 130])).save(&jpg_path).unwrap();
+    let jpg_id =
+        import::import_files(&catalog, std::slice::from_ref(&jpg_path), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap()
+            .added[0] as u64;
+    let jpg_start = grainy_core::defaults();
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+
+    let target_masks = json!([{"name": "sky"}]);
+    let target_retouch = json!([{"type": "heal", "radius": 0.1}]);
+    let target_crop = json!([0.2, 0.2, 0.8, 0.8]);
+
+    // 1) Default copy groups (masks, healing, crop excluded):
+    // Open NEF keeps exposure AT its own starting value (1.5), edits contrast, grain, masks, retouch, crop, and turns effects off.
+    let mut open_edited = nef_start.clone();
+    open_edited.set("contrast", 25);
+    open_edited.set("grain", 20);
+    open_edited.set("masks", json!([{"name": "open-mask"}]));
+    open_edited.set("retouch", json!([{"type": "heal", "radius": 0.2}]));
+    open_edited.set("crop", json!([0.1, 0.1, 0.9, 0.9]));
+    open_edited.set("panels_off", json!(["effects"]));
+
+    // Peer DNG has edits in included groups (exposure, contrast, grain, clarity), excluded groups (masks, retouch, crop),
+    // and turned-off panels (effects, curve, masks, healing).
+    let mut dng_edited = dng_start.clone();
+    dng_edited.set("exposure", -1.5);
+    dng_edited.set("contrast", -18);
+    dng_edited.set("grain", 45);
+    dng_edited.set("clarity", 33);
+    dng_edited.set("masks", target_masks.clone());
+    dng_edited.set("retouch", target_retouch.clone());
+    dng_edited.set("crop", target_crop.clone());
+    dng_edited.set("panels_off", json!(["curve", "effects", "masks", "healing"]));
+
+    // Peer JPEG has exposure edited (-0.8) plus contrast, clarity, masks, crop, and turned-off panels.
+    let mut jpg_edited = jpg_start.clone();
+    jpg_edited.set("exposure", -0.8);
+    jpg_edited.set("contrast", 40);
+    jpg_edited.set("clarity", 22);
+    jpg_edited.set("masks", target_masks.clone());
+    jpg_edited.set("crop", target_crop.clone());
+    jpg_edited.set("panels_off", json!(["curve", "masks"]));
+
+    cx.doc.edit_photos(&[nef_id, dng_id, jpg_id], &[open_edited.clone(), dng_edited.clone(), jpg_edited.clone()], "Seed").unwrap();
+    cx.doc.select(0);
+    cx.doc.select_range(2, false);
+    cx.flush();
+    cx.state::<SyncState>().auto = true;
+
+    cx.run("develop.reset");
+    cx.flush();
+
+    // Open NEF resets completely to its own starting point.
+    assert!(settings_eq(cx.settings(), &nef_start));
+
+    // Peer DNG: ONLY contrast and grain (which changed on open NEF and are in copy groups) reset to DNG's own start;
+    // effects switch follows DNG's starting switch (ON); exposure, clarity, masks, retouch, crop and other panels_off are untouched!
+    let mut expected_dng = dng_edited.clone();
+    expected_dng.set("contrast", dng_start.value("contrast").clone());
+    expected_dng.set("grain", dng_start.value("grain").clone());
+    expected_dng.set("panels_off", json!(["curve", "masks", "healing"]));
+    let actual_dng = cx.doc.stored_settings_of(dng_id).unwrap();
+    assert!(
+        settings_eq(&actual_dng, &expected_dng),
+        "peer DNG changed unexpected keys:\nactual={:?}\nexpected={:?}",
+        crate::state::changed_keys(&expected_dng, &actual_dng),
+        expected_dng.0.get("panels_off"),
+    );
+
+    // Peer JPEG: exposure was NOT changed on open NEF, so JPEG's exposure MUST NOT change!
+    let mut expected_jpg = jpg_edited.clone();
+    expected_jpg.set("contrast", jpg_start.value("contrast").clone());
+    let actual_jpg = cx.doc.stored_settings_of(jpg_id).unwrap();
+    assert!(
+        settings_eq(&actual_jpg, &expected_jpg),
+        "peer JPEG changed unexpected keys: {:?}",
+        crate::state::changed_keys(&expected_jpg, &actual_jpg),
+    );
+
+    // Undo on every photo restores exact pre-reset settings.
+    for (id, before) in [(nef_id, &open_edited), (dng_id, &dng_edited), (jpg_id, &jpg_edited)] {
+        let idx = cx.doc.index_of(id).unwrap();
+        cx.doc.select(idx);
+        assert!(cx.doc.edit_mut().undo());
+        cx.flush();
+        assert!(settings_eq(cx.settings(), before), "undo failed for photo {id}");
+    }
+
+    // 2) Now edit exposure on open NEF as well, and test:
+    //    (a) default copy groups: each peer resets exposure to its OWN start (0.75 / 0.0), keeping masks/healing/crop.
+    let mut open_with_ev = open_edited.clone();
+    open_with_ev.set("exposure", -2.25);
+    cx.doc.edit_photos(&[nef_id, dng_id, jpg_id], &[open_with_ev.clone(), dng_edited.clone(), jpg_edited.clone()], "Seed2").unwrap();
+    cx.doc.select(0);
+    cx.doc.select_range(2, false);
+    cx.flush();
+    cx.run("develop.reset");
+    cx.flush();
+
+    let mut expected_dng_ev = expected_dng.clone();
+    expected_dng_ev.set("exposure", 0.75);
+    assert!(settings_eq(&cx.doc.stored_settings_of(dng_id).unwrap(), &expected_dng_ev));
+    let mut expected_jpg_ev = expected_jpg.clone();
+    expected_jpg_ev.set("exposure", 0.0);
+    assert!(settings_eq(&cx.doc.stored_settings_of(jpg_id).unwrap(), &expected_jpg_ev));
+
+    // 3) Include masks, healing, and crop in copy groups: now all three clear on peer DNG too.
+    cx.doc.edit_photos(&[nef_id, dng_id, jpg_id], &[open_with_ev.clone(), dng_edited.clone(), jpg_edited.clone()], "Seed3").unwrap();
+    let all_groups: Vec<(&str, bool)> = copy_items::EDIT_GROUPS.iter().map(|(t, _)| (*t, true)).collect();
+    cx.state::<SyncState>().copy_keys = copy_items::keys_of(&all_groups);
+    cx.doc.select(0);
+    cx.doc.select_range(2, false);
+    cx.flush();
+    cx.run("develop.reset");
+    cx.flush();
+
+    let mut expected_dng_all = dng_edited.clone();
+    expected_dng_all.set("exposure", 0.75);
+    expected_dng_all.set("contrast", 0);
+    expected_dng_all.set("grain", 0);
+    expected_dng_all.set("masks", json!([]));
+    expected_dng_all.set("retouch", json!([]));
+    expected_dng_all.set("crop", Value::Null);
+    expected_dng_all.set("panels_off", json!(["curve"]));
+    let actual_dng_all = cx.doc.stored_settings_of(dng_id).unwrap();
+    assert!(
+        settings_eq(&actual_dng_all, &expected_dng_all),
+        "all-groups diff: {:?}",
+        crate::state::changed_keys(&expected_dng_all, &actual_dng_all),
+    );
+
+    // 4) Only "빛" group selected: grain and effects switch stay untouched on peer DNG.
+    cx.doc.edit_photos(&[nef_id, dng_id], &[open_with_ev.clone(), dng_edited.clone()], "Seed4").unwrap();
+    cx.state::<SyncState>().copy_keys = copy_items::keys_of(&[("빛", true)]);
+    cx.doc.select(0);
+    cx.doc.toggle_selected(1);
+    cx.flush();
+    cx.run("develop.reset");
+    cx.flush();
+    let mut expected_dng_light = dng_edited.clone();
+    expected_dng_light.set("exposure", 0.75);
+    expected_dng_light.set("contrast", 0);
+    let actual_dng_light = cx.doc.stored_settings_of(dng_id).unwrap();
+    assert!(
+        settings_eq(&actual_dng_light, &expected_dng_light),
+        "light-only diff: {:?}",
+        crate::state::changed_keys(&expected_dng_light, &actual_dng_light),
+    );
+
+    // 5) No copy groups selected: peer DNG is completely untouched (no history row added).
+    cx.doc.edit_photos(&[nef_id, dng_id], &[open_with_ev.clone(), dng_edited.clone()], "Seed5").unwrap();
+    let hist_before = cx.doc.metadata_catalog().unwrap().histories(dng_id as i64).unwrap().len();
+    cx.state::<SyncState>().copy_keys.clear();
+    cx.doc.select(0);
+    cx.doc.toggle_selected(1);
+    cx.flush();
+    cx.run("develop.reset");
+    cx.flush();
+    assert!(settings_eq(&cx.doc.stored_settings_of(dng_id).unwrap(), &dng_edited));
+    assert_eq!(cx.doc.metadata_catalog().unwrap().histories(dng_id as i64).unwrap().len(), hist_before);
+
+    // 6) JPEG open -> RAW target (mixed reverse direction):
+    cx.state::<SyncState>().copy_keys = crate::commands::sync::default_copy_keys();
+    let mut jpg_open = jpg_start.clone();
+    jpg_open.set("exposure", 1.1);
+    jpg_open.set("masks", json!([{"name": "jmask"}]));
+    cx.doc.edit_photos(&[jpg_id, dng_id], &[jpg_open, dng_edited.clone()], "Seed6").unwrap();
+    cx.doc.select(cx.doc.index_of(jpg_id).unwrap());
+    cx.doc.toggle_selected(cx.doc.index_of(dng_id).unwrap());
+    cx.flush();
+    cx.run("develop.reset");
+    cx.flush();
+    let mut expected_dng_from_jpg = dng_edited.clone();
+    expected_dng_from_jpg.set("exposure", 0.75);
+    let actual_dng_from_jpg = cx.doc.stored_settings_of(dng_id).unwrap();
+    assert!(
+        settings_eq(&actual_dng_from_jpg, &expected_dng_from_jpg),
+        "jpg->raw diff: {:?}",
+        crate::state::changed_keys(&expected_dng_from_jpg, &actual_dng_from_jpg),
+    );
+
+    // 7) Loose files in Session (no library):
+    let mut session = Session::default();
+    session.add([temp.path().join("loose-a.dng"), temp.path().join("loose-b.dng"), temp.path().join("loose-c.jpg")]);
+    let mut scx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(session));
+    let mut raw_a_start = grainy_core::defaults();
+    raw_a_start.set("exposure", 1.5);
+    let mut raw_b_start = grainy_core::defaults();
+    raw_b_start.set("exposure", 0.75);
+    scx.doc.select(0);
+    scx.doc.edit_mut().set_origin(raw_a_start.clone());
+    scx.doc.select(1);
+    scx.doc.edit_mut().set_origin(raw_b_start.clone());
+    let mut b_edit = raw_b_start.clone();
+    b_edit.set("exposure", -1.2);
+    b_edit.set("masks", target_masks.clone());
+    b_edit.set("clarity", 29);
+    scx.doc.edit_photos(&[2], &[b_edit.clone()], "EditB").unwrap();
+    let mut c_edit = grainy_core::defaults();
+    c_edit.set("exposure", -0.5);
+    c_edit.set("masks", target_masks.clone());
+    scx.doc.edit_photos(&[3], &[c_edit.clone()], "EditC").unwrap();
+    scx.doc.select(0);
+    scx.doc.edit_mut().set("exposure", -2.0);
+    scx.doc.edit_mut().set("masks", json!([{"name": "m"}]));
+    scx.doc.edit_mut().commit("EditA");
+    scx.flush();
+    scx.doc.select_range(2, false);
+    scx.state::<SyncState>().auto = true;
+    scx.run("develop.reset");
+    scx.flush();
+    let mut expected_b = b_edit.clone();
+    expected_b.set("exposure", 0.75);
+    let mut expected_c = c_edit.clone();
+    expected_c.set("exposure", 0.0);
+    assert!(settings_eq(&scx.doc.stored_settings_of(2).unwrap(), &expected_b));
+    assert!(settings_eq(&scx.doc.stored_settings_of(3).unwrap(), &expected_c));
+}
+
+#[test]
+fn auto_sync_whole_reset_applies_non_exposure_immediately_on_pending_dng_and_respects_poll_resets() {
+    use crate::{commands::sync::SyncState, context::AppContext, render::TestCard};
+
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+
+    // Open photo 1: NEF (known starting point).
+    let nef_path = temp.path().join("open.nef");
+    let nef_info = json!({"format":"NEF","iso":400,"raw_default_applied":["RAW 기본 현상"]});
+    let (nef_start, _) = grainy_raw::raw_defaults::resolve(&nef_info, &[], Some(&nef_path), None).unwrap();
+    let mut nef_edited = nef_start.clone();
+    nef_edited.set("exposure", -2.0);
+    nef_edited.set("contrast", 35);
+    nef_edited.set("masks", json!([{"name": "open-mask"}]));
+    let nef_id = catalog.add(nef_path.to_str().unwrap(), Some(&nef_edited), Some(&nef_info), false).unwrap() as u64;
+
+    // Peer photo 2: legacy DNG (no linear_raw in metadata) with pending exposure, contrast, clarity, masks, crop, and turned-off curve panel.
+    let dng_path = temp.path().join("pending-peer.dng");
+    std::fs::copy(linear_fixture(), &dng_path).unwrap();
+    let dng_info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let mut dng_edited = grainy_core::defaults();
+    dng_edited.set("exposure", -1.5);
+    dng_edited.set("contrast", 22);
+    dng_edited.set("blacks", -30);
+    dng_edited.set("sharpen", 60);
+    dng_edited.set("noise_color", 25);
+    dng_edited.set("clarity", 19);
+    dng_edited.set("masks", json!([{"name": "peer-mask"}]));
+    dng_edited.set("retouch", json!([{"type": "heal", "radius": 0.1}]));
+    dng_edited.set("crop", json!([0.1, 0.1, 0.9, 0.9]));
+    dng_edited.set("panels_off", json!(["curve", "masks"]));
+    let dng_id = catalog.add(dng_path.to_str().unwrap(), Some(&dng_edited), Some(&dng_info), false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    // Put a controlled pending probe in memory for peer DNG by opening it first (simulating unknown header)
+    // OR open it in read-only? In writable catalog, test open pending DNG via `poll_resets` AND peer pending DNG!
+    // First test: open photo is NEF, peer DNG is opened then we test via a missing-on-disk-then-restored DNG
+    // (or hold slot on open photo then switch). Let's put a second DNG whose file is temporarily moved, OR test open pending -> poll_resets -> auto_sync!
+    // Even cleaner: remove peer DNG file briefly? No, keep it deterministic: hold a manual slot on the open pending DNG first!
+    doc.select(doc.index_of(dng_id).unwrap());
+    let slot = Arc::new(std::sync::OnceLock::new());
+    doc.edit_mut().pending_exposure = Some(origin::DngExposure::with_slot(dng_path.clone(), slot, 0.75, 1.5));
+
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.doc.select_range(0, false); // selects both dng_id (open) and nef_id (peer)
+    cx.flush();
+    cx.state::<SyncState>().auto = true;
+
+    // 1) Open pending DNG resets through `poll_resets` with Auto Sync ON:
+    //    Peer NEF must NOT lose its masks or unchanged keys!
+    let mut nef_peer = nef_start.clone();
+    nef_peer.set("exposure", -1.2);
+    nef_peer.set("contrast", -15);
+    nef_peer.set("clarity", 40);
+    nef_peer.set("masks", json!([{"name": "nef-mask"}]));
+    nef_peer.set("crop", json!([0.2, 0.2, 0.8, 0.8]));
+    cx.doc.edit_photos(&[nef_id], &[nef_peer.clone()], "SeedNef").unwrap();
+
+    cx.run("develop.reset");
+    assert!(cx.doc.pending_origin());
+    // Still waiting: neither photo changed yet.
+    assert_eq!(cx.settings().f64("exposure"), -1.5);
+    assert!(settings_eq(&cx.doc.stored_settings_of(nef_id).unwrap(), &nef_peer));
+
+    // DNG header arrives -> poll_resets resets open DNG -> Auto Sync updates ONLY changed keys in copy groups on NEF!
+    cx.doc.set_linear_raw(dng_id, true);
+    cx.flush();
+    assert!(!cx.doc.pending_origin());
+    assert_eq!(cx.settings().f64("exposure"), 0.75);
+    assert_eq!(cx.settings().i64("contrast"), 0);
+    assert_eq!(cx.settings().value("masks"), &json!([]));
+
+    let mut expected_nef = nef_peer.clone();
+    expected_nef.set("exposure", 1.5);
+    expected_nef.set("contrast", 0);
+    // clarity did change on open DNG (19 -> 0) and is in copy groups!
+    expected_nef.set("clarity", 0);
+    // masks, retouch, crop are NOT in default copy groups -> preserved on peer NEF!
+    let actual_nef = cx.doc.stored_settings_of(nef_id).unwrap();
+    assert!(
+        settings_eq(&actual_nef, &expected_nef),
+        "poll_resets auto_sync diff: {:?}",
+        crate::state::changed_keys(&expected_nef, &actual_nef),
+    );
 }
