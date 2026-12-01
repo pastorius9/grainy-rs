@@ -340,6 +340,27 @@ mod origin_tests {
     use super::*;
 
     #[test]
+    fn raw_reset_keeps_fractional_rule_values_and_clears_local_edits() {
+        let mut base = normalized(&Map::new());
+        base.set("noise_luma", 4.375);
+        base.set("exposure", 1.5);
+        let mut edit = EditState::new(base.clone());
+        edit.set_origin(base.clone());
+        edit.set("noise_luma", 11);
+        edit.set("masks", serde_json::json!([{"enabled":true}]));
+        edit.set("retouch", serde_json::json!([{"opacity":0.5}]));
+        edit.set("ai_denoise", 35);
+        edit.commit("Test");
+        edit.reset();
+        assert!(settings_eq(edit.settings(), &base));
+        assert!(edit.changed().is_empty());
+        assert!(edit.undo());
+        assert_eq!(edit.settings().i64("ai_denoise"), 35);
+        assert!(edit.redo());
+        assert!(edit.changed().is_empty());
+    }
+
+    #[test]
     fn edits_and_undo_use_the_import_baseline() {
         let mut base = grainy_core::defaults();
         base.set("exposure", 0.75);

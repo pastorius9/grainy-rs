@@ -1665,6 +1665,44 @@ pub mod import {
 
 #[cfg(test)]
 #[test]
+fn raw_reset_copied_camera_imports_restore_exact_pixels() {
+    let Some(folder) = std::env::var_os("GRAINY_RESET_SAMPLES") else { return };
+    let scratch = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(scratch.path()).unwrap();
+    let mut paths: Vec<_> = std::fs::read_dir(folder).unwrap().map(|p| p.unwrap().path()).collect();
+    paths.sort();
+    assert!(!paths.is_empty());
+    for path in paths {
+        let (pixels, _, settings) = import::preview(&path, &[]).unwrap();
+        let initial = settings.unwrap();
+        let report = import::import_files(&catalog, std::slice::from_ref(&path), &[], &AtomicBool::new(false), &|_, _, _| {}).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let mut doc = CatalogDocument::with_catalog(Catalog::new(scratch.path()).unwrap()).unwrap();
+        let mut edit = doc.load(report.added[0] as u64).unwrap();
+        assert!(edit.changed().is_empty(), "{path:?}");
+        edit.set("exposure", -2);
+        edit.commit("Exposure");
+        edit.reset();
+        assert!(crate::state::settings_eq(edit.settings(), &initial), "{path:?}");
+        assert!(edit.changed().is_empty());
+        assert!(edit.undo());
+        assert_eq!(edit.settings().f64("exposure"), -2.0);
+        assert!(edit.redo());
+        let loaded = grainy_engine::files::library::import_source(&path, edit.settings()).unwrap();
+        let size = |k: &str| loaded.metadata.get(k).and_then(Value::as_f64).unwrap_or_default();
+        let space = if initial.str("working_space") == "ProPhoto" { "ProPhoto RGB" } else { "sRGB" };
+        let options = grainy_engine::Options {
+            output: grainy_engine::Output::Named(space),
+            original_size: Some((size("width"), size("height"))),
+            ..Default::default()
+        };
+        let image = grainy_engine::develop(loaded.photo.source(), &edit.settings().0, &options).unwrap();
+        assert_eq!(pixels, image.mapv(|v| (v.clamp(0.0, 1.0) * 255.0) as u8), "{path:?}");
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn virtual_raw_copy_retains_import_defaults_after_source_removal() {
     let scratch = tempfile::tempdir().unwrap();
     let cat = Catalog::new(scratch.path().join("library")).unwrap();
