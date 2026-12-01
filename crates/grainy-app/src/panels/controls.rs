@@ -89,13 +89,19 @@ pub fn choice(ui: &mut Ui, id: &str, accessible: &str, names: &[String], index: 
     let compact_h = t::compact_height(ui.ctx());
     ui.scope(|ui| {
         if in_dev {
-            ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
-            ui.spacing_mut().interact_size.y = if compact_h { 21.0 } else { 23.0 };
+            let full_width = width >= 220.0;
+            ui.spacing_mut().button_padding = Vec2::new(8.0, if full_width { 4.0 } else { 2.0 });
+            ui.spacing_mut().interact_size.y = match (compact_h, full_width) {
+                (true, true) => 23.0,
+                (false, true) => 26.0,
+                (true, false) => 21.0,
+                (false, false) => 23.0,
+            };
         } else {
             ui.spacing_mut().button_padding = Vec2::new(8.0, 6.0);
             ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
         }
-        let shown_text = if in_dev {
+        let shown_text = if in_dev && width < 220.0 {
             egui::RichText::new(selected.clone()).font(t::font(12.0))
         } else {
             egui::RichText::new(selected.clone()).font(t::font(t::FONT_SIZE))

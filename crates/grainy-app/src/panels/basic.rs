@@ -158,7 +158,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
             }
         });
     });
-    ui.add_space(if compact_h { 1.0 } else { 2.0 });
+    ui.add_space(if compact_h { 2.0 } else { 3.0 });
     cx.sliders(ui, Place::WhiteBalance);
     if cx.raw_view() {
         super::calibration::raw_white_balance(ui, cx);
@@ -189,7 +189,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     let current = cx.settings().str("tone_mapping").to_owned();
     let index = modes.iter().position(|(v, _)| *v == current).unwrap_or(0);
     let names: Vec<String> = modes.iter().map(|(_, n)| tr(n)).collect();
-    ui.add_space(if compact_h { 3.0 } else { 5.0 });
+    ui.add_space(if compact_h { 4.0 } else { 6.0 });
     let chosen = ui
         .horizontal(|ui| {
             ui.set_min_height(if compact_h { 21.0 } else { 23.0 });
@@ -205,7 +205,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
             .inner
         })
         .inner;
-    ui.add_space(if compact_h { 1.0 } else { 2.0 });
+    ui.add_space(if compact_h { 2.0 } else { 3.0 });
     if let Some(chosen) = chosen {
         if modes[chosen].0 != current {
             cx.set_and_commit("tone_mapping", modes[chosen].0, "톤 매핑");

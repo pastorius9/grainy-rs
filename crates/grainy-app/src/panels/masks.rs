@@ -410,7 +410,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         let index = actions::state(cx).layer;
         Popup::menu(&more).show(|ui| mask_menu(ui, has, shown, component.is_some(), &mut action, index));
     });
-    ui.add_space(3.0);
+    ui.add_space(5.0);
 
     // 반전, 오버레이 표시 (O)
     ui.horizontal(|ui| {
@@ -485,11 +485,11 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     }
 
     if mode.drawing() {
-        ui.add_space(4.0);
+        ui.add_space(5.0);
         if Button::new(&tr("완료")).width(width).show(ui).clicked() {
             action = Some(Action::Done);
         }
-        ui.add_space(4.0);
+        ui.add_space(6.0);
     }
 
     // The selected mask's adjustments.

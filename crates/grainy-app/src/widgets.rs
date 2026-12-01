@@ -427,9 +427,9 @@ pub fn section(ui: &mut Ui, text: &str) {
     let compact_h = t::compact_height(ui.ctx());
     let (above, below) = if t::in_develop_column(ui) {
         if compact_h {
-            (4.0, 1.0)
+            (5.0, 2.0)
         } else {
-            (6.0, 2.0)
+            (8.0, 4.0)
         }
     } else {
         (10.0, 4.0)
@@ -715,7 +715,7 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     let slider_rect = track.expand2(Vec2::new(4.0, 0.0));
     let track_w = track.width().max(1.0);
     let field_left = (track.right() - VALUE_WIDTH).max(rect.left());
-    let field_rect = Rect::from_min_max(Pos2::new(field_left, rect.top()), Pos2::new(track.right() + 3.0, split_y));
+    let field_rect = Rect::from_min_max(Pos2::new(field_left, rect.top()), Pos2::new(track.right() + 4.0, split_y));
     let label_rect = Rect::from_min_max(
         Pos2::new(track.left(), rect.top()),
         Pos2::new((field_left - 2.0).max(track.left()), split_y),
@@ -778,7 +778,7 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
         basic_keys::on_row(&response, spec, value, &mut event, compact);
     }
     if response.has_focus() {
-        let focus_rect = rect.expand2(Vec2::new(7.0, 0.5));
+        let focus_rect = rect.expand2(Vec2::new(5.5, 0.5));
         let bounds = (ui.ctx().cumulative_pass_nr(), response.id, focus_rect, ui.clip_rect());
         ui.data_mut(|d| d.insert_temp(Id::unique("focused_meter_bounds"), bounds));
     }
@@ -789,7 +789,7 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     let focused = ui.memory(|m| m.has_focus(field_id));
     let hover = (response.hovered() || label_hovered) && illuminated;
     if hover || dragging {
-        ui.painter().rect_filled(rect.expand2(Vec2::new(6.0, 0.5)), CornerRadius::same(5), t::BUTTON);
+        ui.painter().rect_filled(rect.expand2(Vec2::new(5.0, 0.5)), CornerRadius::same(5), t::BUTTON);
     }
 
     // Number field (Lightroom-style: focus selects all, ↑/↓ fine-adjusts live, Shift+↑/↓ 10×, Esc reverts).
