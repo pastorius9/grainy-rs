@@ -112,12 +112,8 @@ pub(super) fn apply(doc: &mut CatalogDocument, op: FileOp) -> Result<FileReply, 
             Ok(FileReply::Count(ids.len()))
         }
         FileOp::Relink { id, path } => {
-            let old_path = doc
-                .catalog
-                .photo(id as i64)
-                .ok()
-                .flatten()
-                .and_then(|r| r["path"].as_str().map(str::to_owned));
+            let old_path =
+                doc.catalog.photo(id as i64).ok().flatten().and_then(|r| r["path"].as_str().map(str::to_owned));
             let affected_ids: Vec<i64> = old_path
                 .as_deref()
                 .and_then(|old| doc.catalog.photos().ok().map(|rows| (old, rows)))
@@ -234,11 +230,7 @@ fn apply_relinks(doc: &mut CatalogDocument, plans: &[Plan]) -> Result<FileReply,
 
 /// Drops file-bound fields (`linear_raw`, `preview_color_space`, `file_fingerprint`) from relinked rows
 /// while preserving `raw_default_applied` (which records the import) and cancels any waiting resets.
-fn scrub_relinked_metadata(
-    doc: &mut CatalogDocument,
-    ids: &[i64],
-    paths: &[PathBuf],
-) -> Result<(), String> {
+fn scrub_relinked_metadata(doc: &mut CatalogDocument, ids: &[i64], paths: &[PathBuf]) -> Result<(), String> {
     for path in paths {
         super::origin::forget_dng_path(path);
     }

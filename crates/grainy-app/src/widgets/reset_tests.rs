@@ -370,9 +370,10 @@ fn non_raw_auto_sync_slider_double_click_matches_070_scalar_list_point_and_panel
     for name in ["a.jpg", "b.jpg"] {
         let path = temp.path().join(name);
         image::RgbImage::from_pixel(16, 16, image::Rgb([100, 110, 120])).save(&path).unwrap();
-        let id = import::import_files(&catalog, std::slice::from_ref(&path), &[], &AtomicBool::new(false), &|_, _, _| {})
-            .unwrap()
-            .added[0] as u64;
+        let id =
+            import::import_files(&catalog, std::slice::from_ref(&path), &[], &AtomicBool::new(false), &|_, _, _| {})
+                .unwrap()
+                .added[0] as u64;
         ids.push(id);
     }
     let (id1, id2) = (ids[0], ids[1]);
@@ -449,7 +450,12 @@ fn non_raw_auto_sync_slider_double_click_matches_070_scalar_list_point_and_panel
                     state.changed(cx.doc.edit_mut(), "hue", value);
                     *cx.state::<PointColors>() = state;
                 }
-                cx.doc.edit_mut().finish_slider("보정 변경", event, &pt_hue_spec, crate::state::SliderPart::Point(0, "hue"));
+                cx.doc.edit_mut().finish_slider(
+                    "보정 변경",
+                    event,
+                    &pt_hue_spec,
+                    crate::state::SliderPart::Point(0, "hue"),
+                );
             },
             cx,
         );
@@ -481,7 +487,8 @@ fn non_raw_auto_sync_slider_double_click_matches_070_scalar_list_point_and_panel
             settings: open_after.clone(),
         };
         let (changes, panels) = auto_changes(&commit, &keys);
-        let expected_peer = fitted(&auto_synced(&changes, &panels, &open_after, &peer_before, &info2).unwrap(), &info2).unwrap();
+        let expected_peer =
+            fitted(&auto_synced(&changes, &panels, &open_after, &peer_before, &info2).unwrap(), &info2).unwrap();
 
         h.state_mut().flush();
         let actual_peer = h.state().doc.stored_settings_of(id2).unwrap();
@@ -511,9 +518,10 @@ fn raw_or_mixed_auto_sync_slider_double_click_blocks_out_of_group_linked_values_
     let dng1 = temp.path().join("open.dng");
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/rawload/_files/linear.dng");
     std::fs::copy(&fixture, &dng1).unwrap();
-    let dng1_id = import::import_files(&catalog, std::slice::from_ref(&dng1), &[], &AtomicBool::new(false), &|_, _, _| {})
-        .unwrap()
-        .added[0] as u64;
+    let dng1_id =
+        import::import_files(&catalog, std::slice::from_ref(&dng1), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap()
+            .added[0] as u64;
 
     // Peer photo 2: mosaic NEF (RAW).
     let nef = temp.path().join("peer.nef");
@@ -822,19 +830,17 @@ fn jpeg_open_raw_target_slider_auto_sync_and_undo_with_exact_counts() {
     // Open photo 0: JPEG (non-RAW).
     let jpg = temp.path().join("open.jpg");
     image::RgbImage::from_pixel(16, 16, image::Rgb([110, 120, 130])).save(&jpg).unwrap();
-    let jpg_id =
-        import::import_files(&catalog, std::slice::from_ref(&jpg), &[], &AtomicBool::new(false), &|_, _, _| {})
-            .unwrap()
-            .added[0] as u64;
+    let jpg_id = import::import_files(&catalog, std::slice::from_ref(&jpg), &[], &AtomicBool::new(false), &|_, _, _| {})
+        .unwrap()
+        .added[0] as u64;
 
     // Peer photo 1: linear DNG (RAW, starting exposure +0.75).
     let dng = temp.path().join("peer.dng");
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/rawload/_files/linear.dng");
     std::fs::copy(&fixture, &dng).unwrap();
-    let dng_id =
-        import::import_files(&catalog, std::slice::from_ref(&dng), &[], &AtomicBool::new(false), &|_, _, _| {})
-            .unwrap()
-            .added[0] as u64;
+    let dng_id = import::import_files(&catalog, std::slice::from_ref(&dng), &[], &AtomicBool::new(false), &|_, _, _| {})
+        .unwrap()
+        .added[0] as u64;
 
     // Peer photo 2: NEF already at starting exposure +1.5 (must NOT be counted as changed on exposure reset!).
     let nef = temp.path().join("unchanged.nef");
@@ -907,7 +913,12 @@ fn jpeg_open_raw_target_slider_auto_sync_and_undo_with_exact_counts() {
                     state.changed(cx.doc.edit_mut(), "hue", value);
                     *cx.state::<PointColors>() = state;
                 }
-                cx.doc.edit_mut().finish_slider("보정 변경", event, &pt_hue_spec, crate::state::SliderPart::Point(0, "hue"));
+                cx.doc.edit_mut().finish_slider(
+                    "보정 변경",
+                    event,
+                    &pt_hue_spec,
+                    crate::state::SliderPart::Point(0, "hue"),
+                );
             },
             cx,
         );
@@ -1069,7 +1080,8 @@ fn preset_amount_double_click_with_auto_sync_scales_peers_without_resetting() {
     h.run_steps(1);
 
     // Double-click preset amount label -> must restore 100% preset strength (+12) on both photos, NOT reset them!
-    let r = h.ctx.read_response(Id::unique(("adjustment", adjustments::PRESET_AMOUNT.key)).with("slider")).unwrap().rect;
+    let r =
+        h.ctx.read_response(Id::unique(("adjustment", adjustments::PRESET_AMOUNT.key)).with("slider")).unwrap().rect;
     double_click(&mut h, egui::pos2(r.left() + 16.0, r.top() - 6.0));
     h.state_mut().flush();
     assert!(

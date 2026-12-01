@@ -104,10 +104,10 @@ pub(crate) fn same_file_metadata(existing: &Map<String, Value>, incoming: &Map<S
         (Some(_), None) | (None, Some(_)) => return false,
         _ => {}
     }
-    match (existing.get("format").and_then(Value::as_str), incoming.get("format").and_then(Value::as_str)) {
-        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => false,
-        _ => true,
-    }
+    !matches!(
+        (existing.get("format").and_then(Value::as_str), incoming.get("format").and_then(Value::as_str)),
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b)
+    )
 }
 
 fn probe_dng_file(path: &Path) -> DngKind {
@@ -181,10 +181,8 @@ impl DngProbePool {
                             if worker_state.closed.load(Ordering::Acquire) {
                                 return;
                             }
-                            queue = worker_state
-                                .available
-                                .wait(queue)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            queue =
+                                worker_state.available.wait(queue).unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                     };
                     let Some(result) = job.slot.upgrade() else { continue };
@@ -213,9 +211,9 @@ impl DngProbePool {
 
     pub(crate) fn global() -> Arc<Self> {
         static GLOBAL: OnceLock<Arc<DngProbePool>> = OnceLock::new();
-        Arc::clone(GLOBAL.get_or_init(|| {
-            Self::spawn(POOL_THREADS, QUEUE_CAPACITY, system_clock(), Arc::new(probe_dng_file))
-        }))
+        Arc::clone(
+            GLOBAL.get_or_init(|| Self::spawn(POOL_THREADS, QUEUE_CAPACITY, system_clock(), Arc::new(probe_dng_file))),
+        )
     }
 
     #[cfg(test)]
@@ -228,7 +226,12 @@ impl DngProbePool {
         self.state.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
     }
 
-    fn enqueue(&self, path: PathBuf, fingerprint: Option<Fingerprint>, waker: Option<OriginWaker>) -> Arc<OnceLock<ProbeResult>> {
+    fn enqueue(
+        &self,
+        path: PathBuf,
+        fingerprint: Option<Fingerprint>,
+        waker: Option<OriginWaker>,
+    ) -> Arc<OnceLock<ProbeResult>> {
         let slot = Arc::new(OnceLock::new());
         let mut queue = self.state.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Prune dropped or already-resolved jobs so cancelled requests never occupy bounded queue space.

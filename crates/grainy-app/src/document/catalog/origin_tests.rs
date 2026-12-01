@@ -711,11 +711,7 @@ fn panel_lights_and_summaries_clear_on_untouched_and_reset_raw() {
 #[test]
 fn auto_sync_whole_reset_respects_copy_groups_and_real_open_changes() {
     use crate::{
-        commands::sync::SyncState,
-        context::AppContext,
-        dialogs::copy_items,
-        render::TestCard,
-        session::Session,
+        commands::sync::SyncState, context::AppContext, dialogs::copy_items, render::TestCard, session::Session,
     };
 
     let temp = tempfile::tempdir().unwrap();
@@ -784,7 +780,9 @@ fn auto_sync_whole_reset_respects_copy_groups_and_real_open_changes() {
     jpg_edited.set("crop", target_crop.clone());
     jpg_edited.set("panels_off", json!(["curve", "masks"]));
 
-    cx.doc.edit_photos(&[nef_id, dng_id, jpg_id], &[open_edited.clone(), dng_edited.clone(), jpg_edited.clone()], "Seed").unwrap();
+    cx.doc
+        .edit_photos(&[nef_id, dng_id, jpg_id], &[open_edited.clone(), dng_edited.clone(), jpg_edited.clone()], "Seed")
+        .unwrap();
     cx.doc.select(0);
     cx.doc.select_range(2, false);
     cx.flush();
@@ -833,7 +831,13 @@ fn auto_sync_whole_reset_respects_copy_groups_and_real_open_changes() {
     //    (a) default copy groups: each peer resets exposure to its OWN start (0.75 / 0.0), keeping masks/healing/crop.
     let mut open_with_ev = open_edited.clone();
     open_with_ev.set("exposure", -2.25);
-    cx.doc.edit_photos(&[nef_id, dng_id, jpg_id], &[open_with_ev.clone(), dng_edited.clone(), jpg_edited.clone()], "Seed2").unwrap();
+    cx.doc
+        .edit_photos(
+            &[nef_id, dng_id, jpg_id],
+            &[open_with_ev.clone(), dng_edited.clone(), jpg_edited.clone()],
+            "Seed2",
+        )
+        .unwrap();
     cx.doc.select(0);
     cx.doc.select_range(2, false);
     cx.flush();
@@ -848,7 +852,13 @@ fn auto_sync_whole_reset_respects_copy_groups_and_real_open_changes() {
     assert!(settings_eq(&cx.doc.stored_settings_of(jpg_id).unwrap(), &expected_jpg_ev));
 
     // 3) Include masks, healing, and crop in copy groups: now all three clear on peer DNG too.
-    cx.doc.edit_photos(&[nef_id, dng_id, jpg_id], &[open_with_ev.clone(), dng_edited.clone(), jpg_edited.clone()], "Seed3").unwrap();
+    cx.doc
+        .edit_photos(
+            &[nef_id, dng_id, jpg_id],
+            &[open_with_ev.clone(), dng_edited.clone(), jpg_edited.clone()],
+            "Seed3",
+        )
+        .unwrap();
     let all_groups: Vec<(&str, bool)> = copy_items::EDIT_GROUPS.iter().map(|(t, _)| (*t, true)).collect();
     cx.state::<SyncState>().copy_keys = copy_items::keys_of(&all_groups);
     cx.doc.select(0);
@@ -1085,10 +1095,7 @@ fn p4_repro_waiting_reset_must_show_waiting_and_final_status_and_not_poll_at_200
     cx.set_status("");
     cx.run("develop.reset");
     cx.flush();
-    assert!(
-        !cx.status().is_empty(),
-        "waiting reset was silent! expected waiting status message, got empty string"
-    );
+    assert!(!cx.status().is_empty(), "waiting reset was silent! expected waiting status message, got empty string");
 
     // Check repaint behavior while waiting: must NOT continuously request repaint every 200ms!
     let delay = run_egui_frame(&egui_ctx, || cx.flush_when_ready());
@@ -1122,7 +1129,10 @@ fn p4_repro_deleted_photo_in_deferred_reset_must_not_fail_flush_or_block_other_p
     let b_id = catalog.add(dng_b.to_str().unwrap(), Some(&edited), Some(&dng_info), false).unwrap() as u64;
     let c_id = catalog.add(nef_c.to_str().unwrap(), Some(&nef_start), Some(&nef_info), false).unwrap() as u64;
     // Older/unrendered rows may lack a `preview_state` row, so `reset_token` is `None`.
-    catalog.connection().execute("DELETE FROM preview_state WHERE photo_id IN (?, ?)", [a_id as i64, b_id as i64]).unwrap();
+    catalog
+        .connection()
+        .execute("DELETE FROM preview_state WHERE photo_id IN (?, ?)", [a_id as i64, b_id as i64])
+        .unwrap();
 
     let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
     doc.refresh_now().unwrap();
@@ -1680,11 +1690,7 @@ fn p5_repro_replaced_or_relinked_file_drops_stale_linear_raw_and_preview_color_s
         stored_a.get("preview_color_space").is_none(),
         "stale preview_color_space survived after file_fingerprint changed: {stored_a}"
     );
-    assert_eq!(
-        origin::cached_dng_linear(&dng, old_fp),
-        None,
-        "stale dng_cache entry survived file replacement"
-    );
+    assert_eq!(origin::cached_dng_linear(&dng, old_fp), None, "stale dng_cache entry survived file replacement");
 
     // Case A2: Same path now reports fresh mosaic DNG (`linear_raw: false`) -> open EditState updates from 0.75 to 1.5!
     let mut mosaic_meta = stored_a.as_object().unwrap().clone();
@@ -1692,7 +1698,11 @@ fn p5_repro_replaced_or_relinked_file_drops_stale_linear_raw_and_preview_color_s
     mosaic_meta.insert("file_fingerprint".into(), json!({"size": 888888u64, "mtime_ns": 222222222u64}));
     doc.store_metadata(id, &Value::Object(mosaic_meta)).unwrap();
     assert_eq!(doc.photo_info(id)["linear_raw"], json!(false));
-    assert_eq!(doc.edit().origin().f64("exposure"), 1.5, "open EditState must update from linear (0.75) to mosaic (1.5)");
+    assert_eq!(
+        doc.edit().origin().f64("exposure"),
+        1.5,
+        "open EditState must update from linear (0.75) to mosaic (1.5)"
+    );
 
     // Case B: Relink a linear DNG to a JPEG -> linear_raw & preview_color_space dropped, open RAW origin cleared!
     let dng2 = temp.path().join("photo2.dng");
@@ -1709,10 +1719,7 @@ fn p5_repro_replaced_or_relinked_file_drops_stale_linear_raw_and_preview_color_s
     doc.refresh_now().unwrap();
     let stored_b = doc.photo_info(id2);
     assert_eq!(stored_b["raw_default_applied"], json!(["RAW 기본 현상"]));
-    assert!(
-        stored_b.get("linear_raw").is_none(),
-        "stale linear_raw survived FileOp::Relink to JPEG: {stored_b}"
-    );
+    assert!(stored_b.get("linear_raw").is_none(), "stale linear_raw survived FileOp::Relink to JPEG: {stored_b}");
     assert!(
         stored_b.get("preview_color_space").is_none(),
         "stale preview_color_space survived FileOp::Relink to JPEG: {stored_b}"
@@ -2112,10 +2119,9 @@ fn p6_auto_sync_whole_reset_mixed_both_directions_jpeg_only_and_loose_files() {
 
     let dng = temp.path().join("photo.dng");
     std::fs::copy(linear_fixture(), &dng).unwrap();
-    let dng_id =
-        import::import_files(&catalog, std::slice::from_ref(&dng), &[], &AtomicBool::new(false), &|_, _, _| {})
-            .unwrap()
-            .added[0] as u64;
+    let dng_id = import::import_files(&catalog, std::slice::from_ref(&dng), &[], &AtomicBool::new(false), &|_, _, _| {})
+        .unwrap()
+        .added[0] as u64;
 
     let jpg1 = temp.path().join("a.jpg");
     let jpg2 = temp.path().join("b.jpg");
@@ -2220,7 +2226,8 @@ fn p6_auto_sync_whole_reset_mixed_both_directions_jpeg_only_and_loose_files() {
     };
     let (changes, panels) = auto_changes(&expected_commit, &keys);
     let info2 = cx.doc.photo_info(jpg2_id);
-    let expected_j2 = fitted(&auto_synced(&changes, &panels, &expected_commit.settings, &j2, &info2).unwrap(), &info2).unwrap();
+    let expected_j2 =
+        fitted(&auto_synced(&changes, &panels, &expected_commit.settings, &j2, &info2).unwrap(), &info2).unwrap();
 
     cx.state::<SyncState>().auto = true;
     cx.run("develop.reset");
@@ -2235,7 +2242,9 @@ fn p6_auto_sync_whole_reset_mixed_both_directions_jpeg_only_and_loose_files() {
     // D) Direct photo.reset / sync.reset_selected resets EVERY selected photo completely (including masks/crop!)
     //    and skips already-unchanged photos in the changed-photo count.
     cx.state::<SyncState>().auto = false;
-    cx.doc.edit_photos(&[jpg1_id, dng_id, jpg2_id], &[grainy_core::defaults(), dng_peer.clone(), j2.clone()], "SeedD").unwrap();
+    cx.doc
+        .edit_photos(&[jpg1_id, dng_id, jpg2_id], &[grainy_core::defaults(), dng_peer.clone(), j2.clone()], "SeedD")
+        .unwrap();
     cx.doc.select(cx.doc.index_of(jpg1_id).unwrap());
     cx.doc.toggle_selected(cx.doc.index_of(dng_id).unwrap());
     cx.doc.toggle_selected(cx.doc.index_of(jpg2_id).unwrap());
@@ -2243,7 +2252,10 @@ fn p6_auto_sync_whole_reset_mixed_both_directions_jpeg_only_and_loose_files() {
     cx.run("photo.reset");
     cx.flush();
     // jpg1 was already at defaults -> only dng and jpg2 changed -> exact count = 2!
-    assert!(settings_eq(&cx.doc.stored_settings_of(dng_id).unwrap(), &crate::state::full_reset_settings(dng_start.clone())));
+    assert!(settings_eq(
+        &cx.doc.stored_settings_of(dng_id).unwrap(),
+        &crate::state::full_reset_settings(dng_start.clone())
+    ));
     assert!(settings_eq(&cx.doc.stored_settings_of(jpg2_id).unwrap(), &grainy_core::defaults()));
     assert_eq!(
         cx.status(),
@@ -2346,12 +2358,10 @@ fn p6_apply_relinks_and_real_mosaic_dng_replacement_drop_stale_linear_raw() {
     // on disk with a real mosaic DNG updates linear_raw to false and origin exposure from 0.75 to 1.5!
     if let Ok(samples_dir) = std::env::var("GRAINY_RESET_SAMPLES") {
         let mosaic_sample = std::fs::read_dir(&samples_dir).ok().and_then(|rd| {
-            rd.filter_map(Result::ok)
-                .map(|e| e.path())
-                .find(|p| {
-                    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"))
-                        && grainy_raw::raw_defaults::dng_linear_kind(p) == Some(false)
-                })
+            rd.filter_map(Result::ok).map(|e| e.path()).find(|p| {
+                p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"))
+                    && grainy_raw::raw_defaults::dng_linear_kind(p) == Some(false)
+            })
         });
         if let Some(mosaic_src) = mosaic_sample {
             let swap_dng = temp.path().join("swap.dng");

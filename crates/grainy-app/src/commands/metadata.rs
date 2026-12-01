@@ -338,10 +338,9 @@ pub fn refresh_rows(catalog: &Catalog, cancelled: &dyn Fn() -> bool) -> Result<(
     Ok((rows.into_iter().map(|(id, _, info)| (id, info)).collect(), failures))
 }
 
-fn refresh_rows_with_paths(
-    catalog: &Catalog,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<(Vec<(i64, String, Value)>, usize), String> {
+type RefreshedRows = Vec<(i64, String, Value)>;
+
+fn refresh_rows_with_paths(catalog: &Catalog, cancelled: &dyn Fn() -> bool) -> Result<(RefreshedRows, usize), String> {
     use crate::document::catalog::origin;
     let photos = catalog.photos().map_err(|e| e.to_string())?;
     let mut results = Vec::new();
@@ -488,7 +487,7 @@ fn refresh(cx: &mut AppContext, _: &Invocation) {
             handle.progress(0, 1, tr("전체 EXIF 메타데이터 새로 읽기"));
             refresh_rows_with_paths(&catalog, &|| handle.cancelled())
         },
-        move |cx: &mut AppContext, result: Result<(Vec<(i64, String, Value)>, usize), String>| {
+        move |cx: &mut AppContext, result: Result<(RefreshedRows, usize), String>| {
             // Another library may be open by now.
             if cx.doc.library_folder().as_deref() != Some(folder.as_path()) {
                 return;

@@ -88,12 +88,8 @@ impl SliderReset {
         }
         if let (Some(before), Some(allowed)) = (before, allowed) {
             let mut next = edit.settings().clone();
-            let all_keys: Vec<String> = next
-                .0
-                .keys()
-                .chain(before.0.keys().filter(|k| !next.0.contains_key(*k)))
-                .cloned()
-                .collect();
+            let all_keys: Vec<String> =
+                next.0.keys().chain(before.0.keys().filter(|k| !next.0.contains_key(*k))).cloned().collect();
             for key in all_keys {
                 if key == "panels_off" {
                     let allowed_panels = grainy_core::panel_keys::panels_of(allowed.iter().map(String::as_str));

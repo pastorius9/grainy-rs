@@ -500,7 +500,12 @@ pub trait Document {
     }
 
     /// Auto Sync of a double-click resolves the same component on each selected peer.
-    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
+    fn reset_slider(
+        &mut self,
+        id: u64,
+        slider: crate::state::SliderReset,
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
         self.reset_slider_filtered(id, slider, None, label)
     }
 

@@ -566,9 +566,7 @@ fn after_load(cx: &mut AppContext) {
                 },
                 move |cx: &mut AppContext, result: Result<Map<String, Value>, String>| {
                     // `if version!=self.load_version: return`: same document, same id, and same file path.
-                    if cx.doc.current_id() != id
-                        || cx.doc.current().is_none_or(|photo| photo.path != expected_path)
-                    {
+                    if cx.doc.current_id() != id || cx.doc.current().is_none_or(|photo| photo.path != expected_path) {
                         return;
                     }
                     match result {

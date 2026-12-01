@@ -806,24 +806,21 @@ impl CatalogDocument {
             return;
         }
         if self.open.as_ref().is_some_and(|o| {
-            o.id == id
-                && origin::is_dng_path(&o.path)
-                && expected_path.is_none_or(|p| p == o.path.as_path())
+            o.id == id && origin::is_dng_path(&o.path) && expected_path.is_none_or(|p| p == o.path.as_path())
         }) {
             self.edit.resolve_linear_raw(linear);
         }
-        let memory_ok = self.listing.photos.iter().find(|p| p.id == id).is_some_and(|p| {
-            origin::is_dng_path(&p.path) && expected_path.is_none_or(|exp| exp == p.path.as_path())
-        });
+        let memory_ok =
+            self.listing.photos.iter().find(|p| p.id == id).is_some_and(|p| {
+                origin::is_dng_path(&p.path) && expected_path.is_none_or(|exp| exp == p.path.as_path())
+            });
         if memory_ok {
             if let Some(edit) = self.memory.get_mut(&id) {
                 edit.resolve_linear_raw(linear);
             }
         }
         if let Some(request) = self.deferred_resets.get(&id) {
-            if origin::is_dng_path(&request.path)
-                && expected_path.is_none_or(|exp| exp == request.path.as_path())
-            {
+            if origin::is_dng_path(&request.path) && expected_path.is_none_or(|exp| exp == request.path.as_path()) {
                 if let Some(pending) = &request.start.pending {
                     pending.resolve_known(linear);
                 }
@@ -879,7 +876,8 @@ impl CatalogDocument {
         if !self.read_only {
             let merged_val = Value::Object(merged.clone());
             let mut fields = Map::new();
-            fields.insert("metadata".into(), Value::String(grainy_catalog::json::dumps(&merged_val, true, false, false)));
+            fields
+                .insert("metadata".into(), Value::String(grainy_catalog::json::dumps(&merged_val, true, false, false)));
             self.catalog.update(id as i64, &fields).map_err(err)?;
         }
         if self.open.as_ref().is_some_and(|o| o.id == id && o.path == row_path) {
@@ -1096,59 +1094,57 @@ impl CatalogDocument {
             };
             let mut base = request.start.settings;
             base.set("exposure", ev);
-            let applied: Result<bool, String> = (|| {
-                match request.target {
-                    DeferredTarget::Whole => {
-                        if self.current_id() == id {
-                            self.edit.set_origin(base.clone());
-                            self.edit.pending_exposure = None;
-                            Ok(self.edit.reset_to(base, &request.label))
+            let applied: Result<bool, String> = (|| match request.target {
+                DeferredTarget::Whole => {
+                    if self.current_id() == id {
+                        self.edit.set_origin(base.clone());
+                        self.edit.pending_exposure = None;
+                        Ok(self.edit.reset_to(base, &request.label))
+                    } else {
+                        self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)
+                    }
+                }
+                DeferredTarget::Partial { keys, panels } => {
+                    let base_full = crate::state::full_reset_settings(base.clone());
+                    if self.current_id() == id {
+                        self.edit.set_origin(base);
+                        self.edit.pending_exposure = None;
+                        let next = super::apply_reset_keys(self.edit.settings(), &base_full, &keys, &panels);
+                        if !crate::state::settings_eq(self.edit.settings(), &next) {
+                            self.edit.replace(next, &request.label);
+                            Ok(true)
                         } else {
-                            self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)
+                            Ok(false)
+                        }
+                    } else {
+                        let own = self.stored_settings(id)?;
+                        let next = super::apply_reset_keys(&own, &base_full, &keys, &panels);
+                        if !crate::state::settings_eq(&own, &next) {
+                            self.edit_photo(id, &next, &request.label)
+                        } else {
+                            Ok(false)
                         }
                     }
-                    DeferredTarget::Partial { keys, panels } => {
-                        let base_full = crate::state::full_reset_settings(base.clone());
-                        if self.current_id() == id {
-                            self.edit.set_origin(base);
-                            self.edit.pending_exposure = None;
-                            let next = super::apply_reset_keys(self.edit.settings(), &base_full, &keys, &panels);
-                            if !crate::state::settings_eq(self.edit.settings(), &next) {
-                                self.edit.replace(next, &request.label);
-                                Ok(true)
-                            } else {
-                                Ok(false)
-                            }
+                }
+                DeferredTarget::Slider { slider, allowed } => {
+                    if self.current_id() == id {
+                        self.edit.set_origin(base);
+                        self.edit.pending_exposure = None;
+                        slider.apply_allowed(&mut self.edit, allowed.as_ref());
+                        if self.edit.commit(&request.label) {
+                            self.edit.mark_last_commit_slider(slider);
+                            Ok(true)
                         } else {
-                            let own = self.stored_settings(id)?;
-                            let next = super::apply_reset_keys(&own, &base_full, &keys, &panels);
-                            if !crate::state::settings_eq(&own, &next) {
-                                self.edit_photo(id, &next, &request.label)
-                            } else {
-                                Ok(false)
-                            }
+                            Ok(false)
                         }
-                    }
-                    DeferredTarget::Slider { slider, allowed } => {
-                        if self.current_id() == id {
-                            self.edit.set_origin(base);
-                            self.edit.pending_exposure = None;
-                            slider.apply_allowed(&mut self.edit, allowed.as_ref());
-                            if self.edit.commit(&request.label) {
-                                self.edit.mark_last_commit_slider(slider);
-                                Ok(true)
-                            } else {
-                                Ok(false)
-                            }
+                    } else {
+                        let mut edit = EditState::new(self.stored_settings(id)?);
+                        edit.set_origin(base);
+                        slider.apply_allowed(&mut edit, allowed.as_ref());
+                        if edit.dirty() {
+                            self.edit_photo(id, edit.settings(), &request.label)
                         } else {
-                            let mut edit = EditState::new(self.stored_settings(id)?);
-                            edit.set_origin(base);
-                            slider.apply_allowed(&mut edit, allowed.as_ref());
-                            if edit.dirty() {
-                                self.edit_photo(id, edit.settings(), &request.label)
-                            } else {
-                                Ok(false)
-                            }
+                            Ok(false)
                         }
                     }
                 }
@@ -1715,7 +1711,8 @@ impl Document for CatalogDocument {
                         self.edit.poll_exposure();
                     }
                 } else {
-                    let immediate_keys: Vec<String> = keys.iter().filter(|k| k.as_str() != "exposure").cloned().collect();
+                    let immediate_keys: Vec<String> =
+                        keys.iter().filter(|k| k.as_str() != "exposure").cloned().collect();
                     let mut immediate_panels =
                         grainy_core::panel_keys::panels_of(immediate_keys.iter().map(String::as_str));
                     for &panel in panels {
