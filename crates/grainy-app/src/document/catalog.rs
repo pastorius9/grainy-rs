@@ -795,10 +795,131 @@ impl CatalogDocument {
         Ok(())
     }
 
-    fn cancel_deferred(&mut self, id: u64) {
+    pub(super) fn cancel_deferred(&mut self, id: u64) {
         if let Some(request) = self.deferred_resets.remove(&id) {
             self.finish_batch_entry(request.batch_id, id, BatchOutcome::Cancelled);
         }
+    }
+
+    fn set_linear_raw_impl(&mut self, id: u64, expected_path: Option<&Path>, linear: bool) {
+        if expected_path.is_some_and(|p| !origin::is_dng_path(p)) {
+            return;
+        }
+        if self.open.as_ref().is_some_and(|o| {
+            o.id == id
+                && origin::is_dng_path(&o.path)
+                && expected_path.is_none_or(|p| p == o.path.as_path())
+        }) {
+            self.edit.resolve_linear_raw(linear);
+        }
+        let memory_ok = self.listing.photos.iter().find(|p| p.id == id).is_some_and(|p| {
+            origin::is_dng_path(&p.path) && expected_path.is_none_or(|exp| exp == p.path.as_path())
+        });
+        if memory_ok {
+            if let Some(edit) = self.memory.get_mut(&id) {
+                edit.resolve_linear_raw(linear);
+            }
+        }
+        if let Some(request) = self.deferred_resets.get(&id) {
+            if origin::is_dng_path(&request.path)
+                && expected_path.is_none_or(|exp| exp == request.path.as_path())
+            {
+                if let Some(pending) = &request.start.pending {
+                    pending.resolve_known(linear);
+                }
+            }
+        }
+    }
+
+    fn store_metadata_impl(&mut self, id: u64, expected_path: Option<&Path>, metadata: &Value) -> Result<(), String> {
+        let Some(row) = self.catalog.photo(id as i64).map_err(err)? else {
+            return Ok(());
+        };
+        let row_path = PathBuf::from(row["path"].as_str().unwrap_or_default());
+        if expected_path.is_some_and(|p| p != row_path.as_path()) {
+            return Ok(());
+        }
+        let is_dng = origin::is_dng_path(&row_path);
+        let is_raw = crate::commands::raw::is_raw_path(&row_path);
+        let mut merged = match metadata {
+            Value::Object(map) => map.clone(),
+            _ => Map::new(),
+        };
+        if !is_dng {
+            merged.remove("linear_raw");
+        }
+        let existing = row["info"].as_object();
+        let same_file = existing.is_some_and(|old| origin::same_file_metadata(old, &merged));
+        if let Some(old) = existing {
+            if !merged.contains_key("raw_default_applied") {
+                if let Some(value) = old.get("raw_default_applied") {
+                    merged.insert("raw_default_applied".into(), value.clone());
+                }
+            }
+            if same_file && is_dng && !merged.contains_key("linear_raw") {
+                if let Some(value) = old.get("linear_raw") {
+                    merged.insert("linear_raw".into(), value.clone());
+                }
+            }
+            if same_file && is_raw && !merged.contains_key("preview_color_space") {
+                if let Some(value) = old.get("preview_color_space") {
+                    merged.insert("preview_color_space".into(), value.clone());
+                }
+            }
+        }
+        if !same_file {
+            origin::forget_dng_path(&row_path);
+            self.cancel_deferred(id);
+        }
+        if is_dng {
+            if let Some(linear) = merged.get("linear_raw").and_then(Value::as_bool) {
+                origin::remember_dng_linear(&row_path, origin::fingerprint_of_map(&merged), linear);
+            }
+        }
+        if !self.read_only {
+            let merged_val = Value::Object(merged.clone());
+            let mut fields = Map::new();
+            fields.insert("metadata".into(), Value::String(grainy_catalog::json::dumps(&merged_val, true, false, false)));
+            self.catalog.update(id as i64, &fields).map_err(err)?;
+        }
+        if self.open.as_ref().is_some_and(|o| o.id == id && o.path == row_path) {
+            if !self.read_only {
+                if let Ok(Some(updated)) = self.catalog.photo(id as i64) {
+                    match self.read_origin(&updated) {
+                        Ok(Some(base)) => {
+                            let same_origin = self
+                                .edit
+                                .raw_origin()
+                                .is_some_and(|cur| crate::state::settings_eq(cur, &base.settings));
+                            let same_pending = self.edit.pending_exposure.is_some() == base.pending.is_some();
+                            if !same_file || !same_origin || !same_pending {
+                                self.edit.set_origin(base.settings);
+                                self.edit.pending_exposure = base.pending;
+                                self.edit.poll_exposure();
+                            }
+                        }
+                        Ok(None) => self.edit.clear_origin(),
+                        Err(_) => {}
+                    }
+                }
+            } else if !is_raw {
+                self.edit.clear_origin();
+            } else if is_dng {
+                if let Some(linear) = merged.get("linear_raw").and_then(Value::as_bool) {
+                    self.edit.resolve_linear_raw(linear);
+                }
+            }
+        }
+        if let Some(mem) = self.memory.get_mut(&id) {
+            if !is_raw {
+                mem.clear_origin();
+            } else if is_dng {
+                if let Some(linear) = merged.get("linear_raw").and_then(Value::as_bool) {
+                    mem.resolve_linear_raw(linear);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn cancel_all_deferred(&mut self) {
@@ -1413,15 +1534,24 @@ impl Document for CatalogDocument {
     }
 
     fn set_linear_raw(&mut self, id: u64, linear: bool) {
-        if self.open.as_ref().is_some_and(|o| o.id == id) {
-            self.edit.resolve_linear_raw(linear);
-        }
-        if let Some(edit) = self.memory.get_mut(&id) {
-            edit.resolve_linear_raw(linear);
-        }
-        if let Some(request) = self.deferred_resets.get(&id) {
-            if let Some(pending) = &request.start.pending {
-                pending.resolve_known(linear);
+        self.set_linear_raw_impl(id, None, linear);
+    }
+
+    fn set_linear_raw_for_path(&mut self, id: u64, expected_path: &Path, linear: bool) {
+        self.set_linear_raw_impl(id, Some(expected_path), linear);
+    }
+
+    fn reload_open_origin(&mut self) {
+        let Some(id) = self.open.as_ref().map(|o| o.id) else { return };
+        if let Ok(Some(row)) = self.catalog.photo(id as i64) {
+            match self.read_origin(&row) {
+                Ok(Some(base)) => {
+                    self.edit.set_origin(base.settings);
+                    self.edit.pending_exposure = base.pending;
+                    self.edit.poll_exposure();
+                }
+                Ok(None) => self.edit.clear_origin(),
+                Err(_) => {}
             }
         }
     }
@@ -2006,46 +2136,11 @@ impl Document for CatalogDocument {
     }
 
     fn store_metadata(&mut self, id: u64, metadata: &Value) -> Result<(), String> {
-        if let Some(linear) = metadata.get("linear_raw").and_then(Value::as_bool) {
-            self.set_linear_raw(id, linear);
-        }
-        if self.read_only {
-            return Ok(());
-        }
-        let mut merged = match metadata {
-            Value::Object(map) => map.clone(),
-            _ => Map::new(),
-        };
-        if let Ok(Some(row)) = self.catalog.photo(id as i64) {
-            if let Some(existing) = row["info"].as_object() {
-                for key in ["raw_default_applied", "preview_color_space", "linear_raw"] {
-                    if !merged.contains_key(key) {
-                        if let Some(value) = existing.get(key) {
-                            merged.insert(key.to_owned(), value.clone());
-                        }
-                    }
-                }
-            }
-        }
-        let merged = Value::Object(merged);
-        let mut fields = Map::new();
-        fields.insert("metadata".into(), Value::String(grainy_catalog::json::dumps(&merged, true, false, false)));
-        self.catalog.update(id as i64, &fields).map_err(err)?;
-        if self.open.as_ref().is_some_and(|o| o.id == id) {
-            if let Ok(Some(row)) = self.catalog.photo(id as i64) {
-                if let Ok(Some(base)) = self.read_origin(&row) {
-                    let same_origin =
-                        self.edit.raw_origin().is_some_and(|cur| crate::state::settings_eq(cur, &base.settings));
-                    let same_pending = self.edit.pending_exposure.is_some() == base.pending.is_some();
-                    if !same_origin || !same_pending {
-                        self.edit.set_origin(base.settings);
-                        self.edit.pending_exposure = base.pending;
-                        self.edit.poll_exposure();
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.store_metadata_impl(id, None, metadata)
+    }
+
+    fn store_metadata_for_path(&mut self, id: u64, expected_path: &Path, metadata: &Value) -> Result<(), String> {
+        self.store_metadata_impl(id, Some(expected_path), metadata)
     }
 
     fn metadata_catalog(&self) -> Option<&Catalog> {

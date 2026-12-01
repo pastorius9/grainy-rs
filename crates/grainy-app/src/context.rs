@@ -138,6 +138,7 @@ pub struct AppContext {
     pub(crate) waker: Option<Waker>,
     wanted: Option<Wanted>,
     base_wanted: Option<Wanted>,
+    request_path: Option<PathBuf>,
     requests: u64,
     /// Oldest in-flight request from the same fitted GPU drag. A viewport, display or
     /// document change starts a new range even if its edit version happens to match.
@@ -265,6 +266,7 @@ impl AppContext {
             waker: Some(waker),
             wanted: None,
             base_wanted: None,
+            request_path: None,
             requests: 0,
             drag_start: 0,
             document_generation: 0,
@@ -694,7 +696,11 @@ impl AppContext {
         crate::commands::auto_source::clear(self);
         self.state::<crate::tools::point_color::PointColors>().overlay = Default::default();
         self.state::<crate::masks::MaskState>().overlay = Default::default();
+        self.wanted = None;
         self.base_wanted = None;
+        self.request_path = None;
+        self.requests += 1;
+        self.answered = self.requests;
         self.texture = None;
         self.free_gpu_textures();
         self.clip_texture = None;
@@ -1052,7 +1058,9 @@ impl AppContext {
                     }
                     self.doc.set_original(frame.photo, frame.original);
                     if let Some(linear) = frame.linear_raw {
-                        self.doc.set_linear_raw(frame.photo, linear);
+                        if let Some(path) = self.request_path.clone() {
+                            self.doc.set_linear_raw_for_path(frame.photo, &path, linear);
+                        }
                     }
                     if !preserve_status && !crate::commands::edit::reading_batch_notice(self) {
                         self.status = if self.before {
@@ -1241,6 +1249,7 @@ impl AppContext {
             self.settings().clone()
         };
         self.wanted = Some(wanted);
+        self.request_path = Some(path.clone());
         self.requests += 1;
         if !pipeline {
             self.drag_start = self.requests;

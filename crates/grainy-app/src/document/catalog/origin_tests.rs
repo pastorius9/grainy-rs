@@ -1635,3 +1635,279 @@ fn p4_auto_sync_waiting_counts_exact_and_deduplicates_changed_and_waiting() {
         "Auto Sync · 2장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 각 사진의 보정 기록에서 복원하세요."
     );
 }
+
+#[test]
+fn p5_repro_replaced_or_relinked_file_drops_stale_linear_raw_and_preview_color_space() {
+    use crate::document::catalog::files::FileOp;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dng = temp.path().join("photo.dng");
+    std::fs::copy(linear_fixture(), &dng).unwrap();
+    let jpg = temp.path().join("replacement.jpg");
+    image::RgbImage::from_pixel(16, 16, image::Rgb([120, 140, 160])).save(&jpg).unwrap();
+    let nef = temp.path().join("replacement.nef");
+    std::fs::write(&nef, b"fake nef header").unwrap();
+
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let id = import::import_files(&catalog, std::slice::from_ref(&dng), &[], &AtomicBool::new(false), &|_, _, _| {})
+        .unwrap()
+        .added[0] as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    assert_eq!(doc.photo_info(id)["linear_raw"], json!(true));
+    assert!(doc.photo_info(id).get("preview_color_space").is_some());
+    let old_fp = origin::fingerprint_of(&doc.photo_info(id));
+    origin::remember_dng_linear(&dng, old_fp, true);
+    assert_eq!(origin::cached_dng_linear(&dng, old_fp), Some(true));
+
+    // Case A: File replaced on disk (different file_fingerprint, no linear_raw in new metadata).
+    let mut replaced_meta = doc.photo_info(id).as_object().unwrap().clone();
+    replaced_meta.remove("linear_raw");
+    replaced_meta.remove("preview_color_space");
+    replaced_meta.remove("raw_default_applied");
+    replaced_meta.insert("file_fingerprint".into(), json!({"size": 999999u64, "mtime_ns": 123456789u64}));
+    doc.store_metadata(id, &Value::Object(replaced_meta)).unwrap();
+
+    let stored_a = doc.photo_info(id);
+    assert_eq!(stored_a["raw_default_applied"], json!(["RAW 기본 현상"]), "raw_default_applied describes import");
+    assert!(
+        stored_a.get("linear_raw").is_none(),
+        "stale linear_raw survived after file_fingerprint changed: {stored_a}"
+    );
+    assert!(
+        stored_a.get("preview_color_space").is_none(),
+        "stale preview_color_space survived after file_fingerprint changed: {stored_a}"
+    );
+    assert_eq!(
+        origin::cached_dng_linear(&dng, old_fp),
+        None,
+        "stale dng_cache entry survived file replacement"
+    );
+
+    // Case A2: Same path now reports fresh mosaic DNG (`linear_raw: false`) -> open EditState updates from 0.75 to 1.5!
+    let mut mosaic_meta = stored_a.as_object().unwrap().clone();
+    mosaic_meta.insert("linear_raw".into(), json!(false));
+    mosaic_meta.insert("file_fingerprint".into(), json!({"size": 888888u64, "mtime_ns": 222222222u64}));
+    doc.store_metadata(id, &Value::Object(mosaic_meta)).unwrap();
+    assert_eq!(doc.photo_info(id)["linear_raw"], json!(false));
+    assert_eq!(doc.edit().origin().f64("exposure"), 1.5, "open EditState must update from linear (0.75) to mosaic (1.5)");
+
+    // Case B: Relink a linear DNG to a JPEG -> linear_raw & preview_color_space dropped, open RAW origin cleared!
+    let dng2 = temp.path().join("photo2.dng");
+    std::fs::copy(linear_fixture(), &dng2).unwrap();
+    let id2 =
+        import::import_files(doc.catalog(), std::slice::from_ref(&dng2), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap()
+            .added[0] as u64;
+    doc.refresh_now().unwrap();
+    doc.select(doc.index_of(id2).unwrap());
+    assert!(doc.edit().raw_origin().is_some());
+
+    doc.file_op(FileOp::Relink { id: id2, path: jpg.to_string_lossy().into_owned() }).unwrap();
+    doc.refresh_now().unwrap();
+    let stored_b = doc.photo_info(id2);
+    assert_eq!(stored_b["raw_default_applied"], json!(["RAW 기본 현상"]));
+    assert!(
+        stored_b.get("linear_raw").is_none(),
+        "stale linear_raw survived FileOp::Relink to JPEG: {stored_b}"
+    );
+    assert!(
+        stored_b.get("preview_color_space").is_none(),
+        "stale preview_color_space survived FileOp::Relink to JPEG: {stored_b}"
+    );
+    assert!(doc.edit().raw_origin().is_none(), "stale RAW origin survived relink to JPEG");
+
+    // Case B2: Relink a linear DNG to a NEF -> linear_raw dropped, NEF uses mosaic 1.5 EV (NOT linear 0.75 EV)!
+    let dng2b = temp.path().join("photo2b.dng");
+    std::fs::copy(linear_fixture(), &dng2b).unwrap();
+    let id2b =
+        import::import_files(doc.catalog(), std::slice::from_ref(&dng2b), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap()
+            .added[0] as u64;
+    doc.refresh_now().unwrap();
+    doc.select(doc.index_of(id2b).unwrap());
+    assert_eq!(doc.edit().origin().f64("exposure"), 0.75);
+    doc.file_op(FileOp::Relink { id: id2b, path: nef.to_string_lossy().into_owned() }).unwrap();
+    doc.refresh_now().unwrap();
+    assert!(doc.photo_info(id2b).get("linear_raw").is_none());
+    assert_eq!(doc.edit().origin().f64("exposure"), 1.5, "relinked NEF must not inherit linear DNG 0.75 EV");
+
+    // Case C: commands::metadata::refresh_rows after linear DNG relinked to JPEG drops linear_raw & preview_color_space!
+    let dng3 = temp.path().join("photo3.dng");
+    std::fs::copy(linear_fixture(), &dng3).unwrap();
+    let id3 =
+        import::import_files(doc.catalog(), std::slice::from_ref(&dng3), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap()
+            .added[0] as u64;
+    grainy_library::library::relink(doc.catalog(), id3 as i64, jpg.to_str().unwrap()).unwrap();
+    let (rows, _failures) = crate::commands::metadata::refresh_rows(doc.catalog(), &|| false).unwrap();
+    let (_, refreshed_meta) = rows.iter().find(|(rid, _)| *rid == id3 as i64).expect("refreshed row");
+    assert_eq!(refreshed_meta["raw_default_applied"], json!(["RAW 기본 현상"]));
+    assert!(
+        refreshed_meta.get("linear_raw").is_none(),
+        "refresh_rows kept stale linear_raw after relink to JPEG: {refreshed_meta}"
+    );
+    assert!(
+        refreshed_meta.get("preview_color_space").is_none(),
+        "refresh_rows kept stale preview_color_space after relink to JPEG: {refreshed_meta}"
+    );
+}
+
+#[test]
+fn p5_repro_late_frame_after_relink_must_not_write_stale_linear_raw() {
+    use crate::context::AppContext;
+    use crate::document::catalog::files::FileOp;
+    use crate::render::{Frame, Preview, PreviewJob, Renderer, Reply, Resolution, ThumbnailJob, Waker};
+    use std::sync::Mutex;
+
+    struct ScriptedRenderer {
+        replies: Arc<Mutex<Vec<Reply>>>,
+    }
+    impl Renderer for ScriptedRenderer {
+        fn set_waker(&mut self, _waker: Waker) {}
+        fn preview(&mut self, _job: PreviewJob) {}
+        fn thumbnail(&mut self, _job: ThumbnailJob) {}
+        fn poll(&mut self) -> Vec<Reply> {
+            std::mem::take(&mut *self.replies.lock().unwrap())
+        }
+        fn idle(&self) -> bool {
+            self.replies.lock().unwrap().is_empty()
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dng1 = temp.path().join("old-linear.dng");
+    let dng2 = temp.path().join("new-mosaic.dng");
+    std::fs::copy(linear_fixture(), &dng1).unwrap();
+    std::fs::copy(linear_fixture(), &dng2).unwrap();
+
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let id = catalog.add(dng1.to_str().unwrap(), None, Some(&info), false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let replies = Arc::new(Mutex::new(Vec::new()));
+    let renderer = ScriptedRenderer { replies: Arc::clone(&replies) };
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(renderer), Box::new(doc));
+
+    // Request preview #1 for old-linear.dng.
+    cx.request_preview();
+    let old_req_id = 1u64;
+
+    // Relink id to new-mosaic.dng (same photo id = 1, different path!) and reload.
+    cx.doc.file_op(FileOp::Relink { id, path: dng2.to_string_lossy().into_owned() }).unwrap();
+    cx.photo_changed();
+    cx.doc.refresh().unwrap();
+
+    // Put a controlled pending exposure on the reopened relinked photo (simulating unknown new DNG).
+    let slot = Arc::new(std::sync::OnceLock::new());
+    cx.doc.edit_mut().pending_exposure = Some(origin::DngExposure::with_slot(dng2.clone(), slot, 0.75, 1.5));
+
+    // Late Reply::Frame from old-linear.dng arrives with old_req_id and linear_raw = Some(true)!
+    replies.lock().unwrap().push(Reply::Frame(Arc::new(Frame {
+        id: old_req_id,
+        photo: id,
+        resolution: Resolution::Fit,
+        preview: Preview { width: 4, height: 4, rgba: vec![0; 4 * 4 * 4] },
+        bins: [[0; 128]; 3],
+        channels: ([false; 3], [false; 3]),
+        clipping: vec![0; 16],
+        scale: 1.0,
+        original: (4, 4),
+        millis: 1.0,
+        hits: 0,
+        misses: 0,
+        hdr: None,
+        native_hdr: None,
+        gpu: None,
+        tile_uv: None,
+        full_size: (4, 4),
+        linear_raw: Some(true),
+    })));
+    cx.poll_picture(false);
+    assert!(
+        cx.doc.edit().pending_exposure.as_ref().is_some_and(origin::DngExposure::is_pending),
+        "late Reply::Frame from before relink resolved linear_raw on the relinked photo!"
+    );
+
+    // Late store_metadata_for_path / set_linear_raw_for_path for old_path (after relink or reused ID) MUST be ignored!
+    let stale_meta = json!({"format":"DNG","linear_raw":true,"preview_color_space":"ProPhoto RGB"});
+    cx.doc.store_metadata_for_path(id, &dng1, &stale_meta).unwrap();
+    assert!(cx.doc.photo_info(id).get("linear_raw").is_none());
+    cx.doc.set_linear_raw_for_path(id, &dng1, true);
+    assert!(cx.doc.edit().pending_exposure.as_ref().is_some_and(origin::DngExposure::is_pending));
+}
+
+#[test]
+fn p5_late_metadata_after_id_reuse_or_library_switch_never_corrupts_other_photo() {
+    use crate::{context::AppContext, render::TestCard};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dng1 = temp.path().join("first-linear.dng");
+    let dng2 = temp.path().join("reused-mosaic.dng");
+    std::fs::copy(linear_fixture(), &dng1).unwrap();
+    std::fs::copy(linear_fixture(), &dng2).unwrap();
+
+    let catalog = Catalog::new(temp.path().join("lib1")).unwrap();
+    let info_linear = json!({"format":"DNG","linear_raw":true,"raw_default_applied":["RAW 기본 현상"]});
+    let id1 = catalog.add(dng1.to_str().unwrap(), None, Some(&info_linear), false).unwrap() as u64;
+    // Delete photo 1 and add a brand-new photo reusing SQLite rowid 1 with a different path and no linear_raw.
+    catalog.remove_photos(&[id1 as i64]).unwrap();
+    let info_unknown = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let id_reused = catalog.add(dng2.to_str().unwrap(), None, Some(&info_unknown), false).unwrap() as u64;
+    assert_eq!(id_reused, id1, "SQLite reuses rowid when table becomes empty");
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let slot = Arc::new(std::sync::OnceLock::new());
+    doc.edit_mut().pending_exposure = Some(origin::DngExposure::with_slot(dng2.clone(), slot, 0.75, 1.5));
+
+    // Late metadata & linear_raw arriving for old dng1 with the reused ID must be rejected.
+    doc.store_metadata_for_path(id_reused, &dng1, &info_linear).unwrap();
+    doc.set_linear_raw_for_path(id_reused, &dng1, true);
+    assert!(doc.photo_info(id_reused).get("linear_raw").is_none());
+    assert!(doc.edit().pending_exposure.as_ref().is_some_and(origin::DngExposure::is_pending));
+
+    // Also verify library switch discards any in-flight document metadata job for the old library!
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let expected_path = dng2.clone();
+    cx.spawn_document_job(
+        "metadata",
+        "",
+        move |_| {
+            let _ = rx.recv();
+            Ok(json!({"format":"DNG","linear_raw":true}))
+        },
+        move |cx, res| {
+            if let Ok(val) = res {
+                let _ = cx.doc.store_metadata_for_path(id_reused, &expected_path, &val);
+            }
+        },
+    );
+    // Switch to library 2 that ALSO has a photo with id = 1 at the exact same path!
+    let cat2 = Catalog::new(temp.path().join("lib2")).unwrap();
+    let id_lib2 = cat2.add(dng2.to_str().unwrap(), None, Some(&info_unknown), false).unwrap() as u64;
+    assert_eq!(id_lib2, id_reused);
+    let mut doc2 = CatalogDocument::with_catalog(cat2).unwrap();
+    doc2.refresh_now().unwrap();
+    assert!(cx.set_document(Box::new(doc2)));
+
+    // Unblock old library 1's metadata job and drain jobs -> MUST NOT write into library 2!
+    tx.send(()).unwrap();
+    while !cx.jobs.jobs_idle() {
+        for done in cx.jobs.poll() {
+            done(&mut cx);
+        }
+        std::thread::yield_now();
+    }
+    for done in cx.jobs.poll() {
+        done(&mut cx);
+    }
+    assert!(
+        cx.doc.photo_info(id_lib2).get("linear_raw").is_none(),
+        "late metadata job from library 1 corrupted library 2!"
+    );
+}

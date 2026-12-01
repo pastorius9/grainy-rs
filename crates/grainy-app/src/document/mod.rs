@@ -417,6 +417,14 @@ pub trait Document {
     /// Records whether a decoded original DNG is linear so a pending RAW starting point resolves immediately.
     fn set_linear_raw(&mut self, _id: u64, _linear: bool) {}
 
+    /// Same as [`Document::set_linear_raw`], ignored if photo `id` no longer points to `expected_path`.
+    fn set_linear_raw_for_path(&mut self, id: u64, _expected_path: &Path, linear: bool) {
+        self.set_linear_raw(id, linear);
+    }
+
+    /// Reloads the open photo's calculated RAW origin after bulk metadata updates.
+    fn reload_open_origin(&mut self) {}
+
     /// Takes the last plain status notice from a background RAW-default check (for example, a missing DNG).
     fn take_notice(&mut self) -> Option<String> {
         None
@@ -690,6 +698,11 @@ pub trait Document {
     /// photo was loaded replaces the stored one.
     fn store_metadata(&mut self, _id: u64, _metadata: &Value) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Same as [`Document::store_metadata`], ignored if photo `id` no longer points to `expected_path`.
+    fn store_metadata_for_path(&mut self, id: u64, _expected_path: &Path, metadata: &Value) -> Result<(), String> {
+        self.store_metadata(id, metadata)
     }
 
     /// The catalogue behind the list, for the metadata panel and commands (work package 6): `None` for a session.

@@ -435,6 +435,14 @@ impl EditState {
         self.invalidate();
     }
 
+    pub(crate) fn clear_origin(&mut self) {
+        if self.origin.is_some() || self.pending_exposure.is_some() {
+            self.origin = None;
+            self.pending_exposure = None;
+            self.invalidate();
+        }
+    }
+
     pub(crate) fn poll_exposure(&mut self) {
         if let Some(value) = self.pending_exposure.as_ref().and_then(|p| p.exposure()) {
             self.pending_exposure = None;

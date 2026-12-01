@@ -85,10 +85,29 @@ pub(crate) fn cached_dng_linear(path: &Path, fingerprint: Option<Fingerprint>) -
 }
 
 /// Drops any cached linear/mosaic entries recorded for `path` (e.g. after file replacement or relink).
-#[allow(dead_code)]
 pub(crate) fn forget_dng_path(path: &Path) {
     let mut cache = dng_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.retain(|(p, _), _| p != path);
+}
+
+pub(crate) fn is_dng_path(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"))
+}
+
+/// Whether `incoming` metadata describes the exact same underlying file as `existing` metadata.
+/// A changed `file_fingerprint` (size or mtime) or changed file `format` means the file was replaced or relinked.
+pub(crate) fn same_file_metadata(existing: &Map<String, Value>, incoming: &Map<String, Value>) -> bool {
+    let old_fp = fingerprint_of_map(existing);
+    let new_fp = fingerprint_of_map(incoming);
+    match (old_fp, new_fp) {
+        (Some(a), Some(b)) if a != b => return false,
+        (Some(_), None) | (None, Some(_)) => return false,
+        _ => {}
+    }
+    match (existing.get("format").and_then(Value::as_str), incoming.get("format").and_then(Value::as_str)) {
+        (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => false,
+        _ => true,
+    }
 }
 
 fn probe_dng_file(path: &Path) -> DngKind {

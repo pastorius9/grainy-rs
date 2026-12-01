@@ -112,7 +112,28 @@ pub(super) fn apply(doc: &mut CatalogDocument, op: FileOp) -> Result<FileReply, 
             Ok(FileReply::Count(ids.len()))
         }
         FileOp::Relink { id, path } => {
+            let old_path = doc
+                .catalog
+                .photo(id as i64)
+                .ok()
+                .flatten()
+                .and_then(|r| r["path"].as_str().map(str::to_owned));
+            let affected_ids: Vec<i64> = old_path
+                .as_deref()
+                .and_then(|old| doc.catalog.photos().ok().map(|rows| (old, rows)))
+                .map(|(old, rows)| {
+                    rows.into_iter()
+                        .filter(|r| r["path"].as_str().is_some_and(|p| p.eq_ignore_ascii_case(old)))
+                        .filter_map(|r| r["id"].as_i64())
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![id as i64]);
             grainy_library::library::relink(&doc.catalog, id as i64, &path).map_err(err)?;
+            let mut forget_paths = vec![PathBuf::from(&path)];
+            if let Some(old) = old_path {
+                forget_paths.push(PathBuf::from(old));
+            }
+            scrub_relinked_metadata(doc, &affected_ids, &forget_paths)?;
             reload_current(doc);
             Ok(FileReply::Done)
         }
@@ -196,11 +217,48 @@ fn apply_relinks(doc: &mut CatalogDocument, plans: &[Plan]) -> Result<FileReply,
         doc.restore = Some(id);
     }
     let count = result?;
+    let affected_i64: Vec<i64> = affected.iter().map(|id| *id as i64).collect();
+    let mut forget_paths = Vec::new();
+    for plan in plans {
+        for (new_path, _) in &plan.updates {
+            forget_paths.push(PathBuf::from(new_path));
+        }
+    }
+    scrub_relinked_metadata(doc, &affected_i64, &forget_paths)?;
     for id in affected {
         doc.bump(id);
     }
     doc.request_refresh(false);
     Ok(FileReply::Count(count))
+}
+
+/// Drops file-bound fields (`linear_raw`, `preview_color_space`, `file_fingerprint`) from relinked rows
+/// while preserving `raw_default_applied` (which records the import) and cancels any waiting resets.
+fn scrub_relinked_metadata(
+    doc: &mut CatalogDocument,
+    ids: &[i64],
+    paths: &[PathBuf],
+) -> Result<(), String> {
+    for path in paths {
+        super::origin::forget_dng_path(path);
+    }
+    for &id in ids {
+        doc.cancel_deferred(id as u64);
+        let Some(row) = doc.catalog.photo(id).map_err(err)? else { continue };
+        let Some(mut map) = row["info"].as_object().cloned() else { continue };
+        let removed_linear = map.remove("linear_raw").is_some();
+        let removed_space = map.remove("preview_color_space").is_some();
+        let removed_fp = map.remove("file_fingerprint").is_some();
+        if removed_linear || removed_space || removed_fp {
+            let mut fields = serde_json::Map::new();
+            fields.insert(
+                "metadata".into(),
+                Value::String(grainy_catalog::json::dumps(&Value::Object(map), true, false, false)),
+            );
+            doc.catalog.update(id, &fields).map_err(err)?;
+        }
+    }
+    Ok(())
 }
 
 /// The paths of the photos `ids` (as the catalogue stores them), each once, in the order of `ids`
