@@ -7,6 +7,7 @@ use grainy_i18n::Language;
 /// Korean source → English, for the strings this crate adds.
 pub const ENGLISH: &[(&str, &str)] = &[
     ("패널 꺼짐", "Panel off"),
+    ("패널 켜짐", "Panel on"),
     ("{0} 켜짐", "{0} on"),
     ("{0} 꺼짐", "{0} off"),
     ("+{0}", "+{0}"),

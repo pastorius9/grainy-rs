@@ -422,6 +422,17 @@ impl Document for Session {
         Ok(self.settings_of(index).clone())
     }
 
+    fn reset_photo(&mut self, id: u64, label: &str) -> Result<(), String> {
+        let index = self.index_of(id).ok_or("photo not found")?;
+        let edit = self.edit_of_mut(index);
+        if let Some(base) = edit.raw_origin().cloned() {
+            edit.reset_to(base, label);
+        } else {
+            self.edit_photos(&[id], &[grainy_core::defaults()], label)?;
+        }
+        Ok(())
+    }
+
     fn edit_photos(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<usize, String> {
         if ids.len() != settings.len() {
             return Err("일괄 보정 대상이 올바르지 않습니다.".into());

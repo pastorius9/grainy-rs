@@ -335,6 +335,11 @@ pub trait Document {
     /// the stored settings. Returns the message of a failed write.
     fn flush(&mut self) -> Result<(), String>;
 
+    /// A legacy RAW starting point or a requested reset is waiting for its file header.
+    fn pending_origin(&self) -> bool {
+        false
+    }
+
     /// The History list of the open photo, newest first.
     fn history(&self) -> Vec<HistoryEntry> {
         self.history_rows().into_owned()

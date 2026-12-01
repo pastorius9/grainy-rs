@@ -772,3 +772,6 @@ pub fn take_row(ui: &mut Ui, height: f32) -> Rect {
 pub fn paint_left(ui: &Ui, rect: Rect, text: &str, font: FontId, color: Color32) {
     ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, text, font, color);
 }
+
+#[cfg(test)]
+mod reset_tests;

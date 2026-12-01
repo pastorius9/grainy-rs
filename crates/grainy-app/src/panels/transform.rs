@@ -240,7 +240,7 @@ pub fn clear_upright(cx: &mut AppContext) {
     if cx.doc.current().is_none() {
         return;
     }
-    cx.doc.edit_mut().set("upright", Value::Null);
+    cx.doc.edit_mut().restore_field("upright");
     cx.before = false;
     cx.doc.edit_mut().commit("보정 변경");
     load_controls(cx);

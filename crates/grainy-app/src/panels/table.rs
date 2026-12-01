@@ -123,9 +123,24 @@ pub fn is_on(settings: &Settings, panel: &str) -> bool {
     }
 }
 
-/// Port of `panel_keys.edited`: any of the panel's values differs from its default.
+/// The inspector also displays settings that remain active when a processing panel is off.
+pub(super) fn develop_owner(key: &str) -> Option<&'static str> {
+    match key {
+        "negative" | "negative_range" | "negative_density" | "negative_base" | "negative_peak" | "raw_mode"
+        | "raw_kelvin" | "raw_tint" | "raw_neutral" | "dcp_profile" | "dcp_amount" | "hdr" | "dcp_huesat"
+        | "dcp_look" | "dcp_tone" | "dcp_exposure" | "embedded_gain_map" => Some("basic"),
+        "working_space" | "creative_profile" | "profile_amount" | "tone_version" | "detail_version" => {
+            Some("calibration")
+        }
+        "crop" | "rotation" | "straighten" | "flip" => Some("crop"),
+        other => owner(other),
+    }
+}
+
+/// Any displayed value or the panel switch differs from this photo's starting point.
 pub fn edited(edit: &crate::state::EditState, panel: &str) -> bool {
-    keys(panel).iter().any(|key| edit.changed_values().contains_key(key))
+    is_on(edit.settings(), panel) != is_on(edit.origin(), panel)
+        || edit.changed_values().keys().any(|key| develop_owner(key) == Some(panel))
 }
 
 /// The `panels_off` list with `panel` added or removed, in `OFF_PANELS` order.

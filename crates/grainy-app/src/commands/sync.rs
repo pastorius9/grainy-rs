@@ -433,18 +433,33 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
         }
         state.copy_keys.clone()
     };
-    let (changes, panels) = auto_changes(commit, &keys);
-    if changes.is_empty() && panels.is_empty() {
+    // Rendered-file targets retain the changes the historical reset would have broadcast.
+    let legacy;
+    let source = if commit.whole_reset && cx.edit_state().raw_origin().is_some() {
+        legacy = Commit { settings: grainy_core::defaults(), ..commit.clone() };
+        &legacy
+    } else {
+        commit
+    };
+    let (changes, panels) = auto_changes(source, &keys);
+    if !commit.whole_reset && changes.is_empty() && panels.is_empty() {
         return Ok(());
     }
     cx.state::<SyncState>().syncing = true;
     let result = (|| {
         for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
+            if commit.whole_reset && cx.doc.index_of(target_id).is_some_and(|i| cx.doc.photos()[i].is_raw()) {
+                cx.doc.reset_photo(target_id, "Auto Sync")?;
+                continue;
+            }
+            if changes.is_empty() && panels.is_empty() {
+                continue;
+            }
             let target = cx.doc.stored_settings_of(target_id)?;
             let value = auto_synced_with_lenses(
                 &changes,
                 &panels,
-                &commit.settings,
+                &source.settings,
                 &target,
                 &cx.doc.photo_info(target_id),
                 loaded_lenses(cx),

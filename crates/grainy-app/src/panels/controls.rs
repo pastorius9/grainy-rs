@@ -63,7 +63,7 @@ impl AppContext {
             };
             if let Some(slot) = slot {
                 *slot = Value::from(new);
-                self.doc.edit_mut().set(spec.key, list);
+                self.doc.edit_mut().set_control(spec.key, list, event.reset);
                 self.before = false;
             }
         }

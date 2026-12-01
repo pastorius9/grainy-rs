@@ -125,7 +125,7 @@ pub fn profile_box(ui: &mut Ui, cx: &mut AppContext) {
         let origin = cx.edit_state().scalar_origin(spec);
         let event = crate::widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, true);
         if let Some(next) = event.set {
-            cx.doc.edit_mut().set(spec.key, next);
+            cx.doc.edit_mut().set_control(spec.key, next, event.reset);
             cx.before = false;
         }
         if event.commit {
@@ -174,24 +174,16 @@ pub fn raw_white_balance(ui: &mut Ui, cx: &mut AppContext) {
         let value = if spec.key == "raw_kelvin" { displayed.0 } else { displayed.1 };
         let origin = cx.state::<WhiteDisplay>().origin;
         let base = if spec.key == "raw_kelvin" { origin.0 } else { origin.1 };
-        let event = widgets::meter(
-            ui,
-            spec.key,
-            &tr(spec.label),
-            spec,
-            value,
-            cx.edit_state().meter_origin(spec, base),
-            enabled,
-        );
+        let camera_white = |mode: &str| matches!(mode, "as_shot" | "daylight" | "sample");
+        let awaiting_white =
+            camera.is_none() && (camera_white(&current) || camera_white(cx.edit_state().origin().str("raw_mode")));
+        let mut reference = cx.edit_state().meter_origin(spec, base);
+        if awaiting_white {
+            reference.start = value;
+        }
+        let event = widgets::meter(ui, spec.key, &tr(spec.label), spec, value, reference, enabled);
         if event.reset && cx.edit_state().raw_origin().is_some() {
-            let edit = cx.doc.edit_mut();
-            if edit.origin().str("raw_mode") == "custom" && edit.settings().str("raw_mode") == "custom" {
-                edit.set(spec.key, edit.origin().value(spec.key).clone());
-            } else {
-                for key in ["raw_mode", "raw_neutral", "raw_kelvin", "raw_tint"] {
-                    edit.set(key, edit.origin().value(key).clone());
-                }
-            }
+            raw::reset_white_control(cx.doc.edit_mut(), spec.key);
             cx.before = false;
         } else if let Some(new) = event.set {
             // The other slider keeps what it shows (`control.slider.value()` of both).
@@ -243,7 +235,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     let origin = cx.edit_state().scalar_origin(spec);
     let event = crate::widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, true);
     if let Some(next) = event.set {
-        cx.doc.edit_mut().set(spec.key, next);
+        cx.doc.edit_mut().set_control(spec.key, next, event.reset);
         cx.before = false;
     }
     if event.commit {

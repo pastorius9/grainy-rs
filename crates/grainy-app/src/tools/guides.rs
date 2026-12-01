@@ -159,7 +159,7 @@ pub fn clear(cx: &mut AppContext) {
         return;
     }
     st(cx).stroke.clear();
-    cx.doc.edit_mut().set("guides", Value::Null);
+    cx.doc.edit_mut().restore_field("guides");
     cx.before = false;
     cx.doc.edit_mut().commit("보정 변경");
 }

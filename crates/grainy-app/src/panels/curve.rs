@@ -56,12 +56,22 @@ pub fn apply(cx: &mut AppContext, target: Target, signals: Vec<Signal>) {
             Signal::Changed(points) => {
                 let edit = cx.doc.edit_mut();
                 match target {
-                    Target::Tone => edit.set("curve", points_value(&points)),
+                    Target::Tone => {
+                        if edit.raw_origin().is_some_and(|base| points_of(base.value("curve")) == points) {
+                            edit.restore_field("curve");
+                        } else {
+                            edit.set("curve", points_value(&points));
+                        }
+                    }
                     Target::Channel(index) => {
                         let mut values = edit.settings().value("rgb_curves").clone();
                         if let Some(slot) = values.as_array_mut().and_then(|list| list.get_mut(index)) {
-                            *slot = points_value(&points);
-                            edit.set("rgb_curves", values);
+                            let origin = edit
+                                .raw_origin()
+                                .map(|base| &base.value("rgb_curves")[index])
+                                .filter(|base| points_of(base) == points);
+                            *slot = origin.cloned().unwrap_or_else(|| points_value(&points));
+                            edit.set_control("rgb_curves", values, origin.is_some());
                         }
                     }
                 }

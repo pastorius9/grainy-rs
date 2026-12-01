@@ -938,7 +938,8 @@ fn reset_crop(s: &mut CropSession, cx: &mut AppContext) {
     set_aspect(s, cx, 0);
     s.size_text.clear();
     set_setting(cx, "crop", cx.edit_state().origin().value("crop").clone());
-    set_setting(cx, "straighten", cx.edit_state().origin().value("straighten").clone());
+    let angle = cx.edit_state().raw_origin().map_or_else(|| Value::from(0), |s| s.value("straighten").clone());
+    set_setting(cx, "straighten", angle);
     let level = cx.settings().value("upright").get("mode").and_then(Value::as_str) == Some("level");
     if level {
         set_setting(cx, "upright", cx.edit_state().origin().value("upright").clone());

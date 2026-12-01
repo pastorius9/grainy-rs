@@ -182,7 +182,11 @@ impl ToneCurve {
 
     /// Port of `mouseDoubleClickEvent`: back to the identity curve.
     pub fn double_click(&mut self) -> Vec<Signal> {
-        self.set_points(&DEFAULT_POINTS);
+        self.reset_to(&DEFAULT_POINTS)
+    }
+
+    fn reset_to(&mut self, origin: &[[f64; 2]]) -> Vec<Signal> {
+        self.set_points(origin);
         vec![Signal::Changed(self.points.clone()), Signal::Committed]
     }
 
@@ -312,8 +316,7 @@ fn editor_ui(
         signals.extend(model.release());
     }
     if response.double_clicked_by(PointerButton::Primary) && !modifiers.any() {
-        model.set_points(origin.unwrap_or(&DEFAULT_POINTS));
-        signals.extend([Signal::Changed(model.points.clone()), Signal::Committed]);
+        signals.extend(model.reset_to(origin.unwrap_or(&DEFAULT_POINTS)));
         editor.selected = None;
     }
     paint(ui, rect, model, histogram, editor.selected.filter(|_| numeric));

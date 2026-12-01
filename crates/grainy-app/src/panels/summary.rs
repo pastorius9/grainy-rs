@@ -71,22 +71,20 @@ pub(super) fn for_photo(cx: &mut AppContext) -> Arc<Panels> {
     let key = (cx.document_generation, cx.doc.current_id(), cx.edit_state().version(), grainy_i18n::language());
     if cx.state::<Cache>().key != Some(key) {
         let mut panels = Panels::new();
-        for (key, value) in cx.edit_state().changed_values() {
-            let panel = match key.as_str() {
-                "negative" | "negative_range" | "negative_density" | "negative_base" | "negative_peak" | "raw_mode"
-                | "raw_kelvin" | "raw_tint" | "raw_neutral" | "dcp_profile" | "dcp_amount" => "basic",
-                "hdr" | "dcp_huesat" | "dcp_look" | "dcp_tone" | "dcp_exposure" | "embedded_gain_map" => "basic",
-                "working_space" | "creative_profile" | "profile_amount" | "tone_version" | "detail_version" => {
-                    "calibration"
+        let edit = cx.edit_state();
+        for (key, value) in edit.changed_values() {
+            if key == "panels_off" {
+                // Disabled panels already show their switch state in the header.
+                for (panel, _) in super::PANELS {
+                    if super::is_on(edit.settings(), panel) && !super::is_on(edit.origin(), panel) {
+                        panels.entry(panel).or_default().push(tr("패널 켜짐"));
+                    }
                 }
-                "crop" | "rotation" | "straighten" | "flip" => "crop",
-                other => match super::owner(other) {
-                    Some(panel) => panel,
-                    None => continue,
-                },
-            };
+                continue;
+            }
+            let Some(panel) = super::table::develop_owner(key) else { continue };
             let list = panels.entry(panel).or_default();
-            describe(list, key, value, cx.edit_state());
+            describe(list, key, value, edit);
         }
         *cx.state::<Cache>() = Cache { key: Some(key), panels: Arc::new(panels), headers: Default::default() };
     }

@@ -277,6 +277,10 @@ pub(crate) fn active_auto_color_amount(cx: &mut AppContext) -> Option<f64> {
     let generation = cx.document_generation;
     let photo_id = cx.doc.current_id();
     let current_curves = cx.settings().value("rgb_curves").clone();
+    if cx.edit_state().raw_origin().is_some_and(|s| crate::state::display_eq(s.value("rgb_curves"), &current_curves)) {
+        cx.state::<AutoColorState>().active = None;
+        return None;
+    }
     let state = cx.state::<AutoColorState>();
     let active = state.active.as_mut()?;
     if active.generation != generation || active.photo_id != photo_id {

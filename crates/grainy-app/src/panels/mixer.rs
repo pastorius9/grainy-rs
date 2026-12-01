@@ -196,12 +196,21 @@ fn point_colors(ui: &mut Ui, cx: &mut AppContext, width: f32) {
 
     // The six sliders (`point_controls`).
     let (values, enabled) = cx.state::<PointColors>().shown(&settings);
+    let point_index = usize::try_from(cx.state::<PointColors>().index).ok();
     for (i, (key, label, ..)) in CONTROLS.iter().enumerate() {
         let spec = point_spec(i);
-        let event = widgets::adjustment_row(ui, &format!("point.{key}"), &tr(label), &spec, values[i], enabled);
+        let imported = point_index.and_then(|i| point_color::import_point(cx.edit_state(), i));
+        let start = imported.map_or_else(
+            || spec.reset_value(),
+            |point| point[*key].as_f64().unwrap_or_else(|| point_color::shown_default(key)),
+        );
+        let event = widgets::meter(ui, &format!("point.{key}"), &tr(label), &spec, values[i], start, enabled);
         if let Some(value) = event.set {
             // A slider emits only when its position moves.
-            if has_photo && spec.position(value) != spec.position(values[i]) {
+            if let Some(index) = point_index.filter(|_| has_photo && event.reset && imported.is_some()) {
+                point_color::restore_component(cx.doc.edit_mut(), index, key);
+                cx.set_before(false);
+            } else if has_photo && !crate::state::same_number(value, values[i]) {
                 let state = std::mem::take(cx.state::<PointColors>());
                 state.changed(cx.doc.edit_mut(), key, value);
                 *cx.state::<PointColors>() = state;

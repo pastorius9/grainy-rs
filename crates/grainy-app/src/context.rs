@@ -730,7 +730,7 @@ impl AppContext {
     /// Applies what a slider row did: a live value, then a commit (one undo step per drag).
     pub(crate) fn apply_row(&mut self, key: &str, event: RowEvent) {
         if let Some(value) = event.set {
-            self.doc.edit_mut().set(key, value);
+            self.doc.edit_mut().set_control(key, value, event.reset);
             self.before = false;
         }
         if event.commit {
@@ -979,6 +979,15 @@ impl AppContext {
     /// Stores committed edits once no preview render is waiting to reach the screen.
     /// Explicit flushes (`commit_document`, photo switch, export, exit) remain synchronous.
     pub(crate) fn flush_when_ready(&mut self) {
+        if self.doc.pending_origin() {
+            self.flush();
+            if self.doc.pending_origin() {
+                self.egui.request_repaint_after(std::time::Duration::from_millis(200));
+            } else {
+                self.egui.request_repaint();
+            }
+            return;
+        }
         if !self.doc.edit().has_journal() {
             return;
         }

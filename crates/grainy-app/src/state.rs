@@ -94,6 +94,7 @@ pub enum Change {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Commit {
     pub label: String,
+    pub(crate) whole_reset: bool,
     /// `last_saved` before the commit.
     pub previous: Settings,
     pub settings: Settings,
@@ -113,6 +114,21 @@ pub struct EditState {
     changed: OnceLock<Map<String, Value>>,
     journal: Vec<Change>,
     commits: Vec<Commit>,
+}
+
+/// Local tools always clear on a full reset, including when a copy-import preset supplied them.
+pub(crate) fn full_reset_settings(mut base: Settings) -> Settings {
+    for key in ["masks", "retouch"] {
+        base.set(key, Value::Array(Vec::new()));
+    }
+    base
+}
+
+fn panel_controls_match(panel: &str, before: &Settings, after: &Settings) -> bool {
+    panels::keys(panel)
+        .iter()
+        .filter(|k| Some(k.as_str()) != panels::switch_key(panel))
+        .all(|k| display_eq(before.value(k), after.value(k)))
 }
 
 impl Default for EditState {
@@ -170,6 +186,59 @@ impl EditState {
         self.invalidate();
     }
 
+    /// Find the transition that last changed this option. An adjustment can enable its
+    /// panel or upgrade the tone process in the same step, including an uncommitted drag.
+    fn last_transition(&self, active: impl Fn(&Settings) -> bool) -> Option<(&Settings, &Settings)> {
+        let mut after = self.settings();
+        for before in std::iter::once(&self.last_saved).chain(self.undo.iter().rev()) {
+            if !active(before) {
+                return Some((before, after));
+            }
+            after = before;
+        }
+        None
+    }
+
+    /// Restoring a RAW control must not enable its panel or upgrade an imported tone process.
+    pub(crate) fn set_control(&mut self, key: &str, value: impl Into<Value>, reset: bool) {
+        if reset && self.origin.is_some() {
+            let panel = panels::owner(key).filter(|p| {
+                !panels::is_on(self.origin(), p)
+                    && panels::is_on(self.settings(), p)
+                    && self
+                        .last_transition(|s| panels::is_on(s, p))
+                        .is_some_and(|(before, after)| !panel_controls_match(p, before, after))
+            });
+            let tones_match = |a: &Settings, b: &Settings| {
+                ["shadows", "highlights"].iter().all(|k| display_eq(a.value(k), b.value(k)))
+            };
+            let upgraded = matches!(key, "shadows" | "highlights")
+                && self.origin().i64("tone_version") == 2
+                && self.settings.i64("tone_version") == 3
+                && self
+                    .last_transition(|s| s.i64("tone_version") == 3)
+                    .is_some_and(|(before, after)| before.i64("tone_version") == 2 && !tones_match(before, after));
+            self.settings.set(key, value);
+            if let Some(panel) = panel.filter(|p| panel_controls_match(p, self.settings(), self.origin())) {
+                if let Some(switch) = panels::switch_key(panel) {
+                    self.settings.set(switch, false);
+                } else {
+                    self.settings.set("panels_off", panels::panels_off_with(&self.settings, panel, false));
+                }
+            }
+            if upgraded && tones_match(self.settings(), self.origin()) {
+                self.settings.set("tone_version", 2);
+            }
+            self.invalidate();
+        } else {
+            self.set(key, value);
+        }
+    }
+
+    pub(crate) fn restore_field(&mut self, key: &str) {
+        self.set_control(key, self.origin().value(key).clone(), true);
+    }
+
     /// Replaces the live settings without committing and without switching panels (an automatic result that has
     /// already switched its panels on). The caller commits.
     pub fn set_all(&mut self, settings: Settings) {
@@ -191,6 +260,7 @@ impl EditState {
         self.undo.push(self.last_saved.clone());
         self.redo.clear();
         self.commits.push(Commit {
+            whole_reset: false,
             label: label.to_owned(),
             previous: self.last_saved.clone(),
             settings: self.settings.clone(),
@@ -304,10 +374,17 @@ impl EditState {
     /// Port of `reset_edits` without its confirmation: every value back to its default, one undo step (the
     /// oracle commits it with the default label).
     pub fn reset(&mut self) {
+        let base = self.origin.as_deref().cloned().unwrap_or_else(|| normalized(&Map::new()));
+        self.reset_to(base, "보정 변경");
+    }
+
+    pub(crate) fn reset_to(&mut self, base: Settings, label: &str) {
         self.commit("보정 변경");
-        self.settings = self.origin.as_deref().cloned().unwrap_or_else(|| normalized(&Map::new()));
+        self.settings = full_reset_settings(base);
         self.invalidate();
-        self.commit("보정 변경");
+        if self.commit(label) {
+            self.commits.last_mut().expect("reset commit").whole_reset = true;
+        }
     }
 
     fn invalidate(&mut self) {
@@ -366,6 +443,12 @@ impl EditState {
                         return None;
                     }
                     let value = self.settings.value(key);
+                    if self.raw_origin().is_some()
+                        && matches!(key.as_str(), "masks" | "retouch")
+                        && value.as_array().is_some_and(Vec::is_empty)
+                    {
+                        return None;
+                    }
                     let differs = if key == "ai_denoise" {
                         !same_number(self.settings.f64(key), base.f64(key))
                     } else {
@@ -401,6 +484,73 @@ mod origin_tests {
         assert_eq!(edit.settings().i64("ai_denoise"), 35);
         assert!(edit.redo());
         assert!(edit.changed().is_empty());
+    }
+
+    #[test]
+    fn implicit_defaults_roundoff_and_one_real_change() {
+        let mut base = grainy_core::defaults();
+        base.set("exposure", 0.1 + 0.2);
+        let mut edit = EditState::new(base.clone());
+        edit.set_origin(base);
+        edit.set("exposure", 0.3);
+        edit.set("ai_denoise", 0);
+        edit.set("dcp_amount", 100.0);
+        assert!(edit.changed().is_empty());
+        edit.set("exposure", 0.3001);
+        assert_eq!(edit.changed().len(), 1);
+        edit.set("dcp_amount", 99);
+        assert_eq!(edit.changed().len(), 2);
+    }
+
+    #[test]
+    fn resetting_the_last_control_only_reverses_an_implicit_panel_switch() {
+        for explicit in [false, true] {
+            let mut edit = EditState::default();
+            edit.set_origin(edit.settings().clone());
+            if explicit {
+                edit.switch_panel("photo_filter", true);
+            }
+            edit.set("photo_filter_density", 17);
+            edit.commit("Test");
+            edit.restore_field("photo_filter_density");
+            assert_eq!(edit.settings().bool("photo_filter_enabled"), explicit);
+            assert_eq!(edit.changed().is_empty(), !explicit);
+        }
+    }
+
+    #[test]
+    fn imported_point_range_restores_the_implicit_version_one_representation() {
+        use crate::tools::point_color::{restore_component, PointColors};
+        let mut base = grainy_core::defaults();
+        base.set("point_colors", serde_json::json!([{"rgb":[0.3,0.5,0.7],"hue":17}]));
+        let mut edit = EditState::new(base.clone());
+        edit.set_origin(base);
+        PointColors::default().changed(&mut edit, "lightness_range", 0.25);
+        assert_eq!(edit.settings().value("point_colors")[0]["version"], 2);
+        restore_component(&mut edit, 0, "lightness_range");
+        assert!(edit.changed().is_empty());
+    }
+
+    #[test]
+    fn white_control_restores_camera_mode_and_neutral_or_one_custom_value() {
+        for mode in ["legacy", "as_shot", "daylight", "sample", "custom"] {
+            let mut base = grainy_core::defaults();
+            base.set("raw_mode", mode);
+            base.set("raw_kelvin", 4123);
+            base.set("raw_tint", 1.125);
+            if mode == "sample" {
+                base.set("raw_neutral", serde_json::json!([1.0, 0.9, 0.6]));
+            }
+            let mut edit = EditState::new(base.clone());
+            edit.set_origin(base);
+            crate::commands::raw::raw_temperature_changed(&mut edit, 6001., 23.);
+            crate::commands::raw::reset_white_control(&mut edit, "raw_kelvin");
+            if mode == "custom" {
+                assert_eq!(edit.settings().f64("raw_tint"), 23.);
+                crate::commands::raw::reset_white_control(&mut edit, "raw_tint");
+            }
+            assert!(edit.changed().is_empty(), "{mode}");
+        }
     }
 
     #[test]
