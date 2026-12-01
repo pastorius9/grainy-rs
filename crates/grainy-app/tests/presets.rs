@@ -624,3 +624,46 @@ fn the_file_dialogs_answers_run_import_and_export() {
     assert_eq!(user_names(&harness), ["out.luma"]);
     assert!(!harness.state().dialog_open("preset_file"));
 }
+
+#[test]
+fn undo_and_redo_explain_the_open_photo_on_hover() {
+    use egui_kittest::kittest::Queryable;
+    let _turn = common::language_lock();
+    let (mut h, _dir) = library_harness("preset-undo-tips");
+    h.state_mut().set_mode(grainy_app::Mode::Develop);
+    for language in [Language::Korean, Language::English] {
+        grainy_i18n::set_language(language);
+        h.run_steps(3);
+        for (label, tip) in [("실행 취소", "열린 사진에서 실행 취소"), ("다시 실행", "열린 사진에서 다시 실행")]
+        {
+            let label = grainy_app::text::tr(label);
+            let tip = grainy_app::text::tr(tip);
+            for menu in [false, true] {
+                if menu {
+                    h.get_by_role_and_label(egui::accesskit::Role::Button, &grainy_app::text::tr("편집")).click();
+                    h.run_steps(3);
+                    let command = if tip == grainy_app::text::tr("열린 사진에서 실행 취소") {
+                        "develop.undo"
+                    } else {
+                        "develop.redo"
+                    };
+                    let key = grainy_app::commands::keys(command)[0];
+                    let shortcut = grainy_app::shortcuts::key_hint(key, grainy_i18n::Platform::current()).unwrap();
+                    h.get_by_label_contains(&format!("{label} {shortcut}")).hover();
+                } else {
+                    h.get_by_label(&label).hover();
+                }
+                h.run_steps(45);
+                assert!(
+                    h.output().shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==tip)),
+                    "{label}, menu={menu}"
+                );
+                if menu {
+                    h.key_press(egui::Key::Escape);
+                    h.run_steps(3);
+                }
+            }
+        }
+    }
+    grainy_i18n::set_language(Language::Korean);
+}
