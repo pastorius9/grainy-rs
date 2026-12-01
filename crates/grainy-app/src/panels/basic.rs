@@ -47,8 +47,9 @@ impl Panel for Basic {
 fn body(ui: &mut Ui, cx: &mut AppContext) {
     tools::eyedropper::sync(cx);
     super::calibration::profile_box(ui, cx);
+    let compact_h = t::compact_height(ui.ctx());
     let width = ui.available_width();
-    let gap = 4.0;
+    let gap = 6.0;
     let negative = cx.settings().bool("negative");
     let auto_color_amount = crate::commands::auto::active_auto_color_amount(cx);
     ui.horizontal(|ui| {
@@ -58,7 +59,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
             cx.doc.edit_mut().set("monochrome", mono);
             cx.doc.edit_mut().commit("보정 변경");
         }
-        let cell = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
+        let cell = ((ui.available_width() - 2.0 * gap) / 3.0).floor().max(24.0);
         let tip = tr("스캔한 네거티브 필름을 사진으로 바꿉니다. 필름 베이스 색(컬러 네거티브의 주황색)을 빼고 채널별로 뒤집습니다. 다른 보정은 반전한 사진에 그대로 적용됩니다.");
         if Button::new(&crate::text::tr("네거티브")).checked(negative).width(cell).show(ui).on_hover_text(tip).clicked() {
             cx.run("develop.negative");
@@ -113,18 +114,25 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         "사진에서 중성 회색이나 흰색을 클릭하거나, 드래그해 사각형 영역의 평균으로 맞춥니다. ({0})",
         controls::hint("W")
     );
+    ui.add_space(if compact_h { 3.0 } else { 7.0 });
     ui.horizontal(|ui| {
+        ui.set_min_height(if compact_h { 22.0 } else { 25.0 });
         widgets::section(ui, &tr("화이트 밸런스"));
-        if Button::new(&crate::text::tr("스포이드"))
-            .checked(tools::eyedropper::wb_checked(cx))
-            .width(ui.available_width())
-            .show(ui)
-            .on_hover_text(wb_tip)
-            .clicked()
-        {
-            cx.run("develop.white_balance");
-        }
+        ui.with_layout(eframe::egui::Layout::right_to_left(eframe::egui::Align::Center), |ui| {
+            let btn_h = if compact_h { 22.0 } else { 24.0 };
+            if Button::new(&crate::text::tr("스포이드"))
+                .kind(widgets::Kind::Normal)
+                .checked(tools::eyedropper::wb_checked(cx))
+                .height(btn_h)
+                .show(ui)
+                .on_hover_text(wb_tip)
+                .clicked()
+            {
+                cx.run("develop.white_balance");
+            }
+        });
     });
+    ui.add_space(if compact_h { 1.0 } else { 3.0 });
     cx.sliders(ui, Place::WhiteBalance);
     if cx.raw_view() {
         super::calibration::raw_white_balance(ui, cx);
@@ -155,12 +163,23 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     let current = cx.settings().str("tone_mapping").to_owned();
     let index = modes.iter().position(|(v, _)| *v == current).unwrap_or(0);
     let names: Vec<String> = modes.iter().map(|(_, n)| tr(n)).collect();
+    ui.add_space(if compact_h { 4.0 } else { 8.0 });
     let chosen = ui
         .horizontal(|ui| {
-            widgets::section(ui, &tr("톤"));
-            controls::choice(ui, "tone_mapping", &tr("톤 매핑"), &names, index, ui.available_width())
+            ui.set_min_height(if compact_h { 22.0 } else { 25.0 });
+            let title = tr("톤");
+            let title_w = widgets::galley(ui, &title, t::bold(12.0), t::MUTED).size().x;
+            widgets::section(ui, &title);
+            ui.with_layout(eframe::egui::Layout::right_to_left(eframe::egui::Align::Center), |ui| {
+                let selected_w = widgets::galley(ui, &names[index], t::font(12.0), t::TEXT).size().x;
+                let max_combo = (width - title_w - 14.0).max(96.0);
+                let combo_w = (selected_w + 34.0).clamp(112.0, max_combo);
+                controls::choice(ui, "tone_mapping", &tr("톤 매핑"), &names, index, combo_w)
+            })
+            .inner
         })
         .inner;
+    ui.add_space(if compact_h { 2.0 } else { 4.0 });
     if let Some(chosen) = chosen {
         if modes[chosen].0 != current {
             cx.set_and_commit("tone_mapping", modes[chosen].0, "톤 매핑");

@@ -85,13 +85,25 @@ impl AppContext {
 pub fn choice(ui: &mut Ui, id: &str, accessible: &str, names: &[String], index: usize, width: f32) -> Option<usize> {
     let mut chosen = None;
     let selected = names.get(index).cloned().unwrap_or_default();
+    let in_dev = t::in_develop_column(ui);
+    let compact_h = t::compact_height(ui.ctx());
     ui.scope(|ui| {
-        if !t::in_develop_column(ui) {
-            ui.spacing_mut().button_padding = Vec2::new(7.0, 7.0);
-            ui.spacing_mut().interact_size.y = 30.0;
+        if in_dev {
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+            ui.spacing_mut().interact_size.y = if compact_h { 22.0 } else { 24.0 };
+        } else {
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 6.0);
+            ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
         }
-        let response =
-            egui::ComboBox::from_id_salt(id).width(width - 2.0).selected_text(selected.clone()).show_ui(ui, |ui| {
+        let shown_text = if in_dev {
+            egui::RichText::new(selected.clone()).font(t::font(12.0))
+        } else {
+            egui::RichText::new(selected.clone()).font(t::font(t::FONT_SIZE))
+        };
+        let response = egui::ComboBox::from_id_salt(id)
+            .width((width - 2.0).max(24.0))
+            .selected_text(shown_text)
+            .show_ui(ui, |ui| {
                 for (i, name) in names.iter().enumerate() {
                     if ui.selectable_label(i == index, name).clicked() {
                         chosen = Some(i);
