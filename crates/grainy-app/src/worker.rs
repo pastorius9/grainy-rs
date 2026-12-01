@@ -565,10 +565,108 @@ mod idle_tile_tests {
         std::thread::spawn(move || {
             let cancelled = AtomicBool::new(false);
             let answer = wait_for_validation(&shared, &OnceLock::new(), &cancelled);
-            tx.send(answer.is_err() && cancelled.load(Ordering::Acquire)).unwrap();
+            tx.send(matches!(answer, Validation::Superseded) && cancelled.load(Ordering::Acquire)).unwrap();
         });
         drop(worker);
         assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+    }
+
+    #[test]
+    fn superseding_validation_wakes_cleanly_and_blocks_reader_pileup() {
+        let shared = Arc::new(Shared {
+            library: None,
+            analysis_seed: Default::default(),
+            queues: Default::default(),
+            preview_ready: Condvar::new(),
+            thumbnail_ready: Condvar::new(),
+            side_ready: Condvar::new(),
+            side_replies: Default::default(),
+            replies: Default::default(),
+            waker: Default::default(),
+            shutdown: AtomicBool::new(false),
+            renders: AtomicU64::new(0),
+            thumbnails: AtomicUsize::new(0),
+            prefetched: AtomicUsize::new(0),
+            gpu: None,
+            shared_wgpu: None,
+            monitor: Default::default(),
+            soft_proof: Default::default(),
+            hdr_view: Default::default(),
+            view: Default::default(),
+            tile_roi: Default::default(),
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wait_shared = shared.clone();
+        let waiter = std::thread::spawn(move || {
+            let cancelled = AtomicBool::new(false);
+            let answer = wait_for_validation(&wait_shared, &OnceLock::new(), &cancelled);
+            tx.send((matches!(answer, Validation::Superseded), cancelled.load(Ordering::Acquire))).unwrap();
+        });
+        {
+            let mut q = lock(&shared.queues);
+            q.preview = Some(QueuedPreview { job: fit(), view: None, tile_roi: None, warm: None });
+            shared.preview_ready.notify_all();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), (true, true));
+        waiter.join().unwrap();
+        assert!(lock(&shared.replies).is_empty(), "superseded validation must not emit Reply::Failed");
+
+        // While a previous OS read still holds the single verifier slot, another request must
+        // fall back to Reload instead of spawning a second reader thread or using an unverified source.
+        static STALLED_BUSY: AtomicBool = AtomicBool::new(true);
+        let slot = Arc::new(ZoomSource {
+            path: PathBuf::from("stalled.nef"),
+            settings: grainy_core::defaults(),
+            key: LoadSettings::new(Path::new("stalled.nef"), &grainy_core::defaults()),
+            started: AtomicBool::new(true),
+            decoded: OnceLock::new(),
+        });
+        let answer = validate_original_with_slot(&shared, slot, &fit(), &STALLED_BUSY);
+        assert!(matches!(answer, Validation::Reload));
+        assert!(STALLED_BUSY.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn original_validation_joins_on_normal_finish_and_rejects_modified_files() {
+        static TEST_BUSY: AtomicBool = AtomicBool::new(false);
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("verify.dng");
+        std::fs::copy(grainy_testkit::root().join("golden/rawload/_files/bayer0.dng"), &path).unwrap();
+        let settings = grainy_core::defaults();
+        let prepared = PreparedFull::load(&path, &settings).unwrap();
+        let worker = Worker::new();
+        let job = PreviewJob {
+            id: 2,
+            photo: 1,
+            path: path.clone(),
+            settings: settings.clone(),
+            resolution: Resolution::Full,
+            crop: Crop::Cropped,
+        };
+        let slot = Arc::new(ZoomSource {
+            path: path.clone(),
+            settings: settings.clone(),
+            key: LoadSettings::new(&path, &settings),
+            started: AtomicBool::new(true),
+            decoded: OnceLock::from(Some(prepared.clone())),
+        });
+        assert!(matches!(validate_original_with_slot(&worker.shared, slot, &job, &TEST_BUSY), Validation::Ready(_)));
+        assert!(!TEST_BUSY.load(Ordering::Acquire), "normal completion must join and release the verifier slot");
+
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        let slot = Arc::new(ZoomSource {
+            path: path.clone(),
+            settings: settings.clone(),
+            key: LoadSettings::new(&path, &settings),
+            started: AtomicBool::new(true),
+            decoded: OnceLock::from(Some(prepared)),
+        });
+        assert!(matches!(validate_original_with_slot(&worker.shared, slot, &job, &TEST_BUSY), Validation::Reload));
+        assert!(!TEST_BUSY.load(Ordering::Acquire));
     }
 
     #[test]
@@ -824,17 +922,40 @@ impl ZoomSource {
 
 type ValidatedSource = (Arc<Photo>, grainy_codecs::Metadata);
 
+enum Validation {
+    Ready(ValidatedSource),
+    Reload,
+    Superseded,
+}
+
+struct BusyGuard(&'static AtomicBool);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// A filesystem read may block inside the OS even after cancellation. At most one
 /// validation can outlive its request, across all libraries. The preview lane wakes
-/// immediately on a new request or shutdown and never joins a stalled file read.
-fn validate_original(
+/// immediately on a new request or shutdown and never joins a stalled file read;
+/// normal completions join before returning so no reader thread lingers.
+fn validate_original(shared: &Arc<Shared>, slot: Arc<ZoomSource>, job: &PreviewJob) -> Validation {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    validate_original_with_slot(shared, slot, job, &BUSY)
+}
+
+fn validate_original_with_slot(
     shared: &Arc<Shared>,
     slot: Arc<ZoomSource>,
     job: &PreviewJob,
-) -> Result<Option<ValidatedSource>, String> {
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    if BUSY.swap(true, Ordering::AcqRel) {
-        return Ok(None);
+    busy: &'static AtomicBool,
+) -> Validation {
+    if slot.decoded.get().is_some_and(Option::is_none) {
+        return Validation::Reload;
+    }
+    if busy.swap(true, Ordering::AcqRel) {
+        return Validation::Reload;
     }
     let result = Arc::new(OnceLock::new());
     let output = result.clone();
@@ -844,38 +965,49 @@ fn validate_original(
     let cancelled = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&cancelled);
     let spawned = std::thread::Builder::new().name("grainy-verify-original".into()).spawn(move || {
+        let _guard = BusyGuard(busy);
         let decoded = caught(|| {
+            if stop.load(Ordering::Acquire) {
+                return Ok(None);
+            }
             Ok(slot.decode().and_then(|d| d.take_matching_while(&path, &settings, || stop.load(Ordering::Acquire))))
         })
         .ok()
         .flatten();
-        BUSY.store(false, Ordering::Release);
         if let Some(worker) = worker.upgrade() {
-            let _guard = lock(&worker.queues);
+            let _queues = lock(&worker.queues);
             let _ = output.set(decoded);
-            worker.preview_ready.notify_one();
+            worker.preview_ready.notify_all();
         }
     });
-    if spawned.is_err() {
-        BUSY.store(false, Ordering::Release);
-        return Ok(None);
+    let Ok(handle) = spawned else {
+        busy.store(false, Ordering::Release);
+        return Validation::Reload;
+    };
+    let outcome = wait_for_validation(shared, &result, &cancelled);
+    if !matches!(outcome, Validation::Superseded) {
+        // I/O already completed before `result` was populated; join so no reader thread lingers.
+        let _ = handle.join();
     }
-    wait_for_validation(shared, &result, &cancelled)
+    outcome
 }
 
 fn wait_for_validation(
     shared: &Shared,
     result: &OnceLock<Option<ValidatedSource>>,
     cancelled: &AtomicBool,
-) -> Result<Option<ValidatedSource>, String> {
+) -> Validation {
     let mut q = lock(&shared.queues);
     loop {
         if shared.shutdown.load(Ordering::Acquire) || q.preview.is_some() {
             cancelled.store(true, Ordering::Release);
-            return Err("preview superseded".into());
+            return Validation::Superseded;
         }
         if let Some(source) = result.get() {
-            return Ok(source.clone());
+            return match source.clone() {
+                Some(validated) => Validation::Ready(validated),
+                None => Validation::Reload,
+            };
         }
         q = shared.preview_ready.wait(q).unwrap_or_else(|e| e.into_inner());
     }
@@ -905,7 +1037,6 @@ struct PreviewState {
     /// Whole-frame histogram and clipping channels of the open photo, retained across 1:1 viewport tiles.
     last_stats: Option<WholeStats>,
     zoom_source: Option<Arc<ZoomSource>>,
-    promotion: Option<WarmTile>,
 }
 
 /// A fit source is reduced to the view only when that saves at least this share of its long side.
@@ -926,7 +1057,6 @@ impl PreviewState {
             gpu: gpu.map(|c| crate::gpu_worker::PreviewGpu::with_shared(c, shared_wgpu)),
             last_stats: None,
             zoom_source: None,
-            promotion: None,
         }
     }
 
@@ -961,7 +1091,7 @@ impl PreviewState {
         Ok(())
     }
 
-    fn source(&mut self, job: &PreviewJob) -> Result<usize, String> {
+    fn source(&mut self, job: &PreviewJob) -> Result<Option<usize>, String> {
         let key = {
             let _span = grainy_core::timing::Span::new("preview.source_key");
             LoadSettings::new(&job.path, &job.settings)
@@ -979,7 +1109,7 @@ impl PreviewState {
             let source = self.sources.remove(at);
             self.sources.push(source);
             grainy_core::timing::preview_event("source_hit", job.id);
-            return Ok(self.sources.len() - 1);
+            return Ok(Some(self.sources.len() - 1));
         }
         let max = match job.resolution {
             Resolution::Fit => Some(PREVIEW_SIZE),
@@ -1011,7 +1141,11 @@ impl PreviewState {
         } else if job.resolution == Resolution::Full && offline.is_none() {
             let prepared = match self.zoom_source.take().filter(|s| s.started.load(Ordering::Acquire)) {
                 Some(slot) => match self.worker.upgrade() {
-                    Some(shared) => validate_original(&shared, slot, job)?,
+                    Some(shared) => match validate_original(&shared, slot, job) {
+                        Validation::Ready(validated) => Some(validated),
+                        Validation::Reload => None,
+                        Validation::Superseded => return Ok(None),
+                    },
                     None => slot.decode().and_then(|d| d.take_matching(&job.path, &job.settings)),
                 },
                 None => None,
@@ -1033,7 +1167,7 @@ impl PreviewState {
             self.sources.remove(0);
         }
         self.sources.push(source);
-        Ok(self.sources.len() - 1)
+        Ok(Some(self.sources.len() - 1))
     }
 
     fn warm_tile(&mut self, plan: &IdleTile) -> Option<WarmTile> {
@@ -1142,8 +1276,8 @@ impl PreviewState {
         hdr_view: crate::hdr::View,
         view: Option<usize>,
         tile_roi: Option<[f32; 4]>,
-    ) -> Result<Frame, String> {
-        let promotion = self.promotion.take();
+        promotion: Option<WarmTile>,
+    ) -> Result<Option<Frame>, String> {
         let started = Instant::now();
         let zero_copy_gpu = self.gpu.as_ref().is_some_and(|g| g.has_shared_device());
         // A new monitor's LittleCMS bounds depend only on its profile. Build them alongside
@@ -1161,6 +1295,9 @@ impl PreviewState {
             source?
         } else {
             self.source(job)?
+        };
+        let Some(at) = at else {
+            return Ok(None);
         };
         if let Some(warm) = promotion {
             if warm.source.ptr_eq(&Arc::downgrade(&self.sources[at].photo))
@@ -1209,7 +1346,7 @@ impl PreviewState {
                 .map_err(|e| e.to_string())?;
             let shown = crate::hdr::present(&image, &job.settings, hdr_view, monitor)?;
             self.last_stats = Some(WholeStats::new(job, shown.bins, shown.channels));
-            return Ok(Frame {
+            return Ok(Some(Frame {
                 id: job.id,
                 photo: job.photo,
                 resolution: job.resolution,
@@ -1227,7 +1364,7 @@ impl PreviewState {
                 gpu: None,
                 tile_uv: None,
                 full_size: (shown.width, shown.height),
-            });
+            }));
         }
         options.output = Output::Working;
         if !zero_copy_gpu && !soft_proof.enabled {
@@ -1235,7 +1372,7 @@ impl PreviewState {
                 if let Some(frame) = crate::basic_preview::render(pixels, &effective, monitor, &mut self.monitor)? {
                     let (height, width, _) = pixels.dim();
                     self.last_stats = Some(WholeStats::new(job, frame.bins, frame.channels));
-                    return Ok(Frame {
+                    return Ok(Some(Frame {
                         id: job.id,
                         photo: job.photo,
                         resolution: job.resolution,
@@ -1253,7 +1390,7 @@ impl PreviewState {
                         gpu: None,
                         tile_uv: None,
                         full_size: (width, height),
-                    });
+                    }));
                 }
             }
         }
@@ -1287,7 +1424,7 @@ impl PreviewState {
                     (bins, channels)
                 };
                 let (width, height) = (preview.presented.width, preview.presented.height);
-                return Ok(Frame {
+                return Ok(Some(Frame {
                     id: job.id,
                     photo: job.photo,
                     resolution: job.resolution,
@@ -1305,7 +1442,7 @@ impl PreviewState {
                     gpu: Some(preview),
                     tile_uv,
                     full_size,
-                });
+                }));
             }
             Some(Ok(crate::gpu_worker::PreviewGpuOutput::Host(image))) => {
                 let (hits, misses) = self.gpu.as_ref().map_or((0, 0), |gpu| gpu.counters(job.resolution));
@@ -1365,7 +1502,7 @@ impl PreviewState {
         };
         self.last_stats = Some(WholeStats::new(job, bins, converted.channels));
         let millis = started.elapsed().as_secs_f64() * 1000.0;
-        Ok(Frame {
+        Ok(Some(Frame {
             id: job.id,
             photo: job.photo,
             resolution: job.resolution,
@@ -1383,7 +1520,7 @@ impl PreviewState {
             gpu: None,
             tile_uv: None,
             full_size: (converted.width, converted.height),
-        })
+        }))
     }
 }
 
@@ -1443,12 +1580,12 @@ fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
     }
     let profile = grainy_cms::profile("Display P3").unwrap();
     let proof = crate::render::SoftProof::default();
-    let first = state.render(&job, Some(&profile), &proof, Default::default(), None, None).unwrap();
+    let first = state.render(&job, Some(&profile), &proof, Default::default(), None, None, None).unwrap().unwrap();
     assert_eq!((first.hits, first.misses), (0, 1), "one tone operation in the cold neutral frame");
     job.resolution = Resolution::Full;
-    state.render(&job, None, &proof, Default::default(), None, None).unwrap();
+    state.render(&job, None, &proof, Default::default(), None, None, None).unwrap().unwrap();
     job.resolution = Resolution::Fit;
-    let plain = state.render(&job, None, &proof, Default::default(), None, None).unwrap();
+    let plain = state.render(&job, None, &proof, Default::default(), None, None, None).unwrap().unwrap();
     assert_eq!((plain.hits, plain.misses), (1, 1));
     assert_eq!(plain.bins, first.bins);
     assert_eq!(plain.clipping, first.clipping);
@@ -1582,10 +1719,9 @@ fn preview_loop(shared: &Arc<Shared>) {
         let mut zoom_candidate = None;
         grainy_core::timing::preview_event(if tile_roi.is_some() { "worker_tile" } else { "worker_whole" }, job.id);
         let reply = match opening.and_then(|()| {
-            state.promotion = promotion;
-            caught(|| state.render(&job, monitor.as_ref(), &soft_proof, hdr_view, view, tile_roi))
+            caught(|| state.render(&job, monitor.as_ref(), &soft_proof, hdr_view, view, tile_roi, promotion))
         }) {
-            Ok(mut frame) => {
+            Ok(Some(mut frame)) => {
                 if view.is_some() && frame.gpu.is_some() {
                     zoom_candidate = Some(frame.original);
                 }
@@ -1621,6 +1757,12 @@ fn preview_loop(shared: &Arc<Shared>) {
                     frame.misses
                 );
                 Reply::Frame(Arc::new(frame))
+            }
+            Ok(None) => {
+                // Superseded by a newer preview or shutdown during source verification.
+                lock(&shared.queues).running -= 1;
+                shared.preview_ready.notify_one();
+                continue;
             }
             Err(message) => {
                 log::warn!("render of {} failed: {message}", job.path.display());

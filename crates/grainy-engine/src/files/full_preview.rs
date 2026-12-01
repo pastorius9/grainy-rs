@@ -27,7 +27,11 @@ fn content_digest(path: &Path, cancelled: impl Fn() -> bool) -> Option<[u8; 32]>
     // foreground worker, including replacements that preserve the file's stamp.
     let mut reader = BufReader::with_capacity(256 * 1024, File::open(path).ok()?);
     while !cancelled() {
-        let block = reader.fill_buf().ok()?;
+        let block = match reader.fill_buf() {
+            Ok(block) => block,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
         if block.is_empty() {
             return Some(hash.finalize().into());
         }
@@ -167,6 +171,31 @@ mod tests {
         assert_eq!(checks.get(), 2);
         let expected: [u8; 32] = Sha256::digest(bytes).into();
         assert_eq!(content_digest(&path, || false), Some(expected));
+    }
+
+    #[test]
+    fn cancelled_validation_never_returns_or_publishes_an_unverified_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("cancelled.dng");
+        std::fs::copy(grainy_testkit::root().join("golden/rawload/_files/bayer0.dng"), &path).unwrap();
+        let settings = grainy_core::defaults();
+        let pending = PreparedFull::load(&path, &settings).unwrap();
+        // Cancel after the first check: neither the unmodified file nor a modified copy may be used.
+        let calls = std::cell::Cell::new(0);
+        assert!(pending
+            .take_matching_while(&path, &settings, || {
+                calls.set(calls.get() + 1);
+                calls.get() >= 2
+            })
+            .is_none());
+        assert!(for_export(&path, &settings).is_none());
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        assert!(pending.take_matching_while(&path, &settings, || true).is_none());
+        assert!(for_export(&path, &settings).is_none());
     }
 
     #[test]
