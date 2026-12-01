@@ -548,23 +548,21 @@ pub fn show(ui: &mut Ui, cx: &mut AppContext) {
     if cx.state::<FilterBarState>().tab == Tab::Metadata {
         ensure_facets(cx);
     }
-    Panel::top("library_filter_bar")
-        .frame(Frame::new().fill(t::PANEL_BODY).stroke(Stroke::new(1.0, t::PANEL_HEADER_LINE)).inner_margin(Margin {
-            left: 15,
-            right: 15,
-            top: 3,
-            bottom: 4,
-        }))
+    let panel = Panel::top("library_filter_bar")
+        .frame(Frame::new().fill(t::BG).inner_margin(Margin { left: 15, right: 15, top: 5, bottom: 6 }))
         .show_separator_line(false)
         .resizable(false)
         .show(ui, |ui| draw_bar(ui, cx));
+    let r = panel.response.rect;
+    ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
+    ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, t::REGION_LINE));
 }
 
 fn tab_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
-    let font = if selected { t::bold(11.0) } else { t::font(11.0) };
-    let color = if selected { t::CHECKED_TEXT } else { t::TEXT };
+    let font = if selected { t::bold(12.0) } else { t::font(12.0) };
+    let color = if selected { t::CHECKED_TEXT } else { t::SECTION };
     let galley = widgets::galley(ui, label, font, color);
-    let size = Vec2::new((galley.size().x + 16.0).max(46.0), 21.0);
+    let size = Vec2::new((galley.size().x + 18.0).max(48.0), 26.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let fill = if selected {
         t::CHECKED
@@ -573,29 +571,25 @@ fn tab_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     } else {
         Color32::TRANSPARENT
     };
-    let border = if selected {
-        Some(t::CHECKED_BORDER)
+    let text_color = if selected {
+        t::CHECKED_TEXT
     } else if response.hovered() {
-        Some(t::BUTTON_BORDER)
+        t::TEXT
     } else {
-        None
+        t::SECTION
     };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(3),
-        fill,
-        border.map_or(Stroke::NONE, |c| Stroke::new(1.0, c)),
-        StrokeKind::Inside,
-    );
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+    }
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, text_color);
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, label));
     response
 }
 
 fn chip_button(ui: &mut Ui, label: &str, active: bool, accessible: &str) -> egui::Response {
     let color = if active { t::LIT } else { t::TEXT };
-    let galley = widgets::galley(ui, label, if active { t::bold(11.0) } else { t::font(11.0) }, color);
-    let size = Vec2::new((galley.size().x + 12.0).max(24.0), 21.0);
+    let galley = widgets::galley(ui, label, if active { t::bold(12.0) } else { t::font(12.0) }, color);
+    let size = Vec2::new((galley.size().x + 16.0).max(28.0), 26.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let fill = if active {
         t::CHECKED
@@ -604,21 +598,14 @@ fn chip_button(ui: &mut Ui, label: &str, active: bool, accessible: &str) -> egui
     } else {
         t::BUTTON
     };
-    let border = if active {
-        t::CHECKED_BORDER
-    } else if response.hovered() {
-        t::BUTTON_HOVER_BORDER
-    } else {
-        t::BUTTON_BORDER
-    };
-    ui.painter().rect(rect, CornerRadius::same(3), fill, Stroke::new(1.0, border), StrokeKind::Inside);
+    ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, accessible));
     response
 }
 
 fn swatch_button(ui: &mut Ui, color: Color32, active: bool, accessible: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(20.0, 21.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(24.0, 26.0), Sense::click());
     let bg = if active {
         t::CHECKED
     } else if response.hovered() {
@@ -626,19 +613,11 @@ fn swatch_button(ui: &mut Ui, color: Color32, active: bool, accessible: &str) ->
     } else {
         t::BUTTON
     };
-    let border = if active { t::LIT } else { t::BUTTON_BORDER };
-    ui.painter().rect(rect, CornerRadius::same(3), bg, Stroke::new(1.0, border), StrokeKind::Inside);
-    let dot = Rect::from_center_size(rect.center(), Vec2::splat(10.0));
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    let dot = Rect::from_center_size(rect.center(), Vec2::splat(12.0));
     ui.painter().rect_filled(dot, CornerRadius::same(3), color);
     if active {
-        ui.painter().rect_stroke(dot.expand(2.0), 2, Stroke::new(1.0, t::LIT), StrokeKind::Inside);
-    } else {
-        ui.painter().rect_stroke(
-            dot,
-            CornerRadius::same(3),
-            Stroke::new(1.0, Color32::from_black_alpha(120)),
-            StrokeKind::Inside,
-        );
+        ui.painter().rect_stroke(dot.expand(2.5), 3, Stroke::new(1.5, t::LIT), StrokeKind::Inside);
     }
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, accessible));
     response
@@ -656,8 +635,8 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
 
     // Row 1: Lightroom-style Filter Bar header (Text | Attribute | Metadata | None + controls)
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        widgets::label(ui, &tr("필터"), t::SECTION, 11.0);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        widgets::label(ui, &tr("필터"), t::MUTED, 12.0);
         ui.add_space(4.0);
         for (tab, label) in
             [(Tab::Text, "텍스트"), (Tab::Attribute, "속성"), (Tab::Metadata, "메타데이터"), (Tab::None, "없음")]
@@ -724,23 +703,13 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                     state.enabled = true;
                     changed = true;
                 }
-                let edit = ui
-                    .allocate_ui(Vec2::new(260.0, 24.0), |ui| {
-                        let frame = Frame::new()
-                            .fill(t::INPUT_BG)
-                            .stroke(Stroke::new(1.0, t::INPUT_BORDER))
-                            .inner_margin(Margin::symmetric(6, 3));
-                        egui::TextEdit::singleline(&mut state.text_query)
-                            .id_salt("filter_bar_text_input")
-                            .hint_text(egui::RichText::new(tr("검색어 입력…")).color(t::MUTED))
-                            .frame(frame)
-                            .desired_width(f32::INFINITY)
-                            .text_color(t::TEXT)
-                            .show(ui)
-                            .response
-                            .response
-                    })
-                    .inner;
+                let edit = widgets::line_edit_width(
+                    ui,
+                    "filter_bar_text_input",
+                    &mut state.text_query,
+                    &tr("검색어 입력…"),
+                    260.0,
+                );
                 if state.focus_text {
                     edit.request_focus();
                     state.focus_text = false;

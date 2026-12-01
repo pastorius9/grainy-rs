@@ -3,7 +3,7 @@
 //! built-in presets, the user's presets and the Adobe presets (their report as tooltip). A click on a folder opens
 //! it, on a film sets it (`change_film`), on a preset applies it.
 
-use eframe::egui::{self, CornerRadius, Rect, Sense, Ui, Vec2};
+use eframe::egui::{self, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::commands::presets::{self, PresetState};
 use crate::context::AppContext;
@@ -94,17 +94,23 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
         let state = cx.state::<PresetState>();
         let rows = rows(state);
         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 260.0), Sense::hover());
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, t::LIST_BG);
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(5),
+            t::LIST_BG,
+            Stroke::new(1.0, t::PANEL_HEADER_LINE),
+            StrokeKind::Inside,
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink(3.0)));
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for row in &rows {
-                let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
                 let selected = state.selected.as_deref() == Some(row.key().as_str());
                 if selected {
-                    ui.painter().rect_filled(rect, CornerRadius::ZERO, t::LIST_SELECTED);
+                    ui.painter().rect_filled(rect, CornerRadius::same(4), t::LIST_SELECTED);
                 } else if response.hovered() {
-                    ui.painter().rect_filled(rect, CornerRadius::ZERO, t::LIST_HOVER);
+                    ui.painter().rect_filled(rect, CornerRadius::same(4), t::LIST_HOVER);
                 }
                 let (depth, label, folder_open) = match row {
                     Row::Folder { key, title, depth } => (*depth, title.clone(), Some(state.open.contains(key))),
