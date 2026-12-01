@@ -9,6 +9,9 @@
 #import <IOKit/ps/IOPowerSources.h>
 #import <QuartzCore/CAMetalLayer.h>
 
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -534,34 +537,66 @@ API int32_t grainy_hdr_test_readback(uint16_t* samples) noexcept {
     }
 }
 
-API uint64_t grainy_idle_window_number(intptr_t view) {
-    NSView *owner = (__bridge NSView *)(reinterpret_cast<void *>(view));
-    NSInteger number = owner.window.windowNumber;
-    return number > 0 ? static_cast<uint64_t>(number) : 0;
+// The selector is optional on the 11.0 deployment target and older SDKs.
+@protocol GrainyPowerPolicy
+- (BOOL)isLowPowerModeEnabled;
+@end
+
+static bool idleSystemMemoryAvailable(uint64_t reserve) noexcept {
+    int pressure = 0;
+    size_t size = sizeof(pressure);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &size, nullptr, 0) != 0 ||
+        size != sizeof(pressure) || pressure != 1) return false; // normal memory pressure
+
+    mach_port_t host = mach_host_self();
+    vm_statistics64_data_t stats{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t pageSize = 0;
+    bool ok = host_page_size(host, &pageSize) == KERN_SUCCESS &&
+        host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count) == KERN_SUCCESS;
+    mach_port_deallocate(mach_task_self(), host);
+    return ok && (uint64_t(stats.free_count) + stats.inactive_count) * pageSize >= reserve;
 }
 
-API bool grainy_idle_tile_budget(unsigned, unsigned, uint64_t window) {
+API uint64_t grainy_idle_window_number(intptr_t view) noexcept {
     @autoreleasepool {
-        if (window) {
-            if (!NSRunningApplication.currentApplication.active) return false;
-            NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-                kCGWindowListOptionIncludingWindow, static_cast<CGWindowID>(window)));
-            NSDictionary *info = windows.firstObject;
-            if (![info[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]) return false;
+        @try {
+            NSView *owner = (__bridge NSView *)(reinterpret_cast<void *>(view));
+            NSInteger number = owner.window.windowNumber;
+            return number > 0 ? static_cast<uint64_t>(number) : 0;
+        } @catch (NSException*) {
+            return 0;
         }
-        CFTypeRef sources = IOPSCopyPowerSourcesInfo();
-        if (!sources) return false;
-        CFStringRef source = IOPSGetProvidingPowerSourceType(sources);
-        bool ac = source && CFEqual(source, CFSTR("AC Power"));
-        CFRelease(sources);
-        if (!ac) return false;
-        if (@available(macOS 12.0, *)) {
-            if (NSProcessInfo.processInfo.lowPowerModeEnabled) return false;
+    }
+}
+
+// The Rust caller borrows the actual Metal device from the shared wgpu adapter.
+API bool grainy_metal_idle_tile_budget(const void *device, uint64_t window) noexcept {
+    @autoreleasepool {
+        @try {
+            if (window) {
+                if (!NSRunningApplication.currentApplication.active) return false;
+                NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+                    kCGWindowListOptionIncludingWindow, static_cast<CGWindowID>(window)));
+                NSDictionary *info = windows.firstObject;
+                if (![info[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]) return false;
+            }
+            CFTypeRef sources = IOPSCopyPowerSourcesInfo();
+            if (!sources) return false;
+            CFStringRef source = IOPSGetProvidingPowerSourceType(sources);
+            bool ac = source && CFEqual(source, CFSTR("AC Power"));
+            CFRelease(sources);
+            if (!ac) return false;
+            NSProcessInfo *process = NSProcessInfo.processInfo;
+            if ([process respondsToSelector:@selector(isLowPowerModeEnabled)] &&
+                [(id<GrainyPowerPolicy>)process isLowPowerModeEnabled]) return false;
+            constexpr uint64_t reserve = 1ull << 30;
+            id<MTLDevice> gpu = (__bridge id<MTLDevice>)device;
+            uint64_t budget = gpu.recommendedMaxWorkingSetSize;
+            uint64_t used = gpu.currentAllocatedSize;
+            return budget > used && budget - used >= reserve && idleSystemMemoryAvailable(reserve);
+        } @catch (NSException*) {
+            return false;
         }
-        NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
-        if (devices.count != 1) return false;
-        id<MTLDevice> gpu = devices.firstObject;
-        return gpu.recommendedMaxWorkingSetSize > gpu.currentAllocatedSize &&
-            gpu.recommendedMaxWorkingSetSize - gpu.currentAllocatedSize >= (1ull << 30);
     }
 }

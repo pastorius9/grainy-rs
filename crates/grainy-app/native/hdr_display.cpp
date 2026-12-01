@@ -343,7 +343,7 @@ API void grainy_shell_notify_updated(const wchar_t* path) noexcept {
 }
 
 // WDDM's current local-memory budget for this process, on the preview adapter.
-API bool grainy_idle_tile_budget(unsigned vendor, unsigned device, uint64_t window) {
+API bool grainy_idle_tile_budget(unsigned vendor, unsigned device, uint64_t window) noexcept {
     if (window) {
         HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window));
         if (GetForegroundWindow() != hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
