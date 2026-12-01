@@ -15,11 +15,14 @@ pub(crate) fn store(db: &rusqlite::Connection, id: i64, recipe: &Value) -> rusql
             WHEN NEW.virtual_source IS NOT NULL AND NEW.rs_import_start IS NULL
             BEGIN
                 UPDATE photos SET rs_import_start=(
-                    SELECT p.rs_import_start FROM photos p
-                    WHERE p.id<>NEW.id AND p.path=NEW.path
-                      AND p.name || ' · 사본'=NEW.name AND p.extras=NEW.extras AND p.metadata=NEW.metadata
-                    ORDER BY (p.edits=NEW.edits) DESC,(p.id=NEW.virtual_source) DESC,p.id
-                    LIMIT 1
+                    SELECT CASE WHEN count(DISTINCT coalesce(recipe,''))=1 THEN min(recipe) END
+                    FROM (
+                        SELECT p.rs_import_start recipe, dense_rank() OVER (ORDER BY (p.edits=NEW.edits) DESC) fit
+                        FROM photos p WHERE p.id<>NEW.id AND p.path=NEW.path
+                          AND coalesce(nullif(p.virtual_source,0),p.id)=NEW.virtual_source
+                          AND p.name || ' · 사본'=NEW.name AND p.extras IS NEW.extras AND p.metadata IS NEW.metadata
+                          AND p.rating IS NEW.rating AND p.flag IS NEW.flag AND p.keywords IS NEW.keywords AND p.label IS NEW.label
+                    ) WHERE fit=1
                 ) WHERE id=NEW.id;
             END;",
         )?;
@@ -73,7 +76,14 @@ pub(super) fn preserve(catalog: &Catalog, id: i64, start: &Settings) -> grainy_c
     Ok(())
 }
 
-fn first_edit(catalog: &Catalog, row: &Value) -> Result<Option<Settings>, String> {
+fn first_edit(catalog: &Catalog, row: &Value, loaded: Option<&[HistoryEntry]>) -> Result<Option<Settings>, String> {
+    if let Some(entries) = loaded {
+        return Ok(entries
+            .iter()
+            .rev()
+            .find(|e| !e.label.starts_with(HISTORY_PREFIX))
+            .and_then(|e| e.settings.clone()));
+    }
     let db = catalog.connection();
     let payload: Option<String> = db
         .query_row(
@@ -133,15 +143,26 @@ pub(super) struct Start {
 }
 
 pub(super) fn read(catalog: &Catalog, row: &Value) -> Result<Option<Start>, String> {
+    read_loaded(catalog, row, None)
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Records<'a> {
+    pub history: Option<&'a [HistoryEntry]>,
+    pub stacks: &'a Value,
+}
+
+pub(super) fn read_loaded(
+    catalog: &Catalog,
+    row: &Value,
+    records: Option<Records<'_>>,
+) -> Result<Option<Start>, String> {
     let path = Path::new(row["path"].as_str().unwrap_or_default());
     if !crate::commands::raw::is_raw_path(path) {
         return Ok(None);
     }
     let mut pending = None;
-    let mut base = recover(catalog, row, path, true, &mut pending)?;
-    // Local work is always cleared by Reset, including imported third-party edits.
-    base.set("masks", json!([]));
-    base.set("retouch", json!([]));
+    let base = recover(catalog, row, path, true, &mut pending, records)?;
     Ok(Some(Start { settings: base, pending }))
 }
 
@@ -151,55 +172,90 @@ fn recover(
     path: &Path,
     follow_master: bool,
     pending: &mut Option<DngExposure>,
+    records: Option<Records<'_>>,
 ) -> Result<Settings, String> {
-    if let Some(text) = row[COLUMN].as_str() {
-        let recipe: Value = serde_json::from_str(text).map_err(err)?;
+    if let Some(recipe) =
+        row[COLUMN].as_str().and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_object)
+    {
         if let Some(reference) = recipe.get("lightroom") {
-            return crate::commands::lightroom::import::raw_start(catalog, reference);
-        }
-        if let Some(delta) = recipe["legacy"].as_object() {
+            if let Ok(base) = crate::commands::lightroom::import::raw_start(catalog, reference) {
+                return Ok(base);
+            }
+            // A partially restored archive can still have its original before-state in history.
+        } else if let Some(delta) = recipe["legacy"].as_object() {
             let mut base = grainy_core::defaults();
             base.0.extend(delta.clone());
             return Ok(base);
+        } else {
+            return from_recipe(&recipe, path);
         }
-        return from_recipe(&recipe, path);
     }
     // Lightroom's historical rows are after-states from before Grainy import. Only the
     // first Grainy edit is a before-state. The Lightroom timestamp is unrelated to Grainy edits.
     let db = catalog.connection();
-    if db.table_exists(None, "lightroom_import_items").map_err(err)?
-        && db
+    if row["info"]["raw_default_applied"].is_null() && db.table_exists(None, "lightroom_import_items").map_err(err)? {
+        let item: Option<(String, String)> = db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM lightroom_import_items WHERE photo_id=?)",
+                "SELECT source_key,source_id FROM lightroom_import_items WHERE photo_id=? LIMIT 1",
                 [row["id"].as_i64()],
-                |r| r.get::<_, bool>(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map_err(err)?
-    {
-        return Ok(first_edit(catalog, row)?.unwrap_or_else(|| settings_value(&row["settings"])));
+            .optional()
+            .map_err(err)?;
+        if let Some((source, image)) = item {
+            return Ok(first_edit(catalog, row, records.and_then(|r| r.history))?
+                .or_else(|| crate::commands::lightroom::import::legacy_raw_start(catalog, &source, &image, row))
+                .unwrap_or_else(|| settings_value(&row["settings"])));
+        }
     }
     if let Some(master) = row["virtual_source"].as_i64().filter(|_| follow_master) {
-        if let Some(source) = catalog.photo(master).map_err(err)?.filter(|p| p["path"] == row["path"]) {
-            return recover(catalog, &source, path, false, pending);
+        if let Some(source) = catalog
+            .photo(master)
+            .map_err(err)?
+            .filter(|p| p["path"] == row["path"] && p["imported"].as_str() <= row["imported"].as_str())
+        {
+            return recover(catalog, &source, path, false, pending, None);
         }
     }
     let info = &row["info"];
     let notes = info["raw_default_applied"].as_array();
-    // No edit timestamp on an original means the row still contains the import result.
-    if row["user_metadata"]["_last_edit_time"].is_null() && row["virtual_source"].is_null() {
+    let first = first_edit(catalog, row, records.and_then(|r| r.history))?;
+    // User metadata can be replaced by XMP. A saved before-state survives that operation.
+    if first.is_none() && row["user_metadata"]["_last_edit_time"].is_null() && row["virtual_source"].is_null() {
         return Ok(settings_value(&row["settings"]));
     }
-    if let Some(first) = first_edit(catalog, row)? {
-        return Ok(first);
-    }
-    // Clearing history does not clear undo. Its oldest surviving before-state is the next best evidence.
-    let stacks = catalog.preference(&format!("undo:{}", row["id"]), Value::Null).map_err(err)?;
-    if let Some(first) = stacks["undo"]
-        .as_array()
-        .and_then(|list| list.first())
-        .filter(|_| stacks["undo"].as_array().is_some_and(|list| list.len() < crate::state::UNDO_LIMIT))
-    {
-        return Ok(settings_value(first));
+    let saved;
+    let stacks = if let Some(records) = records {
+        records.stacks
+    } else {
+        saved = catalog.preference(&format!("undo:{}", row["id"]), Value::Null).map_err(err)?;
+        &saved
+    };
+    let undo = stacks["undo"].as_array().filter(|list| !list.is_empty() && list.len() < crate::state::UNDO_LIMIT);
+    let evidence = match (first, undo) {
+        (Some(first), Some(undo)) => {
+            let oldest_undo = settings_value(&undo[0]);
+            if !crate::state::settings_eq(&first, &oldest_undo) {
+                let count = if let Some(history) = records.and_then(|r| r.history) {
+                    history.len() as i64
+                } else {
+                    db.query_row("SELECT count(*) FROM history WHERE photo_id=?", [row["id"].as_i64()], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .map_err(err)?
+                };
+                Some(if count < undo.len() as i64 { oldest_undo } else { first })
+            } else {
+                Some(first)
+            }
+        }
+        (first, undo) => first.or_else(|| undo.map(|list| settings_value(&list[0]))),
+    };
+    let builtin_only = notes.is_some_and(|n| n.len() == 1 && n[0] == "RAW 기본 현상");
+    if !builtin_only {
+        if let Some(initial) = &evidence {
+            return Ok(initial.clone());
+        }
     }
     if notes.is_none() && info["decoder"].is_null() {
         return Ok(normalized(&Map::new()));
@@ -223,11 +279,36 @@ fn recover(
             .map_err(err)
     };
     let mut base = resolve(info)?;
+    // A built-in-only history row is usable even after opening the image refreshed its ISO.
+    // All built-in keys other than exposure and the two ISO-dependent controls must agree.
+    if let Some(old) = evidence.as_ref().filter(|_| builtin_only) {
+        let ev = old.f64("exposure");
+        if (ev == base.f64("exposure")
+            || (path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dng")) && ev == 0.75))
+            && old.0.iter().all(|(k, v)| {
+                matches!(k.as_str(), "exposure" | "noise_color" | "noise_luma") || crate::state::py_eq(v, base.value(k))
+            })
+        {
+            // When ISO is known, a later isolated noise edit cannot become an import default.
+            if raw_defaults::iso_value(info).is_none() {
+                return Ok(old.clone());
+            }
+            base.set("exposure", ev);
+            return Ok(base);
+        }
+    }
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) && info["linear_raw"].is_null() {
         let mut linear_info = info.clone();
         linear_info["linear_raw"] = true.into();
         let linear = resolve(&linear_info)?.f64("exposure");
         let mosaic = base.f64("exposure");
+        if let Some(initial) = evidence.filter(|_| builtin_only) {
+            let ev = initial.f64("exposure");
+            if ev == linear || ev == mosaic {
+                base.set("exposure", ev);
+                return Ok(base);
+            }
+        }
         if linear != mosaic {
             let offline = row["settings"]["exposure"].as_f64().unwrap_or(mosaic);
             *pending = Some(DngExposure::probe(path, linear, mosaic, offline));
@@ -235,4 +316,38 @@ fn recover(
         }
     }
     Ok(base)
+}
+
+#[cfg(test)]
+mod pending_tests {
+    use super::*;
+
+    #[test]
+    fn slow_original_hides_only_the_unknown_light_and_reset_never_overwrites_a_later_edit() {
+        let scratch = tempfile::tempdir().unwrap();
+        let catalog = Catalog::new(scratch.path()).unwrap();
+        let path = scratch.path().join("offline.dng");
+        let id = catalog.add(path.to_str().unwrap(), None, None, false).unwrap();
+        let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+        doc.refresh_now().unwrap();
+        doc.edit.set("exposure", 2.);
+        doc.edit.set("contrast", 47.);
+        doc.edit.commit("Test");
+        doc.flush().unwrap();
+        let kind = Arc::new(std::sync::OnceLock::new());
+        doc.edit.pending_exposure = Some(DngExposure { kind: kind.clone(), linear: 0.75, mosaic: 1.5, offline: 2. });
+        assert!(!doc.edit.changed().contains_key("exposure"));
+        assert!(doc.edit.changed().contains_key("contrast"));
+        doc.reset_open().unwrap();
+        assert!(doc.deferred_resets.contains_key(&(id as u64)));
+        doc.edit.set("contrast", 13.);
+        doc.edit.commit("Test");
+        doc.flush().unwrap();
+        kind.set(Some(true)).unwrap();
+        doc.flush().unwrap();
+        assert_eq!(doc.edit.settings().f64("contrast"), 13.);
+        assert_eq!(doc.edit.origin().f64("exposure"), 0.75);
+        assert!(doc.edit.changed().contains_key("exposure"));
+        assert!(doc.deferred_resets.is_empty());
+    }
 }

@@ -222,6 +222,7 @@ struct Overlay {
 struct DeferredReset {
     start: origin::Start,
     token: String,
+    version: u64,
     label: String,
 }
 
@@ -644,6 +645,10 @@ impl CatalogDocument {
 
     /// Port of `activate`'s reads: the stored settings and the `undo:{id}` stacks.
     fn load(&mut self, id: u64) -> Result<EditState, String> {
+        self.load_with_history(id, None)
+    }
+
+    fn load_with_history(&mut self, id: u64, history: Option<&[HistoryEntry]>) -> Result<EditState, String> {
         if let Some(edit) = self.memory.remove(&id) {
             return Ok(edit);
         }
@@ -654,7 +659,8 @@ impl CatalogDocument {
             state.get(key).and_then(Value::as_array).map(|a| a.iter().map(settings_value).collect()).unwrap_or_default()
         };
         let mut edit = EditState::with_stacks(settings, stack("undo"), stack("redo"));
-        if let Some(base) = origin::read(&self.catalog, &row)? {
+        if let Some(base) = origin::read_loaded(&self.catalog, &row, Some(origin::Records { history, stacks: &state }))?
+        {
             edit.set_origin(base.settings);
             edit.pending_exposure = base.pending;
             edit.poll_exposure();
@@ -676,40 +682,52 @@ impl CatalogDocument {
         let ready: Vec<_> =
             self.deferred_resets.iter().filter_map(|(&id, r)| Some((id, r.start.pending.as_ref()?.ready()?))).collect();
         for (id, ev) in ready {
-            let request = self.deferred_resets.remove(&id).expect("ready reset");
-            if self.reset_token(id)?.as_ref() != Some(&request.token) {
+            let request = &self.deferred_resets[&id];
+            if self.reset_token(id)?.as_ref() != Some(&request.token)
+                || self.versions.get(&id).copied().unwrap_or(0) != request.version
+            {
+                self.deferred_resets.remove(&id);
                 continue;
             }
-            let mut base = request.start.settings;
+            let label = request.label.clone();
+            let mut base = request.start.settings.clone();
             base.set("exposure", ev);
             if self.current_id() == id {
                 if !self.edit.dirty() && !self.edit.has_journal() {
-                    self.edit.replace(base, &request.label);
+                    self.edit.reset_to(base, &label);
                 }
             } else {
-                self.edit_photo(id, &base, &request.label)?;
+                self.edit_photo(id, &crate::state::full_reset_settings(base), &label)?;
             }
+            self.deferred_resets.remove(&id);
         }
         Ok(())
     }
 
-    fn refresh_history(&mut self) {
-        self.history.clear();
-        let Some(open) = &self.open else { return };
-        match self.catalog.develop_history(open.id as i64) {
-            Ok(rows) => {
-                for row in rows {
-                    let label = row["label"].as_str().unwrap_or("").to_owned();
-                    let shown = if label.starts_with(HISTORY_PREFIX) { label } else { format!("{label} 이전") };
-                    self.history.push(HistoryEntry {
+    fn history_for(&self, id: u64) -> Vec<HistoryEntry> {
+        match self.catalog.develop_history(id as i64) {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    let label = row["label"].as_str().unwrap_or("");
+                    let shown =
+                        if label.starts_with(HISTORY_PREFIX) { label.to_owned() } else { format!("{label} 이전") };
+                    HistoryEntry {
                         label: shown,
                         created: row["created"].as_str().unwrap_or("").to_owned(),
                         settings: Some(settings_value(&row["settings"])),
-                    });
-                }
+                    }
+                })
+                .collect(),
+            Err(error) => {
+                log::warn!("cannot read the history: {error}");
+                Vec::new()
             }
-            Err(error) => log::warn!("cannot read the history: {error}"),
         }
+    }
+
+    fn refresh_history(&mut self) {
+        self.history = self.open.as_ref().map(|p| self.history_for(p.id)).unwrap_or_default();
     }
 
     fn bump(&mut self, id: u64) {
@@ -836,11 +854,12 @@ impl Document for CatalogDocument {
         }
         self.selection = BTreeSet::from([entry.id]);
         self.selection_anchor = Some(entry.id);
-        match self.load(entry.id) {
+        let history = self.history_for(entry.id);
+        match self.load_with_history(entry.id, Some(&history)) {
             Ok(edit) => {
                 self.edit = edit;
                 self.open = Some(entry);
-                self.refresh_history();
+                self.history = history;
                 true
             }
             Err(message) => {
@@ -989,6 +1008,10 @@ impl Document for CatalogDocument {
         }
     }
 
+    fn pending_origin(&self) -> bool {
+        self.edit.pending_exposure.is_some() || !self.deferred_resets.is_empty()
+    }
+
     fn flush(&mut self) -> Result<(), String> {
         self.poll_resets()?;
         let Some(id) = self.open.as_ref().map(|o| o.id) else { return Ok(()) };
@@ -1074,16 +1097,24 @@ impl Document for CatalogDocument {
                 if let Some(ev) = probe.ready() {
                     start.settings.set("exposure", ev);
                 } else if let Some(token) = self.reset_token(id)? {
-                    self.deferred_resets.insert(id, DeferredReset { start, token, label: label.to_owned() });
+                    self.deferred_resets.insert(
+                        id,
+                        DeferredReset {
+                            start,
+                            token,
+                            version: self.versions.get(&id).copied().unwrap_or(0),
+                            label: label.to_owned(),
+                        },
+                    );
                     return Ok(());
                 }
             }
             // Own-camera settings bypass the fit used by copy/paste.
             if current {
-                self.edit.replace(start.settings, label);
+                self.edit.reset_to(start.settings, label);
                 self.flush()?;
             } else {
-                self.edit_photo(id, &start.settings, label)?;
+                self.edit_photo(id, &crate::state::full_reset_settings(start.settings), label)?;
             }
         } else {
             self.edit_photos(&[id], &[grainy_core::defaults()], label)?;
@@ -1756,65 +1787,7 @@ pub mod import {
 }
 
 #[cfg(test)]
-#[test]
-fn raw_reset_copied_camera_imports_restore_exact_pixels() {
-    let Some(folder) = std::env::var_os("GRAINY_RESET_SAMPLES") else { return };
-    let scratch = tempfile::tempdir().unwrap();
-    let catalog = Catalog::new(scratch.path()).unwrap();
-    let mut paths: Vec<_> = std::fs::read_dir(folder).unwrap().map(|p| p.unwrap().path()).collect();
-    paths.sort();
-    assert!(!paths.is_empty());
-    for path in paths {
-        let (pixels, _, settings) = import::preview(&path, &[]).unwrap();
-        let initial = settings.unwrap();
-        let report =
-            import::import_files(&catalog, std::slice::from_ref(&path), &[], &AtomicBool::new(false), &|_, _, _| {})
-                .unwrap();
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        let mut doc = CatalogDocument::with_catalog(Catalog::new(scratch.path()).unwrap()).unwrap();
-        let mut edit = doc.load(report.added[0] as u64).unwrap();
-        assert!(edit.changed().is_empty(), "{path:?}");
-        edit.set("exposure", -2);
-        edit.commit("Exposure");
-        edit.reset();
-        assert!(crate::state::settings_eq(edit.settings(), &initial), "{path:?}");
-        assert!(edit.changed().is_empty());
-        assert!(edit.undo());
-        assert_eq!(edit.settings().f64("exposure"), -2.0);
-        assert!(edit.redo());
-        let loaded = grainy_engine::files::library::import_source(&path, edit.settings()).unwrap();
-        let size = |k: &str| loaded.metadata.get(k).and_then(Value::as_f64).unwrap_or_default();
-        let space = if initial.str("working_space") == "ProPhoto" { "ProPhoto RGB" } else { "sRGB" };
-        let options = grainy_engine::Options {
-            output: grainy_engine::Output::Named(space),
-            original_size: Some((size("width"), size("height"))),
-            ..Default::default()
-        };
-        let image = grainy_engine::develop(loaded.photo.source(), &edit.settings().0, &options).unwrap();
-        assert_eq!(pixels, image.mapv(|v| (v.clamp(0.0, 1.0) * 255.0) as u8), "{path:?}");
-    }
-}
-
-#[cfg(test)]
-#[test]
-fn virtual_raw_copy_retains_import_defaults_after_source_removal() {
-    let scratch = tempfile::tempdir().unwrap();
-    let cat = Catalog::new(scratch.path().join("library")).unwrap();
-    let file = scratch.path().join("photo.dng");
-    let path = file.to_str().unwrap();
-    let mut base = grainy_core::defaults();
-    base.set("raw_kelvin", 4090.0);
-    let extras = origin::recipe(&json!({}), &file, &base).unwrap();
-    let id = cat.add(path, Some(&base), None, false).unwrap();
-    origin::store(cat.connection(), id, &extras).unwrap();
-    assert_eq!(cat.add(path, None, None, false).unwrap(), id);
-    let copy = cat.virtual_copy(id).unwrap();
-    cat.remove_photos(&[id]).unwrap();
-    let mut doc = CatalogDocument::with_catalog(cat).unwrap();
-    let edit = doc.load(copy as u64).unwrap();
-    assert_eq!(edit.origin().f64("raw_kelvin"), 4090.0);
-    assert!(!edit.changed().contains_key("raw_kelvin"));
-}
+mod origin_tests;
 
 #[cfg(test)]
 #[test]

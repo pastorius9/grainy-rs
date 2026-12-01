@@ -826,6 +826,41 @@ pub(crate) fn raw_start(catalog: &grainy_catalog::Catalog, reference: &Value) ->
     Ok(translated.map_or_else(defaults, |t| t.settings))
 }
 
+/// Older catalogues did not identify the archived Develop version used by a particular
+/// import. Recover it only when the archived image, conversion decision and version agree.
+pub(crate) fn legacy_raw_start(
+    catalog: &grainy_catalog::Catalog,
+    source: &str,
+    image: &str,
+    photo: &Value,
+) -> Option<grainy_core::Settings> {
+    let db = catalog.connection();
+    let single = |sql: &str, args: &[&dyn rusqlite::ToSql]| -> Option<Value> {
+        let mut statement = db.prepare_cached(sql).ok()?;
+        let mut rows = statement.query(args).ok()?;
+        let payload: String = rows.next().ok()??.get(0).ok()?;
+        if rows.next().ok()?.is_some() {
+            return None;
+        }
+        serde_json::from_str(&payload).ok()
+    };
+    let image_row = single(
+        "SELECT payload FROM lightroom_archive WHERE source_key=? AND kind='Adobe_images' AND source_id=? LIMIT 2",
+        &[&source, &image],
+    )?;
+    let original_time = grainy_adobe::history::adobe_time(get(&image_row, "touchTime"));
+    if original_time.as_deref() == photo["user_metadata"]["_last_edit_time"].as_str() {
+        return photo["settings"].as_object().map(grainy_core::settings::normalized);
+    }
+    let convert = single("SELECT DISTINCT CASE json_extract(summary,'$.convert_edits') WHEN 0 THEN 'false' WHEN 1 THEN 'true' ELSE 'null' END FROM lightroom_import_runs WHERE source_key=? LIMIT 2", &[&source])?;
+    if !convert.as_bool()? {
+        return Some(grainy_core::defaults());
+    }
+    let settings = single("SELECT payload FROM lightroom_archive WHERE source_key=? AND kind='Adobe_imageDevelopSettings' AND CAST(json_extract(payload,'$.image') AS TEXT)=? LIMIT 2", &[&source, &image])?;
+    let orientation = lua_of(&image_row["orientation"]);
+    history::decode_row(&settings, true, orientation.as_ref(), &mut Warnings::default()).ok()?.map(|t| t.settings)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn photos(
     source: &Source,
