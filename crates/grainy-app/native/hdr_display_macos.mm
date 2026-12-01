@@ -11,6 +11,7 @@
 
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -551,8 +552,8 @@ static bool idleSystemMemoryAvailable(uint64_t reserve) noexcept {
     mach_port_t host = mach_host_self();
     vm_statistics64_data_t stats{};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    vm_size_t pageSize = 0;
-    bool ok = host_page_size(host, &pageSize) == KERN_SUCCESS &&
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    bool ok = pageSize > 0 &&
         host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count) == KERN_SUCCESS;
     mach_port_deallocate(mach_task_self(), host);
     return ok && (uint64_t(stats.free_count) + stats.inactive_count) * pageSize >= reserve;
