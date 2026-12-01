@@ -109,9 +109,9 @@ impl Kind {
             Kind::Nav => 38.0,
             _ if t::in_develop_column(ui) => {
                 if t::compact_height(ui.ctx()) {
-                    24.0
+                    23.0
                 } else {
-                    27.0
+                    26.0
                 }
             }
             _ => t::CONTROL_HEIGHT,
@@ -128,11 +128,12 @@ pub struct Button<'a> {
     pub enabled: bool,
     pub width: Option<f32>,
     pub height: Option<f32>,
+    pub font_size: Option<f32>,
 }
 
 impl<'a> Button<'a> {
     pub fn new(text: &'a str) -> Self {
-        Self { text, kind: Kind::Normal, checked: false, enabled: true, width: None, height: None }
+        Self { text, kind: Kind::Normal, checked: false, enabled: true, width: None, height: None, font_size: None }
     }
     pub fn kind(mut self, kind: Kind) -> Self {
         self.kind = kind;
@@ -154,6 +155,10 @@ impl<'a> Button<'a> {
         self.height = Some(height);
         self
     }
+    pub fn font_size(mut self, size: f32) -> Self {
+        self.font_size = Some(size);
+        self
+    }
 
     /// The button's size for its text.
     pub fn size(&self, ui: &Ui) -> Vec2 {
@@ -164,10 +169,11 @@ impl<'a> Button<'a> {
     }
 
     fn font(&self) -> FontId {
+        let size = self.font_size.unwrap_or(t::FONT_SIZE);
         if self.kind == Kind::Primary || self.checked {
-            t::bold(t::FONT_SIZE)
+            t::bold(size)
         } else {
-            t::font(t::FONT_SIZE)
+            t::font(size)
         }
     }
 
@@ -223,7 +229,7 @@ impl<'a> Button<'a> {
             StrokeKind::Inside,
         );
         let pad_x = self.kind.pad_x(ui);
-        let max_width = (paint_rect.width() - if self.kind == Kind::Nav { 2.0 * pad_x } else { 8.0 }).max(4.0);
+        let max_width = (paint_rect.width() - if self.kind == Kind::Nav { 2.0 * pad_x } else { 6.0 }).max(4.0);
         let mut label = galley(ui, self.text, self.font(), text);
         if label.size().x > max_width {
             label = elided(ui, self.text, self.font(), text, max_width);
@@ -384,16 +390,17 @@ pub fn elided_middle(ui: &Ui, text: &str, font: FontId, color: Color32, width: f
     galley(ui, fitted.as_ref(), font, color)
 }
 
-/// Buttons side by side with no gap, filling `width` in equal parts (a row of QPushButtons in a QHBoxLayout
-/// whose borders meet). Returns the index of the clicked button.
+/// Buttons side by side with `gap` between them, filling `width` evenly with exact right-edge alignment.
+/// Returns the index of the clicked button.
 pub fn button_row(ui: &mut Ui, buttons: &[Button<'_>], width: f32, gap: f32) -> Option<usize> {
-    let count = buttons.len().max(1) as f32;
-    let each = ((width - gap * (count - 1.0)) / count).floor();
+    let n = buttons.len().max(1);
+    let each = ((width - gap * (n - 1) as f32) / n as f32).floor().max(12.0);
     let mut clicked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for (i, b) in buttons.iter().enumerate() {
-            if b.width(each).show(ui).clicked() {
+            let w = if i + 1 == n { (width - (each + gap) * i as f32).max(each) } else { each };
+            if b.width(w).show(ui).clicked() {
                 clicked = Some(i);
             }
         }
@@ -420,9 +427,9 @@ pub fn section(ui: &mut Ui, text: &str) {
     let compact_h = t::compact_height(ui.ctx());
     let (above, below) = if t::in_develop_column(ui) {
         if compact_h {
-            (5.0, 2.0)
+            (4.0, 1.0)
         } else {
-            (10.0, 4.0)
+            (6.0, 2.0)
         }
     } else {
         (10.0, 4.0)
@@ -449,11 +456,57 @@ pub fn label(ui: &mut Ui, text: &str, color: Color32, size: f32) -> Response {
 pub fn arrow(ui: &Ui, center: Pos2, open: bool, color: Color32) {
     let stroke = Stroke::new(1.5, color);
     let points = if open {
-        vec![center + Vec2::new(-3.8, -1.8), center + Vec2::new(0.0, 2.2), center + Vec2::new(3.8, -1.8)]
+        vec![center + Vec2::new(-3.6, -1.7), center + Vec2::new(0.0, 2.0), center + Vec2::new(3.6, -1.7)]
     } else {
-        vec![center + Vec2::new(-1.8, -3.8), center + Vec2::new(2.2, 0.0), center + Vec2::new(-1.8, 3.8)]
+        vec![center + Vec2::new(-1.7, -3.6), center + Vec2::new(2.0, 0.0), center + Vec2::new(-1.7, 3.6)]
     };
     ui.painter().add(Shape::line(points, stroke));
+}
+
+/// Thin vector chevron painter for [`egui::ComboBox`] menus, matching panel chevrons.
+pub fn combo_chevron(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, is_open: bool) {
+    let color = if is_open || visuals.fg_stroke.color == t::CHECKED_TEXT { visuals.fg_stroke.color } else { t::MUTED };
+    let c = rect.center();
+    let stroke = Stroke::new(1.5, color);
+    let points = if is_open {
+        vec![c + Vec2::new(-3.6, 1.7), c + Vec2::new(0.0, -2.0), c + Vec2::new(3.6, 1.7)]
+    } else {
+        vec![c + Vec2::new(-3.6, -1.7), c + Vec2::new(0.0, 2.0), c + Vec2::new(3.6, -1.7)]
+    };
+    ui.painter().add(Shape::line(points, stroke));
+}
+
+/// A [`egui::ComboBox`] styled with the Viewfinder thin chevron icon.
+pub fn combo_box(id_salt: impl std::hash::Hash + std::fmt::Debug) -> egui::ComboBox<'static> {
+    egui::ComboBox::from_id_salt(id_salt).icon(combo_chevron)
+}
+
+/// An [`egui::Atom`] drawing the thin right-pointing chevron for submenu entries.
+fn submenu_chevron_atom() -> egui::Atom<'static> {
+    egui::AtomKind::closure(|ui, _args| {
+        let size = Vec2::splat(ui.spacing().icon_width);
+        egui::IntoSizedResult {
+            intrinsic_size: size,
+            sized: egui::SizedAtomKind::Paint {
+                paint: Arc::new(|ui: &Ui, args: egui::AtomPaintArgs| {
+                    let color = if args.fallback_text_color == t::CHECKED_TEXT { t::CHECKED_TEXT } else { t::MUTED };
+                    arrow(ui, args.rect.center(), false, color);
+                }),
+                size,
+            },
+        }
+    })
+    .into()
+}
+
+/// A submenu item inside a popup menu, using the Viewfinder thin right chevron instead of a filled triangle.
+pub fn submenu<R>(
+    ui: &mut Ui,
+    label: impl Into<egui::WidgetText>,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> (Response, Option<egui::InnerResponse<R>>) {
+    let button = egui::Button::new(label).right_text(submenu_chevron_atom());
+    egui::containers::menu::SubMenuButton::from_button(button).ui(ui, content)
 }
 
 /// `QToolButton#foldout`: a chevron and title that show or hide what follows.
@@ -464,15 +517,15 @@ pub fn foldout(ui: &mut Ui, title: &str, open: &mut bool) -> Response {
     let base_color = if in_dev { t::SECTION } else { t::TEXT };
     let height = if in_dev {
         if compact_h {
-            20.0
+            19.0
         } else {
-            24.0
+            22.0
         }
     } else {
         28.0
     };
     let width = if in_dev {
-        (galley(ui, title, font.clone(), base_color).size().x + 22.0).min(ui.available_width())
+        (galley(ui, title, font.clone(), base_color).size().x + 18.0).min(ui.available_width())
     } else {
         ui.available_width()
     };
@@ -482,8 +535,8 @@ pub fn foldout(ui: &mut Ui, title: &str, open: &mut bool) -> Response {
     }
     let color = if response.hovered() { t::BRAND } else { base_color };
     let g = galley(ui, title, font, color);
-    let arrow_x = rect.left() + if in_dev { 6.0 } else { 9.0 };
-    let text_x = rect.left() + if in_dev { 16.0 } else { 21.0 };
+    let arrow_x = rect.left() + if in_dev { 2.5 } else { 9.0 };
+    let text_x = rect.left() + if in_dev { 13.0 } else { 21.0 };
     arrow(ui, Pos2::new(arrow_x, rect.center().y), *open, if response.hovered() { t::BRAND } else { t::MUTED });
     ui.painter().galley(Pos2::new(text_x, rect.center().y - g.size().y / 2.0), g, color);
     if response.clicked() {
@@ -497,16 +550,21 @@ pub fn foldout(ui: &mut Ui, title: &str, open: &mut bool) -> Response {
 
 /// `QCheckBox`: a square indicator and the text.
 pub fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
+    checkbox_sized(ui, value, text, t::FONT_SIZE)
+}
+
+/// A square checkbox with explicit label `font_size`.
+pub fn checkbox_sized(ui: &mut Ui, value: &mut bool, text: &str, font_size: f32) -> Response {
     let in_dev = t::in_develop_column(ui);
     let compact_h = t::compact_height(ui.ctx());
     let box_size = if in_dev { 14.0 } else { 15.0 };
-    let gap = 7.0;
-    let g = galley(ui, text, t::font(t::FONT_SIZE), t::TEXT);
+    let gap = if in_dev && font_size < t::FONT_SIZE { 5.0 } else { 7.0 };
+    let g = galley(ui, text, t::font(font_size), t::TEXT);
     let height = if in_dev {
         if compact_h {
-            24.0
+            23.0
         } else {
-            27.0
+            26.0
         }
     } else {
         g.size().y.max(box_size) + 10.0
@@ -644,20 +702,22 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     let width = ui.available_width().max(24.0);
     let compact = t::in_develop_column(ui);
     let compact_h = t::compact_height(ui.ctx());
-    let height = if compact_h { 24.0 } else { 30.0 };
+    let height = if compact_h { 24.0 } else { 27.0 };
     let font_size = if compact_h { 12.0 } else { t::FONT_SIZE };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    let inner = rect.shrink2(Vec2::new(2.0, 0.0));
     let base = Id::unique(("adjustment", id));
-    let split_y = rect.top() + if compact_h { 13.5 } else { 17.0 };
-    let rail_y = (rect.top() + if compact_h { 18.0 } else { 22.0 }).floor() + 0.5;
-    let slider_rect = Rect::from_min_max(Pos2::new(inner.left(), split_y), inner.max);
-    let track = slider_rect.shrink2(Vec2::new(4.0, 0.0));
+    let split_y = rect.top() + if compact_h { 13.5 } else { 15.5 };
+    let rail_y = (rect.top() + if compact_h { 18.5 } else { 20.5 }).floor() + 0.5;
+    // Track, label and value share the exact left/right edges of buttons and group titles;
+    // slider_rect expands 4 px horizontally into the panel side margin so calibrated drag endpoints
+    // remain reachable without shifting the visible edges.
+    let track = Rect::from_min_max(Pos2::new(rect.left(), split_y), rect.max);
+    let slider_rect = track.expand2(Vec2::new(4.0, 0.0));
     let track_w = track.width().max(1.0);
-    let field_left = (track.right() - VALUE_WIDTH).max(inner.left());
-    let field_rect = Rect::from_min_max(Pos2::new(field_left, inner.top()), Pos2::new(track.right() + 2.0, split_y));
+    let field_left = (track.right() - VALUE_WIDTH).max(rect.left());
+    let field_rect = Rect::from_min_max(Pos2::new(field_left, rect.top()), Pos2::new(track.right() + 3.0, split_y));
     let label_rect = Rect::from_min_max(
-        Pos2::new(track.left(), inner.top()),
+        Pos2::new(track.left(), rect.top()),
         Pos2::new((field_left - 2.0).max(track.left()), split_y),
     );
     let panel_off = ui.stack().iter().any(|node| node.tags().contains("panel_off"));
@@ -718,7 +778,7 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
         basic_keys::on_row(&response, spec, value, &mut event, compact);
     }
     if response.has_focus() {
-        let focus_rect = rect.expand2(Vec2::new(6.0, 0.5));
+        let focus_rect = rect.expand2(Vec2::new(7.0, 0.5));
         let bounds = (ui.ctx().cumulative_pass_nr(), response.id, focus_rect, ui.clip_rect());
         ui.data_mut(|d| d.insert_temp(Id::unique("focused_meter_bounds"), bounds));
     }
@@ -729,7 +789,7 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     let focused = ui.memory(|m| m.has_focus(field_id));
     let hover = (response.hovered() || label_hovered) && illuminated;
     if hover || dragging {
-        ui.painter().rect_filled(rect.expand2(Vec2::new(5.0, 0.5)), CornerRadius::same(5), t::BUTTON);
+        ui.painter().rect_filled(rect.expand2(Vec2::new(6.0, 0.5)), CornerRadius::same(5), t::BUTTON);
     }
 
     // Number field (Lightroom-style: focus selects all, ↑/↓ fine-adjusts live, Shift+↑/↓ 10×, Esc reverts).

@@ -48,7 +48,9 @@ pub const GROOVE: Color32 = Color32::from_gray(0x42);
 pub const HANDLE: Color32 = Color32::from_gray(0xb4);
 pub const TICK: Color32 = Color32::from_gray(0x8e);
 pub const ZERO_LIT: Color32 = Color32::from_gray(0xd8);
-pub const SCROLL_HANDLE: Color32 = Color32::from_gray(0x7c);
+pub const SCROLL_HANDLE: Color32 = Color32::from_gray(0x40);
+pub const SCROLL_HANDLE_HOVER: Color32 = Color32::from_gray(0x88);
+pub const SCROLL_HANDLE_ACTIVE: Color32 = Color32::from_gray(0xb4);
 pub const STATUS_BG: Color32 = Color32::from_gray(0x1a);
 pub const STATUS_TEXT: Color32 = Color32::from_gray(0xa0);
 pub const TOOLTIP_BG: Color32 = Color32::from_gray(0x26);
@@ -115,13 +117,22 @@ pub fn apply(ctx: &egui::Context) {
         style.spacing.button_padding = Vec2::new(11.0, 6.0);
         style.spacing.menu_margin = Margin::symmetric(6, 6);
         style.spacing.interact_size.y = 22.0;
-        // Reserve a fixed-width scroll bar when there is content to scroll.
-        style.spacing.scroll = egui::style::ScrollStyle::solid();
-        style.spacing.scroll.bar_width = 6.0;
-        style.spacing.scroll.handle_min_length = 28.0;
-        style.spacing.scroll.bar_inner_margin = 2.0;
-        style.spacing.scroll.bar_outer_margin = 1.0;
-        style.spacing.scroll.foreground_color = false;
+        // Thin, quiet scroll bar that stays clear of content and expands/brightens on hover.
+        let mut scroll = egui::style::ScrollStyle::thin();
+        scroll.floating_width = 3.5;
+        scroll.bar_width = 6.0;
+        scroll.floating_allocated_width = 7.0;
+        scroll.bar_inner_margin = 1.5;
+        scroll.bar_outer_margin = 1.5;
+        scroll.handle_min_length = 28.0;
+        scroll.foreground_color = false;
+        scroll.dormant_background_opacity = 0.0;
+        scroll.active_background_opacity = 0.0;
+        scroll.interact_background_opacity = 0.25;
+        scroll.dormant_handle_opacity = 1.0;
+        scroll.active_handle_opacity = 1.0;
+        scroll.interact_handle_opacity = 1.0;
+        style.spacing.scroll = scroll;
         style.interaction.selectable_labels = false;
 
         let v = &mut style.visuals;
@@ -157,11 +168,11 @@ pub fn apply(ctx: &egui::Context) {
         w.inactive.weak_bg_fill = INPUT_BG;
         w.inactive.bg_stroke = Stroke::new(1.0, INPUT_BORDER);
         w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-        w.hovered.bg_fill = BUTTON_HOVER_BORDER;
+        w.hovered.bg_fill = SCROLL_HANDLE_HOVER;
         w.hovered.weak_bg_fill = BUTTON_HOVER;
         w.hovered.bg_stroke = Stroke::new(1.0, BUTTON_HOVER_BORDER);
         w.hovered.fg_stroke = Stroke::new(1.0, CHECKED_TEXT);
-        w.active.bg_fill = CHECKED_BORDER;
+        w.active.bg_fill = SCROLL_HANDLE_ACTIVE;
         w.active.weak_bg_fill = CHECKED;
         w.active.bg_stroke = Stroke::new(1.0, CHECKED_BORDER);
         w.active.fg_stroke = Stroke::new(1.0, CHECKED_TEXT);
