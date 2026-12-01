@@ -367,7 +367,7 @@ fn draw(ui: &mut Ui, cx: &mut AppContext, nodes: &[Node]) {
             }
             Node::Sub(sub) => {
                 ui.add_enabled_ui(sub.enabled, |ui| {
-                    ui.menu_button(tr(sub.title), |ui| draw(ui, cx, &sub.children));
+                    crate::widgets::submenu(ui, tr(sub.title), |ui| draw(ui, cx, &sub.children));
                 });
             }
             Node::Item(item) => {
@@ -406,6 +406,6 @@ impl AppContext {
         let nodes = current(self);
         draw(ui, self, &nodes);
         ui.separator();
-        ui.menu_button(tr("외부 편집기로 편집"), |ui| crate::edit_in::draw_submenu(ui, self));
+        crate::widgets::submenu(ui, tr("외부 편집기로 편집"), |ui| crate::edit_in::draw_submenu(ui, self));
     }
 }

@@ -1,7 +1,7 @@
 //! The controls panels are made of, on the application context: slider rows bound to settings keys, list
 //! sliders, check boxes, choice boxes, and the placeholder of editors that come in a later work package.
 
-use eframe::egui::{self, Color32, CornerRadius, Sense, Stroke, StrokeKind, Ui, Vec2};
+use eframe::egui::{self, CornerRadius, Sense, Stroke, StrokeKind, Ui, Vec2};
 use grainy_i18n::shortcuts::key_hint;
 use grainy_i18n::{tr, Platform};
 use serde_json::Value;
@@ -32,13 +32,14 @@ impl AppContext {
     /// One slider row on its settings key: live values while dragging, one undo step when released.
     pub fn slider(&mut self, ui: &mut Ui, spec: &Spec, enabled: bool) {
         let value = self.settings().f64(spec.key);
-        let event = widgets::adjustment(ui, spec, value, enabled);
+        let origin = self.edit_state().origin().f64(spec.key);
+        let event = widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, enabled);
         self.apply_row(spec.key, event);
     }
 
     /// A slider on `key[index]` or `key[index][column]`.
     pub fn list_slider(&mut self, ui: &mut Ui, spec: &Spec, label: &str, index: usize, column: Option<usize>) {
-        let list = self.settings().value(spec.key).clone();
+        let list = self.settings().value(spec.key);
         let entry = match column {
             Some(c) => &list[index][c],
             None => &list[index],
@@ -48,9 +49,11 @@ impl AppContext {
             Some(c) => format!("{}.{index}.{c}", spec.key),
             None => format!("{}.{index}", spec.key),
         };
-        let event = widgets::adjustment_row(ui, &id, &tr(label), spec, value, true);
+        let base = &self.edit_state().origin().value(spec.key)[index];
+        let origin = column.map_or(base, |c| &base[c]).as_f64().unwrap_or_default();
+        let event = widgets::meter(ui, &id, &tr(label), spec, value, origin, true);
         if let Some(new) = event.set {
-            let mut list = list;
+            let mut list = list.clone();
             let slot = match column {
                 Some(c) => list.get_mut(index).and_then(|row| row.get_mut(c)),
                 None => list.get_mut(index),
@@ -82,19 +85,34 @@ impl AppContext {
 pub fn choice(ui: &mut Ui, id: &str, accessible: &str, names: &[String], index: usize, width: f32) -> Option<usize> {
     let mut chosen = None;
     let selected = names.get(index).cloned().unwrap_or_default();
+    let in_dev = t::in_develop_column(ui);
+    let compact_h = t::compact_height(ui.ctx());
     ui.scope(|ui| {
-        if !t::in_develop_column(ui) {
-            ui.spacing_mut().button_padding = Vec2::new(7.0, 7.0);
-            ui.spacing_mut().interact_size.y = 30.0;
+        if in_dev {
+            let full_width = width >= 220.0;
+            ui.spacing_mut().button_padding = Vec2::new(8.0, if full_width { 4.0 } else { 2.0 });
+            ui.spacing_mut().interact_size.y = match (compact_h, full_width) {
+                (true, true) => 23.0,
+                (false, true) => 26.0,
+                (true, false) => 21.0,
+                (false, false) => 23.0,
+            };
+        } else {
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 6.0);
+            ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
         }
-        let response =
-            egui::ComboBox::from_id_salt(id).width(width - 2.0).selected_text(selected.clone()).show_ui(ui, |ui| {
-                for (i, name) in names.iter().enumerate() {
-                    if ui.selectable_label(i == index, name).clicked() {
-                        chosen = Some(i);
-                    }
+        let shown_text = if in_dev && width < 220.0 {
+            egui::RichText::new(selected.clone()).font(t::font(12.0))
+        } else {
+            egui::RichText::new(selected.clone()).font(t::font(t::FONT_SIZE))
+        };
+        let response = widgets::combo_box(id).width(width.max(24.0)).selected_text(shown_text).show_ui(ui, |ui| {
+            for (i, name) in names.iter().enumerate() {
+                if ui.selectable_label(i == index, name).clicked() {
+                    chosen = Some(i);
                 }
-            });
+            }
+        });
         // The accessible name: the choice's own name where the oracle gives one, else what it shows.
         let label = if accessible.is_empty() { selected } else { accessible.to_owned() };
         response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label));
@@ -107,18 +125,12 @@ pub fn placeholder(ui: &mut Ui, title: &str, height: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
-    painter.rect(
-        rect,
-        CornerRadius::ZERO,
-        t::HISTOGRAM_BG,
-        Stroke::new(1.0, Color32::from_rgb(0x31, 0x37, 0x3e)),
-        StrokeKind::Inside,
-    );
+    painter.rect(rect, CornerRadius::ZERO, t::HISTOGRAM_BG, Stroke::new(1.0, crate::theme::GROOVE), StrokeKind::Inside);
     for i in 1..4 {
         let x = rect.left() + rect.width() * i as f32 / 4.0;
         let y = rect.top() + rect.height() * i as f32 / 4.0;
-        painter.vline(x, rect.y_range(), Stroke::new(1.0, Color32::from_rgb(0x26, 0x2b, 0x31)));
-        painter.hline(rect.x_range(), y, Stroke::new(1.0, Color32::from_rgb(0x26, 0x2b, 0x31)));
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, crate::theme::PANEL_HEADER_LINE));
+        painter.hline(rect.x_range(), y, Stroke::new(1.0, crate::theme::PANEL_HEADER_LINE));
     }
     painter.text(rect.center(), egui::Align2::CENTER_CENTER, title, t::font(t::FONT_SIZE), t::MUTED);
 }

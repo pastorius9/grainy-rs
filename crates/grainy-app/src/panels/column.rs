@@ -16,17 +16,18 @@ use crate::widgets::{self, Button};
 
 /// Draws the column.
 pub fn develop_column(ui: &mut Ui, cx: &mut AppContext, panels: &mut [Box<dyn Panel>]) {
-    ui.spacing_mut().interact_size.y = 20.0;
-    ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
-    EguiPanel::bottom("develop_footer")
-        .frame(Frame::new().inner_margin(Margin { left: 0, right: 0, top: 3, bottom: 0 }))
+    let compact_h = t::compact_height(ui.ctx());
+    ui.spacing_mut().interact_size.y = if compact_h { 22.0 } else { 24.0 };
+    ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
+    let footer = EguiPanel::bottom("develop_footer")
+        .frame(Frame::new().inner_margin(Margin { left: 12, right: 15, top: if compact_h { 5 } else { 6 }, bottom: 2 }))
         .show_separator_line(false)
         .resizable(false)
         .show(ui, |ui| {
             let width = ui.available_width();
             let labels = [tr("동기화"), tr("초기화")];
             let row = [Button::new(&labels[0]), Button::new(&labels[1])];
-            match widgets::button_row(ui, &row, width, 4.0) {
+            match widgets::button_row(ui, &row, width, 8.0) {
                 Some(0) => {
                     cx.run("sync.selected");
                 }
@@ -36,8 +37,10 @@ pub fn develop_column(ui: &mut Ui, cx: &mut AppContext, panels: &mut [Box<dyn Pa
                 None => {}
             }
         });
+    let fr = footer.response.rect;
+    ui.painter().hline(fr.x_range(), fr.top() + 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
     egui::CentralPanel::no_frame().show(ui, |ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
         let info = match cx.doc.current() {
             Some(photo) => match photo.original {
                 Some((w, h)) => format!("{}  ·  {w} × {h}", photo.name),
@@ -48,27 +51,36 @@ pub fn develop_column(ui: &mut Ui, cx: &mut AppContext, panels: &mut [Box<dyn Pa
             }
             None => tr("사진 정보"),
         };
-        ui.horizontal(|ui| {
-            widgets::section(ui, "HISTOGRAM");
-            let width = ui.available_width();
-            let caption = widgets::elided_middle(ui, &info, t::font(t::FONT_SIZE), t::MUTED, width);
-            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, caption.size().y), Sense::hover());
-            let pos = Pos2::new(rect.right() - caption.size().x, rect.center().y - caption.size().y / 2.0);
-            ui.painter().galley(pos, caption, t::MUTED);
-            response.on_hover_text(&info);
+        let summaries = super::summary::for_photo(cx);
+        let col_x = ui.max_rect().x_range();
+        Frame::new().inner_margin(Margin { left: 12, right: 15, top: 0, bottom: 0 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, if compact_h { 2.0 } else { 4.0 });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                widgets::section(ui, "HISTOGRAM");
+                ui.add_space(12.0);
+                let width = ui.available_width().max(0.0);
+                let caption = widgets::elided_middle(ui, &info, t::font(11.5), t::MUTED, width);
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(width, caption.size().y.max(16.0)), Sense::hover());
+                let pos = Pos2::new(rect.right() - caption.size().x, rect.center().y - caption.size().y / 2.0);
+                ui.painter().galley(pos, caption, t::MUTED);
+                response.on_hover_text(&info);
+            });
+            histogram(ui, cx, compact_h);
+            tool_strip(ui, cx, &summaries, compact_h);
         });
-        histogram(ui, cx);
-        tool_strip(ui, cx);
+        let strip_bottom = ui.cursor().top();
+        ui.painter().hline(col_x, strip_bottom - 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
         egui::ScrollArea::vertical().id_salt("develop_panels").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            // Room for the scroll bar (`column.setContentsMargins(0,0,5,0)`).
-            let width = ui.available_width() - 5.0;
+            let width = ui.available_width().max(20.0);
             ui.set_max_width(width);
             for (key, title) in PANELS {
                 if TOOLS.contains(&key) && cx.tool.panel() != Some(key) {
                     continue;
                 }
-                panel(ui, cx, key, title, panels);
+                panel(ui, cx, key, title, panels, summaries.get(key).map(Vec::as_slice).unwrap_or_default(), compact_h);
             }
         });
     });
@@ -131,20 +143,28 @@ fn histogram_adjustments(ui: &mut Ui, cx: &mut AppContext, rect: Rect, hdr: bool
 }
 
 /// The histogram of the picture on screen (`Histogram.paintEvent`) with the two clipping buttons.
-fn histogram(ui: &mut Ui, cx: &mut AppContext) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 78.0), Sense::hover());
+fn histogram(ui: &mut Ui, cx: &mut AppContext, compact_h: bool) {
+    let width = ui.available_width().max(24.0);
+    let height = if compact_h { 54.0 } else { 70.0 };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::ZERO, t::HISTOGRAM_BG);
+    painter.rect_filled(rect, CornerRadius::same(5), t::HISTOGRAM_BG);
+    // Five tone-zone guide lines matching the histogram drag bands.
+    let zone_color = Color32::from_white_alpha(18);
+    for i in 1..5 {
+        let x = rect.left() + rect.width() * i as f32 / 5.0;
+        painter.vline(x, rect.y_range(), Stroke::new(1.0, zone_color));
+    }
     if let Some(bins) = &cx.bins {
         let high = bins.iter().map(crate::histogram::percentile98).fold(0.0f32, f32::max);
         let high = if high > 0.0 { high } else { 1.0 };
-        let colors = [(0xda, 0x86, 0x6b), (0x88, 0xbc, 0xa1), (0x7b, 0xaa, 0xd1)];
+        let colors = [(0xe2, 0x67, 0x5a), (0x62, 0xb8, 0x78), (0x58, 0x92, 0xe4)];
+        let top_pad = if compact_h { 18.0 } else { 22.0 };
         for (channel, (r, g, b)) in bins.iter().zip(colors) {
             let mut points = vec![Pos2::new(rect.left(), rect.bottom())];
             for (i, v) in channel.iter().enumerate() {
                 let x = rect.left() + i as f32 / 127.0 * rect.width();
-                let y = rect.bottom() - (*v as f32 / high).min(1.0) * (rect.height() - 25.0);
+                let y = rect.bottom() - (*v as f32 / high).min(1.0) * (rect.height() - top_pad).max(4.0);
                 points.push(Pos2::new(x, y));
             }
             points.push(Pos2::new(rect.right(), rect.bottom()));
@@ -155,11 +175,11 @@ fn histogram(ui: &mut Ui, cx: &mut AppContext) {
                     vec![pair[0], pair[1], Pos2::new(pair[1].x, rect.bottom()), Pos2::new(pair[0].x, rect.bottom())];
                 painter.add(egui::Shape::convex_polygon(
                     quad,
-                    Color32::from_rgba_unmultiplied(r, g, b, 85),
+                    Color32::from_rgba_unmultiplied(r, g, b, 92),
                     Stroke::NONE,
                 ));
             }
-            painter.add(egui::Shape::line(points, Stroke::new(0.6, line)));
+            painter.add(egui::Shape::line(points, Stroke::new(0.8, line)));
         }
     }
     let hdr = cx.frame.as_ref().and_then(|f| f.hdr);
@@ -174,37 +194,40 @@ fn histogram(ui: &mut Ui, cx: &mut AppContext) {
         let galley = painter.layout_no_wrap(text, egui::FontId::monospace(10.0), t::TEXT);
         let pill =
             Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 12.0), galley.size() + Vec2::new(8.0, 2.0));
-        painter.rect_filled(pill, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 18, 21, 195));
+        painter.rect_filled(pill, CornerRadius::same(4), Color32::from_rgba_unmultiplied(16, 16, 16, 205));
         painter.galley(pill.center() - galley.size() / 2.0, galley, t::TEXT);
     }
+    let (btn_w, btn_h, pad) = if compact_h { (23.0, 19.0, 3.0) } else { (26.0, 22.0, 5.0) };
     for (index, active) in [(0, cx.clip_shadows), (1, cx.clip_highlights)] {
-        let min =
-            if index == 0 { rect.min + Vec2::new(3.0, 3.0) } else { Pos2::new(rect.right() - 25.0, rect.top() + 3.0) };
-        let button = Rect::from_min_size(min, Vec2::new(22.0, 19.0));
+        let min = if index == 0 {
+            rect.min + Vec2::new(pad, pad)
+        } else {
+            Pos2::new(rect.right() - btn_w - pad, rect.top() + pad)
+        };
+        let button = Rect::from_min_size(min, Vec2::new(btn_w, btn_h));
         let response = ui.interact(button, egui::Id::unique(("clip", index)), Sense::click());
-        let fill = if response.hovered() { t::BUTTON_HOVER } else { t::BUTTON };
-        painter.rect(button, CornerRadius::ZERO, fill, Stroke::new(1.0, t::BUTTON_BORDER), StrokeKind::Inside);
+        let fill = if active {
+            t::CHECKED
+        } else if response.hovered() {
+            t::BUTTON_HOVER
+        } else {
+            t::CLIP_BG
+        };
+        let stroke = if active { Stroke::new(1.0, t::BRAND) } else { Stroke::NONE };
+        painter.rect(button, CornerRadius::same(5), fill, stroke, StrokeKind::Inside);
         // `refresh_indicators`: the clipped channels' colour, grey when none.
         let channels = cx.frame.as_ref().map(|f| if index == 0 { f.channels.0 } else { f.channels.1 });
         let color = match channels.filter(|c| c.iter().any(|v| *v)) {
             Some(c) => {
                 Color32::from_rgb(if c[0] { 255 } else { 0 }, if c[1] { 255 } else { 0 }, if c[2] { 255 } else { 0 })
             }
-            None => Color32::from_rgb(0x59, 0x63, 0x6f),
+            None => t::CLIP_ICON,
         };
         let hdr_indicator = hdr.filter(|_| index == 1).map(|info| crate::hdr::indicator(&info));
         let color = hdr_indicator.as_ref().map_or(color, |(c, _)| *c);
-        if active {
-            painter.rect_stroke(
-                button,
-                CornerRadius::ZERO,
-                Stroke::new(1.0, Color32::from_rgb(0xf4, 0xe7, 0xd4)),
-                StrokeKind::Inside,
-            );
-        }
         let c = button.center();
         painter.add(egui::Shape::convex_polygon(
-            vec![c + Vec2::new(0.0, -4.0), c + Vec2::new(5.0, 4.0), c + Vec2::new(-5.0, 4.0)],
+            vec![c + Vec2::new(0.0, -4.0), c + Vec2::new(4.8, 3.8), c + Vec2::new(-4.8, 3.8)],
             color,
             Stroke::NONE,
         ));
@@ -226,34 +249,47 @@ fn histogram(ui: &mut Ui, cx: &mut AppContext) {
 }
 
 /// The tool strip: 보정 / 크롭 / 복구 / 마스크 (`developTool` buttons, equal widths).
-fn tool_strip(ui: &mut Ui, cx: &mut AppContext) {
-    let width = ui.available_width();
-    let gap = 3.0;
-    let each = (width - gap * 3.0) / 4.0;
-    let (strip, _) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::hover());
+fn tool_strip(
+    ui: &mut Ui,
+    cx: &mut AppContext,
+    summaries: &std::collections::HashMap<&str, Vec<String>>,
+    compact_h: bool,
+) {
+    let width = ui.available_width().max(24.0);
+    let gap = 4.0;
+    let each = ((width - gap * 3.0) / 4.0).max(16.0);
+    let height = if compact_h { 23.0 } else { 26.0 };
+    let (strip, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     for (i, (tool, title)) in TOOL_STRIP.iter().enumerate() {
         let rect =
             Rect::from_min_size(strip.min + Vec2::new(i as f32 * (each + gap), 0.0), Vec2::new(each, strip.height()));
         let response = ui.interact(rect, egui::Id::unique(("tool", i)), Sense::click());
         let checked = cx.tool == *tool;
         let painter = ui.painter();
-        if response.hovered() {
-            painter.rect_filled(rect, CornerRadius::ZERO, t::PANEL_HEADER_HOVER);
+        if response.hovered() && !checked {
+            painter.rect_filled(rect.shrink2(Vec2::new(0.0, 2.0)), CornerRadius::same(4), t::LIST_HOVER);
         }
         if checked {
             let line = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 2.0), rect.max);
             painter.rect_filled(line, CornerRadius::ZERO, t::ACCENT);
         }
-        let color = if checked { t::TOOL_CHECKED } else { t::TOOL_TEXT };
+        let color = if checked {
+            t::TOOL_CHECKED
+        } else if response.hovered() {
+            t::TEXT
+        } else {
+            t::TOOL_TEXT
+        };
         let tab_label = tr(title);
-        painter.text(rect.center(), egui::Align2::CENTER_CENTER, &tab_label, t::font(t::FONT_SIZE), color);
+        let font = if checked { t::bold(t::FONT_SIZE) } else { t::font(t::FONT_SIZE) };
+        painter.text(rect.center() - Vec2::new(0.0, 1.0), egui::Align2::CENTER_CENTER, &tab_label, font, color);
         let accessible = tab_label.clone();
         response.widget_info(move || WidgetInfo::selected(Role::Tab, true, checked, accessible.clone()));
         // Healing and masks: their dot in the strip, since their panel shows only while the tool is open.
         if let Some(panel) = tool.panel().filter(|p| super::has_switch(p)) {
-            if super::edited(cx.settings(), panel) {
+            if summaries.contains_key(panel) {
                 let off = !super::is_on(cx.settings(), panel);
-                widgets::paint_dot(ui, Pos2::new(rect.right() - 8.0, rect.top() + 8.0), off);
+                widgets::paint_dot(ui, Pos2::new(rect.right() - 7.0, rect.top() + 7.0), off);
             }
         }
         let response = match tool {
@@ -270,25 +306,34 @@ fn tool_strip(ui: &mut Ui, cx: &mut AppContext) {
     }
 }
 
-/// One panel: the header (arrow, title, switch, edited dot, context menu) and, when expanded, its body.
-fn panel(ui: &mut Ui, cx: &mut AppContext, key: &'static str, title: &str, panels: &mut [Box<dyn Panel>]) {
+/// One panel: the header (chevron, title, summary, switch, context menu) and, when expanded, its body.
+fn panel(
+    ui: &mut Ui,
+    cx: &mut AppContext,
+    key: &'static str,
+    title: &str,
+    panels: &mut [Box<dyn Panel>],
+    summary: &[String],
+    compact_h: bool,
+) {
     let expanded = if TOOLS.contains(&key) { true } else { cx.expanded.contains(&key) };
     let settings = cx.settings();
     let switch = super::has_switch(key);
     let on = !switch || super::is_on(settings, key);
-    let edited = switch && super::edited(settings, key);
-    let width = ui.available_width();
+    let edited = !summary.is_empty();
+    let width = ui.available_width().max(24.0);
     let title_text = tr(title);
     let galley = widgets::galley(ui, title_text.clone(), t::bold(t::FONT_SIZE), t::PANEL_HEADER_TEXT);
-    let height = (galley.size().y + 6.0).max(24.0);
+    let height = if compact_h { 23.0 } else { 25.0 };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let header_label = title_text.clone();
     response.widget_info(move || WidgetInfo::selected(Role::Button, true, expanded, header_label.clone()));
+    let (sw_w, sw_h) = if compact_h { (24.0, 14.0) } else { (26.0, 15.0) };
     let switch_rect =
-        Rect::from_min_size(Pos2::new(rect.right() - 9.0 - 22.0, rect.center().y - 6.0), Vec2::new(22.0, 12.0));
+        Rect::from_min_size(Pos2::new(rect.right() - 8.0 - sw_w, rect.center().y - sw_h * 0.5), Vec2::new(sw_w, sw_h));
     let switch_response = switch.then(|| {
         let resp = ui
-            .interact(switch_rect.expand(3.0), egui::Id::unique(("panel_switch", key)), Sense::click())
+            .interact(switch_rect.expand2(Vec2::new(4.0, 5.0)), egui::Id::unique(("panel_switch", key)), Sense::click())
             .on_hover_text(tr("이 패널의 보정을 켜고 끕니다. 꺼도 값은 그대로 남습니다."));
         let switch_label = tr_with("{0} 패널 켜기·끄기", &[&title_text]);
         resp.widget_info(move || WidgetInfo::selected(Role::Switch, true, on, switch_label.clone()));
@@ -301,24 +346,36 @@ fn panel(ui: &mut Ui, cx: &mut AppContext, key: &'static str, title: &str, panel
         CornerRadius::ZERO,
         if response.hovered() && !switch_hover { t::PANEL_HEADER_HOVER } else { t::PANEL_HEADER },
     );
-    painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
+    // Subtle divider above every panel except when right under the tool strip's own bottom border.
+    if key != "basic" {
+        painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
+    }
     let text_color = if on { t::PANEL_HEADER_TEXT } else { t::PANEL_OFF_TEXT };
-    widgets::arrow(ui, Pos2::new(rect.left() + 16.0, rect.center().y + 0.5), expanded, text_color);
+    let arrow_color = if on { t::MUTED } else { t::PANEL_OFF_TEXT };
+    widgets::arrow(ui, Pos2::new(rect.left() + 14.5, rect.center().y), expanded, arrow_color);
     let text_galley = widgets::galley(ui, title_text.clone(), t::bold(t::FONT_SIZE), text_color);
     ui.painter().galley(
-        Pos2::new(rect.left() + 28.0, rect.center().y - text_galley.size().y / 2.0 + 0.5),
+        Pos2::new(rect.left() + 25.0, rect.center().y - text_galley.size().y / 2.0),
         text_galley,
         text_color,
     );
+    let summary_left = rect.left() + 33.0 + galley.size().x;
+    let summary_right = switch_rect.left() - 8.0;
+    let room = summary_right - summary_left;
+    if !on || (!expanded && edited) {
+        let color = if on { t::LIT } else { t::PANEL_OFF_TEXT };
+        let detail = super::summary::header(ui, cx, key, room, on, expanded);
+        if room > 0.0 {
+            let area = Rect::from_min_max(Pos2::new(summary_left, rect.top()), Pos2::new(summary_right, rect.bottom()));
+            ui.painter_at(area).galley(
+                Pos2::new(summary_right - detail.size().x, rect.center().y - detail.size().y / 2.0),
+                detail,
+                color,
+            );
+        }
+    }
     if switch {
         widgets::paint_switch(ui, switch_rect, on, switch_hover);
-        if edited {
-            let dot = Pos2::new(switch_rect.left() - 9.0 - 3.0, rect.center().y);
-            widgets::paint_dot(ui, dot, !on);
-            let dot_rect = Rect::from_center_size(dot, Vec2::splat(8.0));
-            ui.interact(dot_rect, egui::Id::unique(("panel_dot", key)), Sense::hover())
-                .on_hover_text(tr("기본값과 다른 보정이 있습니다"));
-        }
     }
     if let Some(r) = &switch_response {
         if r.clicked() {
@@ -345,13 +402,22 @@ fn panel(ui: &mut Ui, cx: &mut AppContext, key: &'static str, title: &str, panel
         }
     });
     if expanded {
-        Frame::new().fill(t::PANEL_BODY).inner_margin(Margin { left: 6, right: 6, top: 3, bottom: 4 }).show(ui, |ui| {
-            ui.set_width(width - 12.0);
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 1.0);
-            match panels.iter_mut().find(|p| p.key() == key) {
-                Some(panel) => panel.ui(ui, cx),
-                None => cx.sliders(ui, crate::adjustments::Place::Panel(key)),
-            }
-        });
+        Frame::new()
+            .fill(t::PANEL_BODY)
+            .inner_margin(Margin { left: 12, right: 8, top: if compact_h { 2 } else { 3 }, bottom: 3 })
+            .show(ui, |ui| {
+                ui.set_width((width - 20.0).max(20.0));
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
+                let mut body = |ui: &mut Ui| match panels.iter_mut().find(|p| p.key() == key) {
+                    Some(panel) => panel.ui(ui, cx),
+                    None => cx.sliders(ui, crate::adjustments::Place::Panel(key)),
+                };
+                if on {
+                    body(ui);
+                } else {
+                    let tag = egui::UiStackInfo::default().with_tag("panel_off");
+                    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(tag), body);
+                }
+            });
     }
 }

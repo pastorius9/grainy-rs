@@ -162,56 +162,72 @@ impl GrainyApp {
         // Lights out (L): the columns, the bars, the menus and the status bar are not drawn.
         let lights = crate::commands::settings::begin_frame(cx);
 
+        let compact = t::compact_height(&ctx);
         if lights.is_none() {
-            Panel::top("menu_bar")
-                .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin { left: 6, right: 6, top: 0, bottom: 0 }))
+            let menu_panel = Panel::top("menu_bar")
+                .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin { left: 6, right: 12, top: 2, bottom: 2 }))
                 .show_separator_line(false)
                 .resizable(false)
                 .show(ui, |ui| cx.menu_bar(ui));
+            let r = menu_panel.response.rect;
+            ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
         }
         if cx.bars {
-            let vertical = if cx.mode() == Mode::Develop { 5 } else { 13 };
-            Panel::top("header")
+            let vertical = if compact { 3 } else { 6 };
+            let head_panel = Panel::top("header")
                 .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin {
-                    left: 24,
-                    right: 20,
+                    left: 14,
+                    right: 15,
                     top: vertical,
                     bottom: vertical,
                 }))
                 .show_separator_line(false)
                 .resizable(false)
-                .show(ui, |ui| header(ui, cx));
+                .show(ui, |ui| header(ui, cx, compact));
+            let r = head_panel.response.rect;
+            ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, t::REGION_LINE));
         }
         if lights.is_none() {
-            Panel::bottom("status_bar")
+            let status_panel = Panel::bottom("status_bar")
                 .frame(EguiFrame::new().fill(t::STATUS_BG).inner_margin(Margin {
-                    left: 6,
-                    right: 24,
-                    top: 3,
-                    bottom: 3,
+                    left: 14,
+                    right: 15,
+                    top: 2,
+                    bottom: 2,
                 }))
                 .show_separator_line(false)
                 .resizable(false)
-                .show(ui, |ui| status_bar(ui, cx));
+                .show(ui, |ui| status_bar(ui, cx, compact));
+            let r = status_panel.response.rect;
+            ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, t::REGION_LINE));
         }
         if cx.sides {
             let (library_width, develop_width) =
                 (crate::window_state::library_width(cx), crate::window_state::develop_width(cx));
             let library = Panel::left("library_column")
-                .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin { left: 12, right: 12, top: 8, bottom: 12 }))
+                .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin { left: 14, right: 12, top: 10, bottom: 12 }))
                 .show_separator_line(false)
                 .resizable(true)
                 .default_size(library_width)
                 .size_range(230.0..=360.0)
                 .show(ui, |ui| cx.library_column(ui));
+            let lr = library.response.rect;
+            ui.painter().vline(lr.right() - 0.5, lr.y_range(), Stroke::new(1.0, t::REGION_LINE));
             let panels = &mut self.panels;
             let develop = Panel::right("develop_column")
-                .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin { left: 8, right: 8, top: 4, bottom: 6 }))
+                .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin {
+                    left: 0,
+                    right: 0,
+                    top: if compact { 3 } else { 5 },
+                    bottom: if compact { 3 } else { 5 },
+                }))
                 .show_separator_line(false)
                 .resizable(true)
                 .default_size(develop_width)
                 .size_range(290.0..=360.0)
                 .show(ui, |ui| panels::column::develop_column(ui, cx, panels));
+            let dr = develop.response.rect;
+            ui.painter().vline(dr.left() + 0.5, dr.y_range(), Stroke::new(1.0, t::REGION_LINE));
             crate::window_state::note_widths(
                 cx,
                 Some(library.response.rect.width()),
@@ -223,6 +239,7 @@ impl GrainyApp {
             .frame(EguiFrame::new().fill(t::BG).stroke(Stroke::NONE).corner_radius(CornerRadius::ZERO))
             .show(ui, |ui| cx.center(ui, tools));
         crate::dialogs::show_all(&ctx, cx);
+        crate::widgets::paint_focus(&ctx);
         // Shortcuts run before the photo view computes the current viewport. Submit once,
         // with this frame's slider value, fitted size and 1:1 tile bounds.
         cx.request_preview();
@@ -232,34 +249,43 @@ impl GrainyApp {
     }
 }
 
-fn header(ui: &mut Ui, cx: &mut AppContext) {
+fn header(ui: &mut Ui, cx: &mut AppContext, compact: bool) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let brand = crate::widgets::spaced(ui, "Grainy", t::bold(28.0), t::BRAND, 3.0);
-        let (rect, _) = ui.allocate_exact_size(brand.size(), egui::Sense::hover());
-        ui.painter().galley(rect.min, brand, t::BRAND);
-        ui.add_space(15.0);
-        let subtitle = format!("PHOTO STUDIO  /  {}", env!("CARGO_PKG_VERSION"));
-        crate::widgets::label(ui, &subtitle, t::MUTED, t::FONT_SIZE);
+        let brand_size = if compact { 23.0 } else { 25.0 };
+        let brand = crate::widgets::spaced(ui, "Grainy", t::bold(brand_size), t::BRAND, 1.2);
+        let subtitle_text = format!("PHOTO STUDIO  /  {}", env!("CARGO_PKG_VERSION"));
+        let subtitle = crate::widgets::galley(ui, subtitle_text, t::font(11.5), t::MUTED);
+        let row_h = brand.size().y.max(t::CONTROL_HEIGHT);
+        let (brand_rect, _) = ui.allocate_exact_size(egui::vec2(brand.size().x, row_h), egui::Sense::hover());
+        let brand_top = brand_rect.center().y - brand.size().y / 2.0;
+        ui.painter().galley(egui::pos2(brand_rect.left(), brand_top), brand.clone(), t::BRAND);
+        ui.add_space(12.0);
+        let (sub_rect, _) = ui.allocate_exact_size(egui::vec2(subtitle.size().x, row_h), egui::Sense::hover());
+        let sub_top = brand_top + brand.size().y - subtitle.size().y - 3.5;
+        ui.painter().galley(egui::pos2(sub_rect.left(), sub_top), subtitle, t::MUTED);
+        ui.add_space(16.0);
+        let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 18.0), egui::Sense::hover());
+        ui.painter().vline(sep_rect.center().x, sep_rect.y_range(), Stroke::new(1.0, t::PANEL_HEADER_LINE));
+        ui.add_space(12.0);
         if cx.read_only_library() {
-            ui.add_space(12.0);
             Button::new(&tr("읽기 전용"))
                 .kind(Kind::Feedback)
                 .show(ui)
                 .on_hover_text(tr("Python Grainy의 라이브러리를 읽기 전용으로 열었습니다. 보정은 저장되지 않습니다."));
+            ui.add_space(8.0);
         }
-        ui.add_space(18.0);
         let feedback = Button::new(&tr("피드백")).kind(Kind::Feedback).show(ui);
         if feedback.clone().on_hover_text(tr("문제점이나 개선 아이디어 보내기")).clicked() {
             cx.run("feedback.open");
         }
-        ui.add_space(8.0);
-        if crate::widgets::button(ui, &tr("AI에게 시키기")).clicked() {
+        ui.add_space(6.0);
+        if Button::new(&tr("AI에게 시키기")).kind(Kind::Feedback).show(ui).clicked() {
             cx.run("ai.ask");
         }
         crate::dialogs::update::header_button(ui, cx);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing.x = 8.0;
             let export = Button::new(&tr("내보내기"))
                 .kind(Kind::Primary)
                 .enabled(crate::commands::enabled(cx, "file.export"))
@@ -270,24 +296,37 @@ fn header(ui: &mut Ui, cx: &mut AppContext) {
             if crate::widgets::button(ui, &tr("사진 가져오기")).clicked() {
                 cx.run("file.import");
             }
-            ui.add_space(20.0);
-            if Button::new(&tr("현상")).checked(cx.mode == Mode::Develop).show(ui).clicked() {
-                cx.run("view.develop");
-            }
-            if Button::new(&tr("라이브러리")).checked(cx.mode == Mode::Library).show(ui).clicked() {
-                cx.run("view.library");
+            ui.add_space(6.0);
+            let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 20.0), egui::Sense::hover());
+            ui.painter().vline(sep_rect.center().x, sep_rect.y_range(), Stroke::new(1.0, t::DISABLED_BORDER));
+            ui.add_space(6.0);
+            let lib_label = tr("라이브러리");
+            let dev_label = tr("현상");
+            let segments = [
+                crate::widgets::Segment::new(&lib_label, cx.mode == Mode::Library),
+                crate::widgets::Segment::new(&dev_label, cx.mode == Mode::Develop),
+            ];
+            match crate::widgets::segmented(ui, "mode_switch", &segments, t::CONTROL_HEIGHT) {
+                Some(0) => {
+                    cx.run("view.library");
+                }
+                Some(1) => {
+                    cx.run("view.develop");
+                }
+                _ => {}
             }
         });
     });
 }
 
-fn status_bar(ui: &mut Ui, cx: &mut AppContext) {
+fn status_bar(ui: &mut Ui, cx: &mut AppContext, compact: bool) {
     ui.horizontal(|ui| {
-        ui.set_min_height(31.0);
+        ui.set_min_height(if compact { 20.0 } else { 24.0 });
         let text = cx.jobs.status().unwrap_or_else(|| cx.status.clone());
         let shown = crate::text::tr_dynamic(&text);
-        crate::widgets::label(ui, &shown, t::STATUS_TEXT, 11.0);
+        crate::widgets::label(ui, &shown, t::STATUS_TEXT, 12.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             crate::display::status_button(ui, cx);
             cx.import_cancel_button(ui);
             crate::commands::files::preview_cancel_button(cx, ui);

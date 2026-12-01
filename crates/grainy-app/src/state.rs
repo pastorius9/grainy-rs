@@ -7,6 +7,8 @@
 //! (the catalogue writes `Catalog.edit` for a commit and `Catalog.set_settings` for an undo or redo, then the
 //! `undo:{id}` preference), so code that edits never has to know where the photo lives.
 
+use std::sync::{Arc, OnceLock};
+
 use grainy_core::{normalized, Settings};
 use grainy_i18n::tr_with;
 use serde_json::{Map, Value};
@@ -96,6 +98,8 @@ pub struct EditState {
     redo: Vec<Settings>,
     history: Vec<String>,
     version: u64,
+    origin: Option<Arc<Settings>>,
+    changed: OnceLock<Map<String, Value>>,
     journal: Vec<Change>,
     commits: Vec<Commit>,
 }
@@ -121,6 +125,8 @@ impl EditState {
             redo: redo.iter().map(|s| normalized(&s.0)).collect(),
             history: Vec::new(),
             version: 0,
+            origin: None,
+            changed: OnceLock::new(),
             journal: Vec::new(),
             commits: Vec::new(),
         }
@@ -149,14 +155,14 @@ impl EditState {
             self.settings.set("tone_version", 3);
         }
         panels::switch_on(&mut self.settings, &[key]);
-        self.version += 1;
+        self.invalidate();
     }
 
     /// Replaces the live settings without committing and without switching panels (an automatic result that has
     /// already switched its panels on). The caller commits.
     pub fn set_all(&mut self, settings: Settings) {
         self.settings = settings;
-        self.version += 1;
+        self.invalidate();
     }
 
     /// Whether there are changes since the last commit.
@@ -212,7 +218,7 @@ impl EditState {
     fn restore(&mut self, settings: Settings) {
         self.settings = normalized(&settings.0);
         self.last_saved = self.settings.clone();
-        self.version += 1;
+        self.invalidate();
         self.journal.push(Change::Restored { settings: self.settings.clone() });
     }
 
@@ -269,7 +275,7 @@ impl EditState {
                 self.settings.set("panels_off", list);
             }
         }
-        self.version += 1;
+        self.invalidate();
         let title = grainy_i18n::tr(panels::title(panel));
         let label = if on { tr_with!("{0} 켜기", title) } else { tr_with!("{0} 끄기", title) };
         self.commit(&label);
@@ -279,7 +285,7 @@ impl EditState {
     pub fn replace(&mut self, settings: Settings, label: &str) {
         self.commit("보정 변경");
         self.settings = normalized(&settings.0);
-        self.version += 1;
+        self.invalidate();
         self.commit(label);
     }
 
@@ -288,18 +294,63 @@ impl EditState {
     pub fn reset(&mut self) {
         self.commit("보정 변경");
         self.settings = normalized(&Map::new());
-        self.version += 1;
+        self.invalidate();
         self.commit("보정 변경");
     }
 
-    /// The keys whose values differ from the defaults, with their values (the debug overlay).
+    fn invalidate(&mut self) {
+        self.version += 1;
+        self.changed.take();
+    }
+
+    pub(crate) fn set_origin(&mut self, settings: Settings) {
+        self.origin = Some(Arc::new(settings));
+        self.invalidate();
+    }
+
+    pub fn origin(&self) -> &Settings {
+        static DEFAULTS: OnceLock<Settings> = OnceLock::new();
+        self.origin.as_deref().unwrap_or_else(|| DEFAULTS.get_or_init(grainy_core::defaults))
+    }
+
+    /// A snapshot of the values changed from the photo's defaults.
     pub fn changed(&self) -> Map<String, Value> {
-        let defaults = grainy_core::defaults();
-        self.settings
-            .0
-            .iter()
-            .filter(|(key, value)| !py_eq(value, defaults.value(key)))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        self.changed_values().clone()
+    }
+
+    /// Borrow the same cached map for painting. An absent optional key has its engine default.
+    pub(crate) fn changed_values(&self) -> &Map<String, Value> {
+        self.changed.get_or_init(|| {
+            let base = self.origin();
+            self.settings
+                .0
+                .keys()
+                .chain(base.0.keys().filter(|k| !self.settings.0.contains_key(*k)))
+                .filter_map(|key| {
+                    let value = self.settings.value(key);
+                    (!py_eq(value, base.value(key))).then(|| (key.clone(), value.clone()))
+                })
+                .collect()
+        })
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn edits_and_undo_use_the_import_baseline() {
+        let mut base = grainy_core::defaults();
+        base.set("exposure", 0.75);
+        let mut edit = EditState::new(base.clone());
+        assert!(edit.changed().contains_key("exposure"));
+        edit.set_origin(base);
+        assert!(edit.changed().is_empty());
+        edit.set("exposure", 0.0);
+        edit.commit("Exposure");
+        assert_eq!(edit.changed()["exposure"].as_f64(), Some(0.0));
+        assert!(edit.undo());
+        assert!(!edit.changed().contains_key("exposure"));
     }
 }

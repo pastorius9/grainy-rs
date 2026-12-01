@@ -49,14 +49,14 @@ pub const POLL: Duration = Duration::from_secs(15);
 
 /// The photo backgrounds of the 사진 배경 menu: (Korean label, key, colour) (`BACKGROUNDS` of luma/app.py).
 pub const BACKGROUNDS: [(&str, &str, Color32); 4] = [
-    ("검정", "black", Color32::from_rgb(0x10, 0x12, 0x15)),
-    ("어두운 회색", "dark_grey", Color32::from_rgb(0x2b, 0x2e, 0x33)),
+    ("검정", "black", crate::theme::WINDOW),
+    ("어두운 회색", "dark_grey", crate::theme::PANEL_HEADER_LINE),
     ("중간 회색", "mid_grey", Color32::from_rgb(0x80, 0x80, 0x80)),
     ("흰색", "white", Color32::from_rgb(0xff, 0xff, 0xff)),
 ];
 
 /// What `BACKGROUNDS.get(key, '#101215')` falls back to.
-const UNKNOWN_BACKGROUND: Color32 = Color32::from_rgb(0x10, 0x12, 0x15);
+const UNKNOWN_BACKGROUND: Color32 = crate::theme::WINDOW;
 /// Lights out (`toggle_lights` paints the views `#000000`): the window's own black (`#101215`) is kept, as the
 /// committed snapshot of lights out (`settings-lights-*`) shows it; one constant to change, with that snapshot.
 const LIGHTS_OUT: Color32 = UNKNOWN_BACKGROUND;
@@ -628,7 +628,7 @@ pub fn status_button(ui: &mut eframe::egui::Ui, cx: &mut AppContext) {
         let state = cx.state::<DisplayState>();
         (state.button_text(), state.tooltip())
     };
-    let mut response = crate::widgets::button(ui, &text);
+    let mut response = crate::widgets::Button::new(&text).kind(crate::widgets::Kind::Quiet).height(22.0).show(ui);
     if !tooltip.is_empty() {
         response = response.on_hover_text(tooltip);
     }

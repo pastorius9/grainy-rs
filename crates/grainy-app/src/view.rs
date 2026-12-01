@@ -25,20 +25,26 @@ const MAX_ZOOM: f32 = 16.0;
 
 impl AppContext {
     pub(crate) fn center(&mut self, ui: &mut Ui, tools: &mut [Box<dyn CanvasTool>]) {
+        let compact = t::compact_height(ui.ctx());
         if self.mode == Mode::Develop && self.bars {
-            Panel::bottom("filmstrip")
-                .frame(Frame::new().fill(t::BG).inner_margin(Margin::symmetric(3, 3)))
+            let strip = Panel::bottom("filmstrip")
+                .frame(Frame::new().fill(t::STRIP).inner_margin(Margin::symmetric(6, 4)))
                 .show_separator_line(false)
                 .resizable(false)
                 .exact_size(132.0)
                 .show(ui, |ui| self.filmstrip(ui));
+            let r = strip.response.rect;
+            ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, t::REGION_LINE));
         }
         if self.bars {
-            Panel::bottom("view_bar")
-                .frame(Frame::new().fill(t::BG).inner_margin(Margin { left: 12, right: 12, top: 9, bottom: 9 }))
+            let vpad = if compact { 6 } else { 8 };
+            let bar = Panel::bottom("view_bar")
+                .frame(Frame::new().fill(t::BG).inner_margin(Margin { left: 12, right: 12, top: vpad, bottom: vpad }))
                 .show_separator_line(false)
                 .resizable(false)
                 .show(ui, |ui| self.view_bar(ui));
+            let r = bar.response.rect;
+            ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, t::REGION_LINE));
         }
         if self.mode == Mode::Library && self.bars {
             Panel::top("library_toolbar")
@@ -176,7 +182,7 @@ impl AppContext {
                 Pos2::new(area.right() - galley.size().x - 22.0, area.top() + 10.0),
                 galley.size() + Vec2::new(12.0, 6.0),
             );
-            painter.rect_filled(badge, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 18, 21, 210));
+            painter.rect_filled(badge, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 16, 16, 210));
             painter.rect_stroke(badge, CornerRadius::ZERO, Stroke::new(1.0, t::BRAND), StrokeKind::Inside);
             painter.galley(badge.min + Vec2::new(6.0, 3.0), galley, t::BRAND);
         }
@@ -331,7 +337,7 @@ impl AppContext {
     /// The settings that differ from the defaults, as JSON, the undo depth and the last render (developer
     /// overlay).
     fn paint_debug_overlay(&self, ui: &Ui, area: Rect) {
-        let changed = self.doc.edit().changed();
+        let changed = self.doc.edit().changed_values();
         let (undo, redo) = self.doc.edit().depth();
         let pv = if self.settings().i64("tone_version") >= 4 { "PV4" } else { "PV3" };
         let mut text = format!("debug · {pv} · undo {undo} · redo {redo} · {} changed", changed.len());
@@ -348,21 +354,21 @@ impl AppContext {
             ));
         }
         if !changed.is_empty() {
-            let json = serde_json::to_string_pretty(&serde_json::Value::Object(changed)).unwrap_or_default();
+            let json = serde_json::to_string_pretty(changed).unwrap_or_default();
             text.push('\n');
             text.push_str(&json);
         }
         let font = egui::FontId::monospace(11.0);
-        let galley = ui.painter().layout(text, font, Color32::from_rgb(0xc9, 0xf1, 0xf2), 360.0);
+        let galley = ui.painter().layout(text, font, crate::theme::TEXT, 360.0);
         let rect = Rect::from_min_size(area.min + Vec2::new(10.0, 10.0), galley.size() + Vec2::splat(12.0));
         let painter = ui.painter_at(area);
-        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 18, 21, 215));
+        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 16, 16, 215));
         painter.galley(rect.min + Vec2::splat(6.0), galley, Color32::WHITE);
     }
 
     fn view_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.spacing_mut().item_spacing.x = 6.0;
             let fit_tip = tr_with!("사진 전체를 화면에 맞춥니다. ({0}로 1:1과 번갈아 봅니다)", hint("Z"));
             if widgets::button(ui, &tr("맞춤")).on_hover_text(fit_tip).clicked() {
                 self.run("view.fit");
@@ -376,7 +382,7 @@ impl AppContext {
             if Button::new(&tr("클리핑")).checked(clipping).show(ui).on_hover_text(clip_tip).clicked() {
                 self.run("view.clipping");
             }
-            ui.add_space(2.0);
+            ui.add_space(8.0);
             let zoom = match self.zoom {
                 Zoom::Fit => tr("화면 맞춤"),
                 Zoom::Actual => "100%".to_owned(),
@@ -387,7 +393,7 @@ impl AppContext {
             };
             widgets::label(ui, &zoom, t::MUTED, t::FONT_SIZE);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if widgets::button(ui, &tr("다시 실행")).on_hover_text(tr("열린 사진에서 다시 실행")).clicked()
                 {
                     self.run("develop.redo");
@@ -396,6 +402,10 @@ impl AppContext {
                 {
                     self.run("develop.undo");
                 }
+                ui.add_space(2.0);
+                let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                ui.painter().vline(sep_rect.center().x, sep_rect.y_range(), Stroke::new(1.0, t::DISABLED_BORDER));
+                ui.add_space(2.0);
                 let before =
                     Button::new(&tr("원본 비교")).checked(self.before).show(ui).on_hover_text(tr("단축키: \\"));
                 if before.clicked() {
@@ -481,21 +491,13 @@ impl AppContext {
         let rect = Rect::from_min_max(cell.min + Vec2::new(4.0, 3.0), cell.max - Vec2::new(4.0, 3.0));
         let current = id == self.doc.current_id();
         let selected = current || self.doc.is_selected(id);
-        let multi = selected && self.doc.multiple_selected();
-        let (border, fill) = if current && multi {
-            (t::BRAND, t::LIST_SELECTED)
-        } else if selected {
-            (t::LIST_SELECTED_BORDER, t::LIST_SELECTED)
-        } else if hover {
-            (t::BUTTON_BORDER, t::LIST_HOVER)
-        } else {
-            (t::LIST_BG, t::LIST_BG)
-        };
         let painter = ui.painter();
-        painter.rect(rect, CornerRadius::ZERO, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+        if hover && !current {
+            painter.rect_filled(rect, CornerRadius::same(6), t::LIST_HOVER);
+        }
         let area = Rect::from_min_max(rect.min + Vec2::splat(inset.0), rect.max - Vec2::new(inset.0, inset.1));
         let thumb = self.thumbs.get(&id);
-        match thumb {
+        let photo_rect = match thumb {
             Some(thumb) if thumb.texture.is_some() && thumb.size.x > 0.0 => {
                 let scale = (area.width() / thumb.size.x).min(area.height() / thumb.size.y);
                 let target = Rect::from_center_size(area.center(), thumb.size * scale);
@@ -503,18 +505,31 @@ impl AppContext {
                 if let Some(texture) = &thumb.texture {
                     painter.image(texture.id(), target, uv, Color32::WHITE);
                 }
+                target
             }
             Some(thumb) if thumb.error.is_some() => {
-                painter.rect_filled(area, CornerRadius::ZERO, t::THUMB_EMPTY);
+                painter.rect_filled(area, CornerRadius::same(3), t::THUMB_EMPTY);
                 painter.text(area.center(), egui::Align2::CENTER_CENTER, "!", t::bold(18.0), t::MUTED);
+                area
             }
             _ => {
-                painter.rect_filled(area, CornerRadius::ZERO, t::THUMB_EMPTY);
+                painter.rect_filled(area, CornerRadius::same(3), t::THUMB_EMPTY);
+                area
             }
+        };
+        if current {
+            widgets::brackets(painter, photo_rect.expand(2.5), 9.0);
+        } else if selected {
+            painter.rect_stroke(
+                photo_rect.expand(1.5),
+                CornerRadius::same(4),
+                Stroke::new(2.0, t::LIST_SELECTED_BORDER),
+                StrokeKind::Outside,
+            );
         }
         if let Some(status) = thumb.map(|t| t.status.as_str()).filter(|s| !s.is_empty()) {
             let badge = Rect::from_min_size(area.min, Vec2::new(area.width(), 18.0));
-            painter.rect_filled(badge, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(22, 27, 33, 210));
+            painter.rect_filled(badge, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(16, 16, 16, 210));
             let galley = widgets::elided(ui, &tr(status), t::font(t::FONT_SIZE), t::BRAND, badge.width());
             painter.galley(badge.center() - galley.size() / 2.0, galley, t::BRAND);
         }
@@ -525,18 +540,21 @@ impl AppContext {
             "파랑" => Color32::from_rgb(0x95, 0xbc, 0xe9),
             "보라" => Color32::from_rgb(0xc6, 0xa2, 0xe2),
             _ if current => t::BRAND,
-            _ => t::VALUE,
+            _ if selected => t::TEXT,
+            _ => t::SECTION,
         };
         let (name, stars) = photo.caption();
         let label = Rect::from_min_size(
-            Pos2::new(rect.left() + 5.0, rect.bottom() - 33.0),
-            Vec2::new(rect.width() - 10.0, 17.0),
+            Pos2::new(rect.left() + 5.0, rect.bottom() - 32.0),
+            Vec2::new(rect.width() - 10.0, 16.0),
         );
-        let galley = widgets::elided_middle(ui, &name, t::font(t::FONT_SIZE), color, label.width());
+        let name_font = if current { t::bold(12.5) } else { t::font(12.5) };
+        let galley = widgets::elided_middle(ui, &name, name_font, color, label.width());
         painter.galley(label.center() - galley.size() / 2.0, galley, color);
         if !stars.is_empty() {
-            let line = label.translate(Vec2::new(0.0, 16.0));
-            let galley = widgets::galley(ui, stars, t::font(t::FONT_SIZE), color);
+            let line = label.translate(Vec2::new(0.0, 15.0));
+            let size = (line.width() / stars.chars().count() as f32).min(t::FONT_SIZE);
+            let galley = widgets::galley(ui, stars, t::font(size), color);
             painter.galley(line.center() - galley.size() / 2.0, galley, color);
         }
         self.thumbs_drawn.insert(id, index);
@@ -563,17 +581,30 @@ impl AppContext {
             crate::text::tr_with("{0}장", &[&self.doc.len().to_string()])
         };
         ui.horizontal(|ui| {
-            widgets::label(ui, &source, t::MUTED, t::FONT_SIZE);
-            ui.add_space(8.0);
-            widgets::label(ui, &count, t::MUTED, t::FONT_SIZE);
+            let title_g = widgets::galley(ui, &source, t::bold(16.0), t::BRAND);
+            let count_g = widgets::galley(ui, &count, t::font(t::FONT_SIZE), t::MUTED);
+            let row_h = title_g.size().y.max(count_g.size().y);
+            let (tr_rect, _) = ui.allocate_exact_size(Vec2::new(title_g.size().x, row_h), Sense::hover());
+            ui.painter().galley(
+                Pos2::new(tr_rect.left(), tr_rect.center().y - title_g.size().y * 0.5),
+                title_g,
+                t::BRAND,
+            );
+            ui.add_space(6.0);
+            let (ct_rect, _) = ui.allocate_exact_size(Vec2::new(count_g.size().x, row_h), Sense::hover());
+            ui.painter().galley(
+                Pos2::new(ct_rect.left(), ct_rect.center().y - count_g.size().y * 0.5 + 1.0),
+                count_g,
+                t::MUTED,
+            );
         });
         ui.horizontal(|ui| {
-            widgets::label(ui, "YOUR LIGHT. YOUR LOOK.", t::MUTED, t::FONT_SIZE);
+            widgets::label(ui, "YOUR LIGHT. YOUR LOOK.", t::MUTED, 11.5);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if Button::new("↓")
                     .checked(query.descending)
-                    .width(35.0)
+                    .width(32.0)
                     .show(ui)
                     .on_hover_text(tr("역순으로 정렬"))
                     .clicked()
@@ -584,11 +615,10 @@ impl AppContext {
                 let sorts: Vec<String> =
                     ["가져온 순서", "파일 이름", "촬영 시간", "별점"].iter().map(|s| tr(s)).collect();
                 let index = keys.iter().position(|k| *k == query.sort).unwrap_or(0);
-                if let Some(i) = crate::panels::controls::choice(ui, "sort_order", "", &sorts, index, 120.0) {
+                if let Some(i) = crate::panels::controls::choice(ui, "sort_order", "", &sorts, index, 124.0) {
                     self.change_query(|q| q.sort = keys[i].to_owned());
                 }
-                ui.add_space(6.0);
-                ui.allocate_ui(Vec2::new(230.0, 30.0), |ui| {
+                ui.allocate_ui(Vec2::new(230.0, t::CONTROL_HEIGHT), |ui| {
                     let mut search = std::mem::take(&mut self.search);
                     let changed =
                         widgets::line_edit(ui, "library_search", &mut search, &tr("파일명 · 키워드 검색")).changed();
@@ -604,7 +634,7 @@ impl AppContext {
 
     fn grid(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
-        ui.painter().rect_filled(area, CornerRadius::ZERO, t::BG);
+        ui.painter().rect_filled(area, CornerRadius::ZERO, t::WINDOW);
         egui::ScrollArea::vertical().id_salt("grid").auto_shrink([false, false]).show(ui, |ui| {
             // `setGridSize(QSize(228,190))`, `setSpacing(8)`: cells left to right, wrapping.
             let width = ui.available_width();

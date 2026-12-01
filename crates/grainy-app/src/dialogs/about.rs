@@ -61,7 +61,9 @@ impl MessageBox {
     }
 }
 
-/// The attribution of the embedded Lensfun database (also in `THIRD_PARTY_NOTICES.md`).
+/// The UI fonts included in the release notices.
+pub const FONT_NOTICE: &str = "화면 글꼴 Archivo · Noto Sans KR (SIL OFL 1.1).";
+/// The attribution of the embedded Lensfun database.
 pub const LENSFUN_NOTICE: &str = "렌즈 보정 데이터: Lensfun 프로젝트 및 기여자, CC BY-SA 3.0";
 
 /// Port of `show_about`: the version and the notice of the licences and trademarks. The version line names the Rust
@@ -69,8 +71,9 @@ pub const LENSFUN_NOTICE: &str = "렌즈 보정 데이터: Lensfun 프로젝트 
 pub fn about_box() -> MessageBox {
     let mut message = MessageBox::information("about", tr("Grainy 정보"), format!("Grainy RS {RS_VERSION}"));
     let oracle = tr("원본을 건드리지 않는 사진 보정·관리 프로그램입니다.\n\nGrainy의 코드는 MIT 라이선스입니다. 함께 들어 있는 외부 부품의 라이선스 고지는 배포본의 THIRD_PARTY_LICENSES 폴더에 있습니다.\n\nAdobe, Lightroom, Photoshop은 Adobe Inc.의 상표입니다. Grainy는 Adobe가 만들거나 후원·보증한 프로그램이 아니며 Adobe와 관련이 없습니다. 그 밖의 상표는 각 소유자의 것입니다.");
-    // The notice the Rust app adds: the built-in lens database (Lensfun, CC BY-SA 3.0) is third-party data.
-    message.informative = format!("{oracle}\n\n{}", tr(LENSFUN_NOTICE));
+    // The original program shipped a directory of notices. Both RS packages use a single file.
+    let notice = oracle.replace(&tr("THIRD_PARTY_LICENSES 폴더"), &tr("THIRD_PARTY_NOTICES.txt 파일"));
+    message.informative = format!("{notice}\n\n{}\n\n{}", tr(FONT_NOTICE), tr(LENSFUN_NOTICE));
     message.buttons.clear();
     message.buttons.push((tr("확인"), None));
     message
@@ -79,7 +82,7 @@ pub fn about_box() -> MessageBox {
 fn paint_icon(ui: &mut egui::Ui, icon: Icon) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
     let (fill, letter) = match icon {
-        Icon::Information => (egui::Color32::from_rgb(0x3f, 0x7f, 0x86), "i"),
+        Icon::Information => (crate::theme::HANDLE, "i"),
         Icon::Warning => (egui::Color32::from_rgb(0xb8, 0x9c, 0x76), "!"),
     };
     ui.painter().circle_filled(rect.center(), 15.0, fill);

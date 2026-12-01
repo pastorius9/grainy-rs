@@ -114,13 +114,15 @@ pub(crate) fn browser(cx: &mut AppContext, ui: &mut egui::Ui) {
     }
     if let Some(name) = cx.settings().value("creative_profile")["name"].as_str() {
         ui.label(name);
-        let mut amount = cx.settings().f64("profile_amount");
-        let r = ui.add(egui::Slider::new(&mut amount, 0.0..=200.).suffix("%").text(tr("프로파일 강도")));
-        if r.changed() {
-            cx.doc.edit_mut().set("profile_amount", amount);
+        let spec = &crate::adjustments::PROFILE_AMOUNT;
+        let value = cx.settings().f64(spec.key);
+        let origin = cx.edit_state().origin().f64(spec.key);
+        let event = crate::widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, true);
+        if let Some(next) = event.set {
+            cx.doc.edit_mut().set(spec.key, next);
             cx.before = false;
         }
-        if r.drag_stopped() || (r.changed() && !r.dragged()) {
+        if event.commit {
             cx.doc.edit_mut().commit("크리에이티브 프로파일");
         }
         if ui.button(tr("해제")).clicked() {

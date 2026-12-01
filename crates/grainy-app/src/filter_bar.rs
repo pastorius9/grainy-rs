@@ -548,23 +548,21 @@ pub fn show(ui: &mut Ui, cx: &mut AppContext) {
     if cx.state::<FilterBarState>().tab == Tab::Metadata {
         ensure_facets(cx);
     }
-    Panel::top("library_filter_bar")
-        .frame(Frame::new().fill(t::PANEL_BODY).stroke(Stroke::new(1.0, t::PANEL_HEADER_LINE)).inner_margin(Margin {
-            left: 15,
-            right: 15,
-            top: 3,
-            bottom: 4,
-        }))
+    let panel = Panel::top("library_filter_bar")
+        .frame(Frame::new().fill(t::BG).inner_margin(Margin { left: 15, right: 15, top: 5, bottom: 6 }))
         .show_separator_line(false)
         .resizable(false)
         .show(ui, |ui| draw_bar(ui, cx));
+    let r = panel.response.rect;
+    ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
+    ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, t::REGION_LINE));
 }
 
 fn tab_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
-    let font = if selected { t::bold(11.0) } else { t::font(11.0) };
-    let color = if selected { t::CHECKED_TEXT } else { t::TEXT };
+    let font = if selected { t::bold(12.0) } else { t::font(12.0) };
+    let color = if selected { t::CHECKED_TEXT } else { t::SECTION };
     let galley = widgets::galley(ui, label, font, color);
-    let size = Vec2::new((galley.size().x + 16.0).max(46.0), 21.0);
+    let size = Vec2::new((galley.size().x + 18.0).max(48.0), 26.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let fill = if selected {
         t::CHECKED
@@ -573,29 +571,25 @@ fn tab_button(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     } else {
         Color32::TRANSPARENT
     };
-    let border = if selected {
-        Some(t::CHECKED_BORDER)
+    let text_color = if selected {
+        t::CHECKED_TEXT
     } else if response.hovered() {
-        Some(t::BUTTON_BORDER)
+        t::TEXT
     } else {
-        None
+        t::SECTION
     };
-    ui.painter().rect(
-        rect,
-        CornerRadius::ZERO,
-        fill,
-        border.map_or(Stroke::NONE, |c| Stroke::new(1.0, c)),
-        StrokeKind::Inside,
-    );
-    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
+    if fill != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+    }
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, text_color);
     response.widget_info(|| WidgetInfo::selected(Role::Tab, true, selected, label));
     response
 }
 
 fn chip_button(ui: &mut Ui, label: &str, active: bool, accessible: &str) -> egui::Response {
-    let color = if active { t::CHECKED_TEXT } else { t::TEXT };
-    let galley = widgets::galley(ui, label, t::font(11.0), color);
-    let size = Vec2::new((galley.size().x + 12.0).max(24.0), 21.0);
+    let color = if active { t::LIT } else { t::TEXT };
+    let galley = widgets::galley(ui, label, if active { t::bold(12.0) } else { t::font(12.0) }, color);
+    let size = Vec2::new((galley.size().x + 16.0).max(28.0), 26.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let fill = if active {
         t::CHECKED
@@ -604,21 +598,14 @@ fn chip_button(ui: &mut Ui, label: &str, active: bool, accessible: &str) -> egui
     } else {
         t::BUTTON
     };
-    let border = if active {
-        t::CHECKED_BORDER
-    } else if response.hovered() {
-        t::BUTTON_HOVER_BORDER
-    } else {
-        t::BUTTON_BORDER
-    };
-    ui.painter().rect(rect, CornerRadius::ZERO, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+    ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, accessible));
     response
 }
 
 fn swatch_button(ui: &mut Ui, color: Color32, active: bool, accessible: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(20.0, 21.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(24.0, 26.0), Sense::click());
     let bg = if active {
         t::CHECKED
     } else if response.hovered() {
@@ -626,17 +613,11 @@ fn swatch_button(ui: &mut Ui, color: Color32, active: bool, accessible: &str) ->
     } else {
         t::BUTTON
     };
-    let border = if active { t::CHECKED_BORDER } else { t::BUTTON_BORDER };
-    ui.painter().rect(rect, CornerRadius::ZERO, bg, Stroke::new(1.0, border), StrokeKind::Inside);
-    let dot = Rect::from_center_size(rect.center(), Vec2::splat(10.0));
-    ui.painter().rect_filled(dot, CornerRadius::ZERO, color);
-    if !active {
-        ui.painter().rect_stroke(
-            dot,
-            CornerRadius::ZERO,
-            Stroke::new(1.0, Color32::from_black_alpha(120)),
-            StrokeKind::Inside,
-        );
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    let dot = Rect::from_center_size(rect.center(), Vec2::splat(12.0));
+    ui.painter().rect_filled(dot, CornerRadius::same(3), color);
+    if active {
+        ui.painter().rect_stroke(dot.expand(2.5), 3, Stroke::new(1.5, t::LIT), StrokeKind::Inside);
     }
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, active, accessible));
     response
@@ -648,15 +629,14 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
     let mut open_advanced = false;
     let mut clear_all = false;
     let query = cx.doc.query();
-    let any_active = state.has_criteria()
-        || !query.search.is_empty()
-        || query.mode != "all"
-        || query.rules.as_object().is_some_and(|m| !m.is_empty());
+    let has_rules = query.rules.as_object().is_some_and(|m| !m.is_empty());
+    let advanced_active = has_rules && query.rules != state.applied_rules;
+    let any_active = state.has_criteria() || !query.search.is_empty() || query.mode != "all" || has_rules;
 
     // Row 1: Lightroom-style Filter Bar header (Text | Attribute | Metadata | None + controls)
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        widgets::label(ui, &tr("필터"), t::SECTION, 11.0);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        widgets::label(ui, &tr("필터"), t::MUTED, 12.0);
         ui.add_space(4.0);
         for (tab, label) in
             [(Tab::Text, "텍스트"), (Tab::Attribute, "속성"), (Tab::Metadata, "메타데이터"), (Tab::None, "없음")]
@@ -695,7 +675,7 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let adv_label = tr("상세…");
-            if chip_button(ui, &adv_label, false, &tr("상세 필터")).clicked() {
+            if chip_button(ui, &adv_label, advanced_active, &tr("상세 필터")).clicked() {
                 open_advanced = true;
             }
             if any_active {
@@ -723,23 +703,13 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                     state.enabled = true;
                     changed = true;
                 }
-                let edit = ui
-                    .allocate_ui(Vec2::new(260.0, 24.0), |ui| {
-                        let frame = Frame::new()
-                            .fill(t::INPUT_BG)
-                            .stroke(Stroke::new(1.0, t::INPUT_BORDER))
-                            .inner_margin(Margin::symmetric(6, 3));
-                        egui::TextEdit::singleline(&mut state.text_query)
-                            .id_salt("filter_bar_text_input")
-                            .hint_text(egui::RichText::new(tr("검색어 입력…")).color(t::MUTED))
-                            .frame(frame)
-                            .desired_width(f32::INFINITY)
-                            .text_color(t::TEXT)
-                            .show(ui)
-                            .response
-                            .response
-                    })
-                    .inner;
+                let edit = widgets::line_edit_width(
+                    ui,
+                    "filter_bar_text_input",
+                    &mut state.text_query,
+                    &tr("검색어 입력…"),
+                    260.0,
+                );
                 if state.focus_text {
                     edit.request_focus();
                     state.focus_text = false;
@@ -763,7 +733,7 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                 for (flag_val, glyph, name) in
                     [(1i64, "✓", "선택 표시"), (0i64, "○", "미지정"), (-1i64, "×", "제외 표시")]
                 {
-                    let active = state.flags.contains(&flag_val);
+                    let active = state.enabled && state.flags.contains(&flag_val);
                     let tip = tr(name);
                     if chip_button(ui, glyph, active, &tip).on_hover_text(tip).clicked() {
                         if !state.flags.remove(&flag_val) {
@@ -778,7 +748,7 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                 // Rating comparator + 5 stars
                 widgets::label(ui, &tr("별점:"), t::MUTED, 11.0);
                 let op_tip = tr("별점 조건: 이상 / 이하 / 같음");
-                if chip_button(ui, state.rating_op.symbol(), state.rating.is_some(), &op_tip)
+                if chip_button(ui, state.rating_op.symbol(), state.enabled && state.rating.is_some(), &op_tip)
                     .on_hover_text(op_tip)
                     .clicked()
                 {
@@ -793,8 +763,8 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                     let glyph = if filled { "★" } else { "☆" };
                     let label = tr_with("별점 {0}개", &[&star.to_string()]);
                     let (rect, response) = ui.allocate_exact_size(Vec2::new(18.0, 21.0), Sense::click());
-                    let color = if filled {
-                        t::BRAND
+                    let color = if filled && state.enabled {
+                        t::LIT
                     } else if response.hovered() {
                         t::TEXT
                     } else {
@@ -813,7 +783,7 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                 // Colour labels
                 widgets::label(ui, &tr("라벨:"), t::MUTED, 11.0);
                 for (name, color) in LABEL_SWATCHES {
-                    let active = state.labels.contains(name);
+                    let active = state.enabled && state.labels.contains(name);
                     let tip = tr(name);
                     if swatch_button(ui, color, active, &tip).on_hover_text(tip).clicked() {
                         if !state.labels.remove(name) {
@@ -837,13 +807,13 @@ fn draw_bar(ui: &mut Ui, cx: &mut AppContext) {
                     changed = true;
                 }
                 let virt_label = tr("가상 사본");
-                if chip_button(ui, &virt_label, state.virtual_only, &virt_label).clicked() {
+                if chip_button(ui, &virt_label, state.enabled && state.virtual_only, &virt_label).clicked() {
                     state.virtual_only = !state.virtual_only;
                     state.enabled = true;
                     changed = true;
                 }
                 let miss_label = tr("누락");
-                if chip_button(ui, &miss_label, state.missing_only, &miss_label).clicked() {
+                if chip_button(ui, &miss_label, state.enabled && state.missing_only, &miss_label).clicked() {
                     state.missing_only = !state.missing_only;
                     state.enabled = true;
                     changed = true;

@@ -13,7 +13,7 @@ use crate::theme as t;
 use crate::widgets::{self, Button, Kind};
 
 /// `heading.setStyleSheet('... color:#e7c9a2')`.
-const HEADING: egui::Color32 = egui::Color32::from_rgb(0xe7, 0xc9, 0xa2);
+const HEADING: egui::Color32 = crate::theme::BRAND;
 
 /// The box's state: the fields as typed, and the text of the status label.
 pub struct DisplayDialog {

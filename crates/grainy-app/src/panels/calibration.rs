@@ -120,13 +120,15 @@ pub fn profile_box(ui: &mut Ui, cx: &mut AppContext) {
         cx.run("raw.browse_dcp");
     }
     if cx.settings().bool("dcp_profile") {
-        let mut v = cx.settings().f64("dcp_amount");
-        let response = ui.add(eframe::egui::Slider::new(&mut v, 0.0..=200.).suffix("%").text(tr("프로파일 강도")));
-        if response.changed() {
-            cx.doc.edit_mut().set("dcp_amount", v);
+        let spec = &crate::adjustments::DCP_AMOUNT;
+        let value = cx.settings().f64(spec.key);
+        let origin = cx.edit_state().origin().f64(spec.key);
+        let event = crate::widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, true);
+        if let Some(next) = event.set {
+            cx.doc.edit_mut().set(spec.key, next);
             cx.before = false;
         }
-        if response.drag_stopped() || (response.changed() && !response.dragged()) {
+        if event.commit {
             cx.doc.edit_mut().commit("DCP 프로파일");
         }
     }
@@ -156,17 +158,26 @@ pub fn raw_white_balance(ui: &mut Ui, cx: &mut AppContext) {
     struct WhiteDisplay {
         key: Option<(u64, u64, u64, bool)>,
         shown: Option<(f64, f64)>,
+        origin: (f64, f64),
     }
     let key = (cx.document_generation, cx.doc.current_id(), cx.doc.edit().version(), camera.is_some());
     if cx.state::<WhiteDisplay>().key != Some(key) {
         let shown = raw::display_raw_white(cx.settings(), raw::source_info(cx.settings(), camera.as_ref()));
-        *cx.state::<WhiteDisplay>() = WhiteDisplay { key: Some(key), shown };
+        let mut base = cx.edit_state().origin().clone();
+        if base.str("raw_mode") == "legacy" && enabled {
+            base.set("raw_mode", "as_shot");
+        }
+        let origin =
+            raw::display_raw_white(&base, camera.as_ref()).unwrap_or((base.f64("raw_kelvin"), base.f64("raw_tint")));
+        *cx.state::<WhiteDisplay>() = WhiteDisplay { key: Some(key), shown, origin };
     }
     let shown = cx.state::<WhiteDisplay>().shown;
     let displayed = shown.unwrap_or((cx.settings().f64("raw_kelvin"), cx.settings().f64("raw_tint")));
     for spec in adjustments::at(Place::Raw) {
         let value = if spec.key == "raw_kelvin" { displayed.0 } else { displayed.1 };
-        let event = widgets::adjustment(ui, spec, value, enabled);
+        let origin = cx.state::<WhiteDisplay>().origin;
+        let base = if spec.key == "raw_kelvin" { origin.0 } else { origin.1 };
+        let event = widgets::meter(ui, spec.key, &tr(spec.label), spec, value, base, enabled);
         if let Some(new) = event.set {
             // The other slider keeps what it shows (`control.slider.value()` of both).
             let (kelvin, tint) = if spec.key == "raw_kelvin" { (new, displayed.1) } else { (displayed.0, new) };
@@ -212,13 +223,15 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         raw_profile(ui, cx, width);
     }
     crate::dialogs::creative::browser(cx, ui);
-    let mut tint = cx.settings().f64("shadows_tint");
-    let response = ui.add(eframe::egui::Slider::new(&mut tint, -100.0..=100.).text(tr("그림자 색조")));
-    if response.changed() {
-        cx.doc.edit_mut().set("shadows_tint", tint);
+    let spec = &crate::adjustments::SHADOWS_TINT;
+    let value = cx.settings().f64(spec.key);
+    let origin = cx.edit_state().origin().f64(spec.key);
+    let event = crate::widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, true);
+    if let Some(next) = event.set {
+        cx.doc.edit_mut().set(spec.key, next);
         cx.before = false;
     }
-    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+    if event.commit {
         cx.doc.edit_mut().commit("그림자 색조");
     }
     for (i, title) in ["빨강 원색 보정", "초록 원색 보정", "파랑 원색 보정"].iter().enumerate() {

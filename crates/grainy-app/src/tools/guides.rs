@@ -316,13 +316,13 @@ impl CanvasTool for Guides {
             cx.egui.set_cursor_icon(CursorIcon::Crosshair);
         }
         let Some(s) = cx.state_ref::<GuideState>() else { return };
-        let mark = Color32::from_rgb(0xf7, 0xdf, 0xbc);
+        let mark = crate::theme::BRAND;
         let corners: Vec<Pos2> = s.marks.iter().map(|p| view.to_screen(*p)).collect();
         for pair in corners.windows(2) {
             painter.line_segment([pair[0], pair[1]], Stroke::new(1.5, mark));
         }
         for p in &corners {
-            painter.circle(*p, 4.0, Color32::from_rgb(0x20, 0x23, 0x27), Stroke::new(1.5, mark));
+            painter.circle(*p, 4.0, crate::theme::BUTTON, Stroke::new(1.5, mark));
         }
         if s.stroke.is_empty() {
             return;

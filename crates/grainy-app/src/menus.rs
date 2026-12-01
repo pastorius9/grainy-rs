@@ -183,13 +183,14 @@ fn entries(ui: &mut Ui, cx: &mut AppContext, list: &[Entry]) {
 impl AppContext {
     pub(crate) fn menu_bar(&mut self, ui: &mut Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.spacing_mut().button_padding = egui::vec2(9.0, 4.0);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+            ui.visuals_mut().widgets.inactive.fg_stroke = egui::Stroke::new(1.0, crate::theme::SECTION);
             ui.menu_button(tr(TITLES[0]), |ui| self.file_menu(ui));
             ui.menu_button(tr(TITLES[1]), |ui| self.edit_menu(ui));
             ui.menu_button(tr(TITLES[2]), |ui| {
                 entries(ui, self, LIBRARY);
-                ui.menu_button(tr("색 라벨"), |ui| {
+                crate::widgets::submenu(ui, tr("색 라벨"), |ui| {
                     for (name, key) in LABELS {
                         let value = if name == "해제" { "" } else { name };
                         if entry(ui, name, key, commands::enabled(self, "cull.color_label"), None) {
@@ -206,7 +207,9 @@ impl AppContext {
             ui.menu_button(tr(TITLES[7]), |ui| {
                 entries(ui, self, WORKFLOW);
                 ui.separator();
-                ui.menu_button(tr("외부 편집기로 편집"), |ui| crate::edit_in::draw_submenu(ui, self));
+                crate::widgets::submenu(ui, tr("외부 편집기로 편집"), |ui| {
+                    crate::edit_in::draw_submenu(ui, self)
+                });
             });
             ui.menu_button(tr(TITLES[8]), |ui| self.settings_menu(ui));
         });
@@ -238,7 +241,7 @@ impl AppContext {
 
     fn view_menu(&mut self, ui: &mut Ui) {
         entries(ui, self, VIEW);
-        ui.menu_button(tr("사진 배경"), |ui| {
+        crate::widgets::submenu(ui, tr("사진 배경"), |ui| {
             let current = crate::display::background_key(self);
             for (name, key, _) in crate::display::BACKGROUNDS {
                 if entry(ui, name, "", true, Some(key == current)) {
@@ -248,7 +251,7 @@ impl AppContext {
             }
         });
         ui.add_enabled_ui(self.proof_available(), |ui| {
-            ui.menu_button(crate::text::tr("소프트 프루핑"), |ui| {
+            crate::widgets::submenu(ui, crate::text::tr("소프트 프루핑"), |ui| {
                 let mut proof = self.soft_proof.clone();
                 let mut changed = false;
                 if entry(ui, &crate::text::tr("소프트 프루핑 끄기"), "", true, Some(!proof.enabled)) {
@@ -306,7 +309,7 @@ impl AppContext {
         command(ui, self, "외부 편집기 설정…", "edit_in.settings", Invocation::default());
         let scale = commands::settings::ui_scale(self);
         let scale_pct = (scale * 100.0).round() as u32;
-        ui.menu_button(tr_with("화면 배율 ({0}%)", &[&scale_pct.to_string()]), |ui| {
+        crate::widgets::submenu(ui, tr_with("화면 배율 ({0}%)", &[&scale_pct.to_string()]), |ui| {
             for pct in commands::settings::UI_SCALE_PRESETS {
                 let factor = pct as f32 / 100.0;
                 let label = if pct == 100 { format!("{pct}% ({})", tr("기본값")) } else { format!("{pct}%") };

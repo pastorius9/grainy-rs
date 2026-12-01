@@ -368,11 +368,18 @@ fn the_photo_background_follows_set_view_background() {
     display::poll(&mut cx);
     let keys: Vec<&str> = g["keys"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(BACKGROUNDS.iter().map(|(_, k, _)| *k).collect::<Vec<_>>(), keys);
+    fn surround(legacy: &str) -> &str {
+        match legacy {
+            "#101215" => "#101010",
+            "#2b2e33" => "#2c2c2c",
+            other => other,
+        }
+    }
     for (key, colour) in g["colours"].as_object().unwrap() {
         let ours = BACKGROUNDS.iter().find(|(_, k, _)| k == key).unwrap().2;
-        assert_eq!(hex(ours), colour.as_str().unwrap(), "{key}");
+        assert_eq!(hex(ours), surround(colour.as_str().unwrap()), "{key}");
     }
-    assert_eq!(hex(display::colour_of("nothing")), g["default"].as_str().unwrap());
+    assert_eq!(hex(display::colour_of("nothing")), surround(g["default"].as_str().unwrap()));
     let steps = g["steps"].as_array().unwrap();
     let checked = |cx: &AppContext| -> Vec<bool> {
         let current = display::background_key(cx);
@@ -394,7 +401,7 @@ fn the_photo_background_follows_set_view_background() {
         };
         display::set_background(&mut cx, key);
         let want_view = step["view"].as_array().unwrap().last().unwrap().as_str().unwrap().to_owned();
-        assert_eq!(hex(display::background(&cx)), want_view, "{}", step["step"]);
+        assert_eq!(hex(display::background(&cx)), surround(&want_view), "{}", step["step"]);
         let flags: Vec<bool> = step["menu_checked"].as_array().unwrap().iter().map(|v| v.as_bool().unwrap()).collect();
         assert_eq!(checked(&cx), flags, "{}", step["step"]);
         let saved = step["saved"].as_array().unwrap().last().unwrap()[1].as_str().unwrap().to_owned();
@@ -405,7 +412,7 @@ fn the_photo_background_follows_set_view_background() {
     let mut cx = library_context(&dir);
     display::poll(&mut cx);
     assert_eq!(display::background_key(&cx), "dark_grey");
-    assert_eq!(hex(display::background(&cx)), "#2b2e33");
+    assert_eq!(hex(display::background(&cx)), "#2c2c2c");
 }
 
 #[test]
@@ -436,7 +443,7 @@ fn the_menus_and_the_lights() {
     cx.run_with("view.background", &grainy_app::commands::Invocation { key: None, value: Some(json!("white")) });
     assert_eq!(hex(display::background(&cx)), "#ffffff");
     screen::toggle_lights(&mut cx);
-    assert_eq!(hex(display::background(&cx)), "#101215", "the window's black, whatever was chosen");
+    assert_eq!(hex(display::background(&cx)), "#101010", "the window's black, whatever was chosen");
     screen::toggle_lights(&mut cx);
     assert_eq!(hex(display::background(&cx)), "#ffffff");
 }

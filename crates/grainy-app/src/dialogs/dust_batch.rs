@@ -695,9 +695,10 @@ impl DustBatch {
     /// The colour of row `index`'s state.
     pub fn state_colour(&self, index: usize) -> Color32 {
         match self.entries[index]["state"].as_str().unwrap_or("") {
-            "ready" | "failed" => Color32::from_rgb(0xe9, 0xc4, 0x8b),
+            "ready" => crate::theme::TEXT,
+            "failed" => Color32::from_rgb(0xe9, 0xc4, 0x8b),
             "reviewed" | "applied" => Color32::from_rgb(0xa6, 0xd1, 0xba),
-            _ => Color32::from_rgb(0xa7, 0xb1, 0xbc),
+            _ => crate::theme::VALUE,
         }
     }
 
@@ -1691,9 +1692,7 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
     ui.spacing_mut().item_spacing.y = 5.0;
     ui.label(egui::RichText::new(tr("여러 사진의 먼지 감지")).font(t::bold(14.0)).color(t::BRAND));
     ui.label(
-        egui::RichText::new(tr("사진별로 찾고, 확인한 먼지만 제거"))
-            .font(t::font(20.0))
-            .color(Color32::from_rgb(0xea, 0xd4, 0xb1)),
+        egui::RichText::new(tr("사진별로 찾고, 확인한 먼지만 제거")).font(t::font(20.0)).color(crate::theme::TEXT),
     );
     plain(ui, &tr("검출 → 사진별 검토 → 검토한 사진에 적용\n검출 결과와 완료한 검토는 자동 저장됩니다. 닫거나 앱을 다시 실행해도 이어갈 수 있습니다."));
     // 저장한 작업.
@@ -1709,10 +1708,11 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
     };
     let mut chosen = None;
     ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
         plain(ui, &tr("저장한 작업"));
         ui.add_enabled_ui(selector_enabled, |ui| {
             let shown = works.get(work).map(|w| w.0.clone()).unwrap_or_default();
-            egui::ComboBox::from_id_salt("dust_works").width(420.0).selected_text(shown).show_ui(ui, |ui| {
+            widgets::combo_box("dust_works").width(420.0).selected_text(shown).show_ui(ui, |ui| {
                 for (i, (text, _, tip)) in works.iter().enumerate() {
                     let response = ui.selectable_label(i == work, text);
                     let response = if tip.is_empty() { response } else { response.on_hover_text(tip) };
@@ -1741,10 +1741,11 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
     let scopes = [("선택한 사진", "selection"), ("현재 폴더 전체", "folder")];
     let mut new_scope = scope.clone();
     ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
         plain(ui, &tr("대상"));
         ui.add_enabled_ui(scope_enabled, |ui| {
             let shown = scopes.iter().find(|(_, k)| *k == scope).map_or(String::new(), |(l, _)| tr(l));
-            egui::ComboBox::from_id_salt("dust_scope").width(300.0).selected_text(shown).show_ui(ui, |ui| {
+            widgets::combo_box("dust_scope").width(300.0).selected_text(shown).show_ui(ui, |ui| {
                 for (label, key) in scopes {
                     ui.selectable_value(&mut new_scope, key.to_owned(), tr(label));
                 }
@@ -1766,6 +1767,7 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
         let (en_det, en_soft, en_red, en_sup, en_scr, en_width) =
             (e("detailed"), e("soft"), e("reduce_patterns"), e("suppress_grain"), e("scratches"), e("scratch_width"));
         ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
             plain(ui, &tr("민감도"));
             changed |= spin(ui, &mut b.sensitivity, 1..=100, "", en_sens);
             plain(ui, &tr("최소 점 크기"));
@@ -1777,7 +1779,7 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
             ui.add_enabled_ui(en_pol, |ui| {
                 let shown =
                     dust::POLARITIES.iter().find(|(_, k)| *k == b.polarity).map_or(String::new(), |(l, _)| tr(l));
-                egui::ComboBox::from_id_salt("dust_batch_polarity").selected_text(shown).show_ui(ui, |ui| {
+                widgets::combo_box("dust_batch_polarity").selected_text(shown).show_ui(ui, |ui| {
                     for (label, key) in dust::POLARITIES {
                         ui.selectable_value(&mut b.polarity, key.to_owned(), tr(label));
                     }
@@ -1831,7 +1833,7 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
                     let fill = if selected {
                         t::CHECKED
                     } else if index % 2 == 1 {
-                        Color32::from_rgb(0x1e, 0x23, 0x29)
+                        crate::theme::BUTTON
                     } else {
                         Color32::TRANSPARENT
                     };

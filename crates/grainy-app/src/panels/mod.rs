@@ -25,6 +25,7 @@ pub mod metadata;
 pub mod mixer;
 pub mod photo_filter;
 pub mod presets;
+mod summary;
 pub mod table;
 pub mod transform;
 

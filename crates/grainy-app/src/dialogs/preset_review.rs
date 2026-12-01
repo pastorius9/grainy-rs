@@ -248,14 +248,17 @@ impl Dialog for PresetDelete {
             title(ui, &tr("프리셋 삭제"));
             widgets::label(ui, &tr("사용자 프리셋"), t::TEXT, t::FONT_SIZE);
             ui.add_space(4.0);
-            egui::ComboBox::from_id_salt("preset_delete_choice")
-                .width(ui.available_width())
-                .selected_text(self.names.get(self.chosen).cloned().unwrap_or_default())
-                .show_ui(ui, |ui| {
-                    for (index, name) in self.names.iter().enumerate() {
-                        ui.selectable_value(&mut self.chosen, index, name);
-                    }
-                });
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
+                widgets::combo_box("preset_delete_choice")
+                    .width(ui.available_width())
+                    .selected_text(self.names.get(self.chosen).cloned().unwrap_or_default())
+                    .show_ui(ui, |ui| {
+                        for (index, name) in self.names.iter().enumerate() {
+                            ui.selectable_value(&mut self.chosen, index, name);
+                        }
+                    });
+            });
             ui.add_space(10.0);
             answer = buttons(ui, &tr("확인"), true);
         });

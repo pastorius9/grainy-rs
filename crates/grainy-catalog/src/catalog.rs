@@ -175,6 +175,17 @@ impl Catalog {
         metadata: Option<&Value>,
         resolved: bool,
     ) -> Result<i64> {
+        self.add_with_status(path, settings_value, metadata, resolved).map(|(id, _)| id)
+    }
+
+    /// Also reports whether a new row was inserted, so import-only metadata is written exactly once.
+    pub fn add_with_status(
+        &self,
+        path: &str,
+        settings_value: Option<&Settings>,
+        metadata: Option<&Value>,
+        resolved: bool,
+    ) -> Result<(i64, bool)> {
         let path = self.path(path, resolved)?;
         if let Some(id) = self
             .db
@@ -183,7 +194,7 @@ impl Catalog {
             })
             .optional()?
         {
-            return Ok(id);
+            return Ok((id, false));
         }
         let values = settings(&settings_value.map(|s| Value::Object(s.0.clone())).unwrap_or(json!({})))?;
         self.transaction(|| {
@@ -204,7 +215,7 @@ impl Catalog {
             )?;
             let id = self.db.last_insert_rowid();
             self.retoken(id)?;
-            Ok(id)
+            Ok((id, true))
         })
     }
     /// Port of `Catalog.photos`; raw JSON columns are retained exactly.
@@ -504,11 +515,12 @@ impl Catalog {
     /// Port of `Catalog.save_preference`; undo and RAW defaults payloads pack profile assets.
     pub fn save_preference(&self, key: &str, value: &Value) -> Result<()> {
         self.transaction(|| {
-            let payload = if key.starts_with("undo:") || key == "raw_defaults_v1" {
-                profiles::dumps(&self.db, value)?
-            } else {
-                json::dumps(value, true, false, false)
-            };
+            let payload =
+                if key.starts_with("undo:") || key.starts_with("raw_import_origin:") || key == "raw_defaults_v1" {
+                    profiles::dumps(&self.db, value)?
+                } else {
+                    json::dumps(value, true, false, false)
+                };
             self.db.execute("INSERT OR REPLACE INTO preferences VALUES(?,?)", params![key, payload])?;
             Ok(())
         })
@@ -621,7 +633,14 @@ impl Catalog {
         let p = self.photo(id)?.ok_or_else(|| invalid("photo not found"))?;
         self.transaction(||{let payload=json::dumps(&profiles::pack(&self.db,&serde_json::from_str(string(&p["edits"])?)?,true)?,true,false,false);
             self.db.execute("INSERT INTO photos(path,name,rating,flag,keywords,edits,metadata,imported,label,virtual_source,extras) VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![string(&p["path"])?,format!("{} · 사본",string(&p["name"])?),integer(&p["rating"])?,integer(&p["flag"])?,string(&p["keywords"])?,payload,string(&p["metadata"])?,self.now(),string(&p["label"])?,p["virtual_source"].as_i64().filter(|v|*v!=0).unwrap_or(id),string(&p["extras"]) ?])?;
-            let id=self.db.last_insert_rowid();self.retoken(id)?;Ok(id)})
+            let copy = self.db.last_insert_rowid();
+            self.db.execute(
+                "INSERT INTO preferences(key,value) SELECT ?,value FROM preferences WHERE key=?",
+                params![format!("raw_import_origin:{copy}"), format!("raw_import_origin:{id}")],
+            )?;
+            self.retoken(copy)?;
+            Ok(copy)
+        })
     }
     /// Port of `Catalog.snapshot`; snapshots keep the stored settings without renormalizing.
     pub fn snapshot(&self, id: i64, name: &str) -> Result<()> {
@@ -708,6 +727,10 @@ impl Catalog {
             self.db.execute(
                 &format!("DELETE FROM preferences WHERE key IN ({marks})"),
                 rusqlite::params_from_iter(part.iter().map(|id| format!("undo:{id}"))),
+            )?;
+            self.db.execute(
+                &format!("DELETE FROM preferences WHERE key IN ({marks})"),
+                rusqlite::params_from_iter(part.iter().map(|id| format!("raw_import_origin:{id}"))),
             )?;
             self.db.execute(&format!("DELETE FROM photos WHERE id IN ({marks})"), rusqlite::params_from_iter(part))?;
         }

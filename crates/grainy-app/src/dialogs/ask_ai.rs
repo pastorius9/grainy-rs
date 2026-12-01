@@ -91,44 +91,48 @@ impl AskAiDialog {
             });
             ui.add_space(6.0);
         }
-        ui.horizontal(|ui| {
-            widgets::label(ui, &tr("AI 프로그램"), t::TEXT, t::FONT_SIZE);
-            ui.add_space(6.0);
-            let names: Vec<String> = model.profiles.iter().map(|p| tr(p.name)).collect();
-            let selected = model.program.and_then(|i| names.get(i).cloned()).unwrap_or_default();
-            let current_key = model.program.and_then(|i| model.profiles.get(i)).map(|p| p.key).unwrap_or("");
-            ui.add_enabled_ui(view.program_enabled, |ui| {
-                egui::ComboBox::from_id_salt("ai_program").selected_text(selected).width(145.0).show_ui(ui, |ui| {
-                    for (i, name) in names.iter().enumerate() {
-                        if ui.selectable_label(model.program == Some(i), name).clicked() && model.program != Some(i) {
-                            // Clear a model preset that belonged to the previous provider so it isn't sent to another CLI.
-                            let trimmed = model.model.trim();
-                            if recommended_models(current_key).iter().any(|(id, _)| *id == trimmed) {
-                                model.model.clear();
+        let row_w = ui.available_width();
+        ui.allocate_ui_with_layout(
+            Vec2::new(row_w, t::CONTROL_HEIGHT),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
+                widgets::label(ui, &tr("AI 프로그램"), t::TEXT, t::FONT_SIZE);
+                ui.add_space(6.0);
+                let names: Vec<String> = model.profiles.iter().map(|p| tr(p.name)).collect();
+                let selected = model.program.and_then(|i| names.get(i).cloned()).unwrap_or_default();
+                let current_key = model.program.and_then(|i| model.profiles.get(i)).map(|p| p.key).unwrap_or("");
+                ui.add_enabled_ui(view.program_enabled, |ui| {
+                    widgets::combo_box("ai_program").selected_text(selected).width(145.0).show_ui(ui, |ui| {
+                        for (i, name) in names.iter().enumerate() {
+                            if ui.selectable_label(model.program == Some(i), name).clicked() && model.program != Some(i)
+                            {
+                                // Clear a model preset that belonged to the previous provider so it isn't sent to another CLI.
+                                let trimmed = model.model.trim();
+                                if recommended_models(current_key).iter().any(|(id, _)| *id == trimmed) {
+                                    model.model.clear();
+                                }
+                                model.program = Some(i);
+                                clicks.push(Click::Choice);
                             }
-                            model.program = Some(i);
-                            clicks.push(Click::Choice);
                         }
-                    }
+                    });
                 });
-            });
-            ui.add_space(10.0);
-            widgets::label(ui, &tr("모델 (선택)"), t::TEXT, t::FONT_SIZE);
-            ui.add_space(6.0);
-            let program_key = model.program.and_then(|i| model.profiles.get(i)).map(|p| p.key).unwrap_or("");
-            let presets = recommended_models(program_key);
-            let trimmed_model = model.model.trim().to_owned();
-            let preset_label = if trimmed_model.is_empty() {
-                tr("프로그램 기본 모델")
-            } else if let Some((_, label)) = presets.iter().find(|(id, _)| *id == trimmed_model.as_str()) {
-                tr(label)
-            } else {
-                tr("직접 입력")
-            };
-            ui.add_enabled_ui(view.program_enabled, |ui| {
-                egui::ComboBox::from_id_salt("ai_model_preset").selected_text(preset_label).width(185.0).show_ui(
-                    ui,
-                    |ui| {
+                ui.add_space(10.0);
+                widgets::label(ui, &tr("모델 (선택)"), t::TEXT, t::FONT_SIZE);
+                ui.add_space(6.0);
+                let program_key = model.program.and_then(|i| model.profiles.get(i)).map(|p| p.key).unwrap_or("");
+                let presets = recommended_models(program_key);
+                let trimmed_model = model.model.trim().to_owned();
+                let preset_label = if trimmed_model.is_empty() {
+                    tr("프로그램 기본 모델")
+                } else if let Some((_, label)) = presets.iter().find(|(id, _)| *id == trimmed_model.as_str()) {
+                    tr(label)
+                } else {
+                    tr("직접 입력")
+                };
+                ui.add_enabled_ui(view.program_enabled, |ui| {
+                    widgets::combo_box("ai_model_preset").selected_text(preset_label).width(185.0).show_ui(ui, |ui| {
                         if ui.selectable_label(trimmed_model.is_empty(), tr("프로그램 기본 모델")).clicked()
                             && !trimmed_model.is_empty()
                         {
@@ -141,21 +145,26 @@ impl AskAiDialog {
                                 clicks.push(Click::Choice);
                             }
                         }
-                    },
-                );
-            });
-            ui.add_space(6.0);
-            let field_width = ui.available_width().max(130.0);
-            let field = ui.add_enabled(
-                view.program_enabled,
-                egui::TextEdit::singleline(&mut model.model)
-                    .hint_text(tr("비워 두면 프로그램 기본 모델"))
-                    .desired_width(field_width),
-            );
-            if field.lost_focus() || (field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                clicks.push(Click::Choice);
-            }
-        });
+                    });
+                });
+                ui.add_space(6.0);
+                let field_width = ui.available_width().max(130.0);
+                let field = ui
+                    .add_enabled_ui(view.program_enabled, |ui| {
+                        widgets::line_edit_width(
+                            ui,
+                            "ai_model_input",
+                            &mut model.model,
+                            &tr("비워 두면 프로그램 기본 모델"),
+                            field_width,
+                        )
+                    })
+                    .inner;
+                if field.lost_focus() || (field.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    clicks.push(Click::Choice);
+                }
+            },
+        );
         if view.hints {
             widgets::label(
                 ui,

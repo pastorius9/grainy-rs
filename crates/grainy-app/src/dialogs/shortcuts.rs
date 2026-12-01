@@ -59,7 +59,7 @@ impl Dialog for ShortcutList {
 fn shortcut_row(ui: &mut Ui, row: &Shortcut) {
     let key = written(row, Platform::current());
     let text = tr(row.text);
-    let key_galley = widgets::galley(ui, key, t::bold(t::FONT_SIZE), egui::Color32::from_rgb(0xf7, 0xdf, 0xbc));
+    let key_galley = widgets::galley(ui, key, t::bold(t::FONT_SIZE), crate::theme::BRAND);
     let width = ui.available_width();
     let key_col = 170.0_f32.max(key_galley.size().x + 12.0).min((width - 80.0).max(80.0));
     let text_galley = widgets::wrapped(ui, text, t::font(t::FONT_SIZE), t::TEXT, (width - key_col).max(60.0));

@@ -64,11 +64,17 @@ impl ExternalEditorsDialog {
 }
 
 fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL_WIDTH, 28.0), egui::Sense::hover());
-        widgets::paint_left(ui, rect, label, t::font(t::FONT_SIZE), t::TEXT);
-        add(ui);
-    });
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, t::CONTROL_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL_WIDTH, t::CONTROL_HEIGHT), egui::Sense::hover());
+            widgets::paint_left(ui, rect, label, t::font(t::FONT_SIZE), t::SECTION);
+            add(ui);
+        },
+    );
 }
 
 impl Dialog for ExternalEditorsDialog {
@@ -81,10 +87,7 @@ impl Dialog for ExternalEditorsDialog {
             self.apply_picked_path(path);
         }
 
-        let frame = egui::Frame::new()
-            .fill(t::BG)
-            .stroke(egui::Stroke::new(1.0, t::MENU_BORDER))
-            .inner_margin(egui::Margin::same(18));
+        let frame = super::frame().inner_margin(egui::Margin::same(18));
         let mut action: Option<bool> = None;
         let mut browse_for: Option<String> = None;
 
@@ -133,8 +136,8 @@ impl Dialog for ExternalEditorsDialog {
             // Editor list
             let list_frame = egui::Frame::new()
                 .fill(t::INPUT_BG)
-                .stroke(egui::Stroke::new(1.0, t::INPUT_BORDER))
-                .corner_radius(egui::CornerRadius::ZERO)
+                .stroke(egui::Stroke::new(1.0, t::PANEL_HEADER_LINE))
+                .corner_radius(egui::CornerRadius::same(5))
                 .inner_margin(egui::Margin::same(6));
             list_frame.show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt("external_editors_list").max_height(130.0).show(ui, |ui| {
@@ -161,18 +164,28 @@ impl Dialog for ExternalEditorsDialog {
             if let Some(editor) = self.editors.get_mut(self.selected) {
                 let field_w = 420.0;
                 row(ui, &tr("이름"), |ui| {
-                    let resp = ui.add_sized(
-                        Vec2::new(field_w, 28.0),
-                        egui::TextEdit::singleline(&mut editor.name).hint_text("Photoshop, Affinity Photo, GIMP…"),
+                    let resp = widgets::line_edit_width(
+                        ui,
+                        "edit_in_name",
+                        &mut editor.name,
+                        "Photoshop, Affinity Photo, GIMP…",
+                        field_w,
                     );
                     resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, tr("이름")));
                 });
                 row(ui, &tr("프로그램 경로"), |ui| {
-                    let resp =
-                        ui.add_sized(Vec2::new(field_w - 96.0, 28.0), egui::TextEdit::singleline(&mut editor.path));
-                    resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, tr("프로그램 경로")));
                     let browse_label = tr("찾아보기…");
-                    let browse_resp = Button::new(&browse_label).show(ui);
+                    let browse_w =
+                        (widgets::galley(ui, &browse_label, t::font(t::FONT_SIZE), t::TEXT).size().x + 22.0).max(82.0);
+                    let resp = widgets::line_edit_width(
+                        ui,
+                        "edit_in_path",
+                        &mut editor.path,
+                        "",
+                        (field_w - browse_w - ui.spacing().item_spacing.x).max(120.0),
+                    );
+                    resp.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, tr("프로그램 경로")));
+                    let browse_resp = Button::new(&browse_label).width(browse_w).show(ui);
                     browse_resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, browse_label.clone()));
                     if browse_resp.clicked() {
                         browse_for = Some(editor.path.clone());

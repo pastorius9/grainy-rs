@@ -375,7 +375,7 @@ pub fn present(
 // ---- the histogram -----------------------------------------------------------------------------------------------
 
 fn grey() -> Color32 {
-    Color32::from_rgb(0xc4, 0xc9, 0xd0)
+    crate::theme::VALUE
 }
 
 /// The HDR marks of `Histogram.paintEvent` over the bins: SDR / HDR captions, the white line and four stop lines,
@@ -427,7 +427,7 @@ pub fn indicator(info: &FrameInfo) -> (Color32, String) {
     } else if info.inside {
         Color32::from_rgb(0xf3, 0xd1, 0x5d)
     } else {
-        Color32::from_rgb(0x59, 0x63, 0x6f)
+        crate::theme::BUTTON_HOVER_BORDER
     };
     (color, tr("HDR 화면 범위 · 노랑: 표시 가능 · 빨강: 화면 한계 초과"))
 }

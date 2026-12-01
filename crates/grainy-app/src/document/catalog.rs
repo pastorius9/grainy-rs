@@ -643,7 +643,36 @@ impl CatalogDocument {
         let stack = |key: &str| -> Vec<Settings> {
             state.get(key).and_then(Value::as_array).map(|a| a.iter().map(settings_value).collect()).unwrap_or_default()
         };
-        Ok(EditState::with_stacks(settings, stack("undo"), stack("redo")))
+        let mut edit = EditState::with_stacks(settings, stack("undo"), stack("redo"));
+        let path = Path::new(row["path"].as_str().unwrap_or_default());
+        if crate::commands::raw::is_raw_path(path) {
+            let saved = self.catalog.preference(&format!("raw_import_origin:{id}"), Value::Null).map_err(err)?;
+            if let Some(delta) = saved.as_object() {
+                let mut base = grainy_core::defaults();
+                base.0.extend(delta.clone());
+                edit.set_origin(base);
+            } else if let Some(notes) = row["info"]["raw_default_applied"].as_array() {
+                // Older catalogues recorded the rule names, but not their values. Reconstruct the
+                // baseline using the matching rules that are still available and the photo's ISO.
+                let mut info = row["info"].clone();
+                info["linear_raw"] = json!(grainy_raw::raw_defaults::linear_raw(path));
+                let rules = self.catalog.preference("raw_defaults_v1", json!([])).map_err(err)?;
+                let matches: Vec<_> = rules
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|r| {
+                        let note = format!("RAW 기본값: {}", r["name"].as_str().unwrap_or_default());
+                        notes.iter().any(|n| n.as_str() == Some(&note))
+                    })
+                    .cloned()
+                    .collect();
+                if let Ok((base, _)) = grainy_raw::raw_defaults::resolve(&info, &matches, Some(path), None) {
+                    edit.set_origin(base);
+                }
+            }
+        }
+        Ok(edit)
     }
 
     fn refresh_history(&mut self) {
@@ -1438,7 +1467,24 @@ pub mod import {
         }
 
         fn add(&self, catalog: &Catalog) -> grainy_catalog::Result<i64> {
-            catalog.add(&self.path.to_string_lossy(), self.settings.as_ref(), Some(&self.info), false)
+            let path = self.path.to_string_lossy();
+            let Some(base) = &self.settings else {
+                return catalog.add(&path, None, Some(&self.info), false);
+            };
+            catalog.transaction(|| {
+                let (id, added) = catalog.add_with_status(&path, Some(base), Some(&self.info), false)?;
+                if added {
+                    let defaults = grainy_core::defaults();
+                    let delta: Map<_, _> = base
+                        .0
+                        .iter()
+                        .filter(|(key, v)| !crate::state::py_eq(defaults.value(key), v))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    catalog.save_preference(&format!("raw_import_origin:{id}"), &Value::Object(delta))?;
+                }
+                Ok(id)
+            })
         }
 
         fn store(&self, catalog: &Catalog, id: i64) {
@@ -1618,6 +1664,27 @@ pub mod import {
         progress(queue.len(), queue.len(), "");
         Ok(report)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn virtual_raw_copy_retains_import_defaults_after_source_removal() {
+    let scratch = tempfile::tempdir().unwrap();
+    let cat = Catalog::new(scratch.path().join("library")).unwrap();
+    let file = scratch.path().join("photo.dng");
+    let path = file.to_str().unwrap();
+    let mut base = grainy_core::defaults();
+    base.set("raw_kelvin", 4090.0);
+    let (id, added) = cat.add_with_status(path, Some(&base), None, false).unwrap();
+    assert!(added);
+    cat.save_preference(&format!("raw_import_origin:{id}"), &json!({"raw_kelvin":4090.0})).unwrap();
+    assert_eq!(cat.add_with_status(path, None, None, false).unwrap(), (id, false));
+    let copy = cat.virtual_copy(id).unwrap();
+    cat.remove_photos(&[id]).unwrap();
+    let mut doc = CatalogDocument::with_catalog(cat).unwrap();
+    let edit = doc.load(copy as u64).unwrap();
+    assert_eq!(edit.origin().f64("raw_kelvin"), 4090.0);
+    assert!(!edit.changed().contains_key("raw_kelvin"));
 }
 
 #[cfg(test)]

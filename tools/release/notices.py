@@ -269,6 +269,7 @@ PORTED = [
 
 DATA = [
     ('Lensfun lens database (built into the program)', [], ['crates/grainy-lens/data/lensfun/NOTICE']),
+    ('Interface fonts (Archivo and Noto Sans KR subsets)', [], ['crates/grainy-app/assets/fonts/OFL.txt']),
     ('Pillow default font (Aileron subset; contact-sheet captions when the system has no other font)', [],
      ['crates/grainy-mcp/assets/PILLOW-DEFAULT-FONT-NOTICE.txt']),
     ('CIE colorimetric data', [], ['crates/grainy-color/assets/ILLUMINANTS-NOTICE.txt']),

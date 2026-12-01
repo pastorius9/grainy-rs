@@ -61,6 +61,7 @@ impl Panel for Metadata {
 
     fn ui(&mut self, ui: &mut Ui, cx: &mut AppContext) {
         sync(cx);
+        ui.spacing_mut().item_spacing.y = 4.0;
         let width = ui.available_width();
         let open = cx.doc.current().is_some();
         let writable = writable_library(cx);

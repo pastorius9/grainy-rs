@@ -94,16 +94,19 @@ impl Dialog for LanguageDialog {
             widgets::label(ui, self.heading(), t::TEXT, t::FONT_SIZE);
             ui.add_space(8.0);
             let name = LANGUAGES.iter().find(|(_, l)| *l == self.selected).map_or("", |(n, _)| *n);
-            egui::ComboBox::from_id_salt("interface_language").width(ui.available_width()).selected_text(name).show_ui(
-                ui,
-                |ui| {
-                    for (text, language) in LANGUAGES {
-                        if ui.selectable_label(self.selected == language, text).clicked() {
-                            self.selected = language;
+            ui.scope(|ui| {
+                ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
+                widgets::combo_box("interface_language").width(ui.available_width()).selected_text(name).show_ui(
+                    ui,
+                    |ui| {
+                        for (text, language) in LANGUAGES {
+                            if ui.selectable_label(self.selected == language, text).clicked() {
+                                self.selected = language;
+                            }
                         }
-                    }
-                },
-            );
+                    },
+                );
+            });
             ui.add_space(8.0);
             widgets::label(ui, self.note(), t::TEXT, t::FONT_SIZE);
             ui.add_space(10.0);
