@@ -223,8 +223,8 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("흑백 · 컬러 전환", "Toggle Black & White"),
     ("현재 보정 → 선택 사진 동기화", "Sync settings to selected photos"),
     (
-        "마스크나 복구를 선택하면 대상 사진의 기존 마스크나 복구를 덮어씁니다.",
-        "Checking Masks or Healing replaces the target photo's own masks or healing.",
+        "마스크·복구를 복사할 때는 체크한 항목만 덮어씁니다. 원본 사진에 그 항목이 없으면 대상 사진에서도 지워집니다.",
+        "When copying Masks or Healing, each checked item replaces that item on the target photo. If the source has none, that item is cleared.",
     ),
     ("새 컬렉션 만들기", "New collection"),
     ("탐색기·Finder에서 폴더 열기", "Show folder in Explorer / Finder"),

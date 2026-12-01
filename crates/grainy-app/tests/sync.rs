@@ -470,6 +470,18 @@ fn dialog_snapshot(language: Language, name: &str) {
         app
     });
     harness.run_steps(4);
+    // A user can select either group independently, including when the source has nothing to copy.
+    let phrases = match language {
+        Language::Korean => ["체크한 항목만", "대상 사진에서도 지워집니다"],
+        Language::English => ["each checked item", "that item is cleared"],
+    };
+    assert!(
+        harness.output().shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) => phrases.iter().all(|phrase| text.galley.text().contains(phrase)),
+            _ => false,
+        }),
+        "the dialog must explain which item is replaced and when it is cleared"
+    );
     save(&mut harness, name);
     grainy_i18n::set_language(Language::Korean);
 }
