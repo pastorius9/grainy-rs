@@ -120,7 +120,8 @@ fn equal(actual: &Value, expected: &Value, at: &str) {
     match (actual, expected) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in b {
-                equal(a.get(k).unwrap_or(&Value::Null), v, &format!("{at}.{k}"));
+                let actual = a.get(k).unwrap_or_else(|| panic!("{at}: missing key {k}"));
+                equal(actual, v, &format!("{at}.{k}"));
             }
             assert_eq!(
                 a.len(),
@@ -138,6 +139,12 @@ fn equal(actual: &Value, expected: &Value, at: &str) {
         }
         _ => panic!("{at}\n  rust:   {actual}\n  oracle: {expected}"),
     }
+}
+
+#[test]
+#[should_panic(expected = "missing key profile")]
+fn oracle_comparison_distinguishes_an_absent_property_from_null() {
+    equal(&json!({"unrelated": 1}), &json!({"profile": null}), "catalogue row");
 }
 
 // ---- the scripted steps ---------------------------------------------------------------------------------------
