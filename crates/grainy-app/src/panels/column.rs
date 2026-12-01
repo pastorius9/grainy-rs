@@ -404,12 +404,7 @@ fn panel(
     if expanded {
         Frame::new()
             .fill(t::PANEL_BODY)
-            .inner_margin(Margin {
-                left: 12,
-                right: 8,
-                top: if compact_h { 2 } else { 3 },
-                bottom: if compact_h { 3 } else { 3 },
-            })
+            .inner_margin(Margin { left: 12, right: 8, top: if compact_h { 2 } else { 3 }, bottom: 3 })
             .show(ui, |ui| {
                 ui.set_width((width - 20.0).max(20.0));
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
