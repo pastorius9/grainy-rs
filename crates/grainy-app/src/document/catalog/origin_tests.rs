@@ -50,6 +50,27 @@ fn raw_reset_copied_camera_imports_restore_exact_pixels() {
         };
         let image = grainy_engine::develop(loaded.photo.source(), &edit.settings().0, &options).unwrap();
         assert_eq!(pixels, image.mapv(|v| (v.clamp(0.0, 1.0) * 255.0) as u8), "{path:?}");
+
+        // Replacing stored metadata as `after_load` does on photo open must keep the exact same
+        // starting point and zero lights for every camera.
+        let reloaded = grainy_engine::files::load_photo(&path, Some(64), &initial).unwrap();
+        doc.store_metadata(id, &Value::Object(reloaded.metadata)).unwrap();
+        let after_open = doc.load(id).unwrap();
+        assert!(settings_eq(after_open.origin(), &initial), "after_load changed origin for {path:?}");
+        assert!(after_open.changed().is_empty(), "after_load lit controls for {path:?}: {:?}", after_open.changed());
+    }
+    // Metadata refresh (`grainy_codecs::read_metadata`) must also leave every camera's starting
+    // point identical with zero lights.
+    let (refreshed, failures) = crate::commands::metadata::refresh_rows(&catalog, &|| false).unwrap();
+    assert_eq!(failures, 0, "metadata refresh failed on sample cameras");
+    crate::commands::metadata::store_rows(&catalog, &refreshed).unwrap();
+    let mut doc = CatalogDocument::with_catalog(Catalog::new(scratch.path()).unwrap()).unwrap();
+    for (id, _) in &refreshed {
+        let row = catalog.photo(*id).unwrap().unwrap();
+        let expected = settings_value(&row["settings"]);
+        let edit = doc.load(*id as u64).unwrap();
+        assert!(settings_eq(edit.origin(), &expected), "refresh_rows changed origin for photo {id}");
+        assert!(edit.changed().is_empty(), "refresh_rows lit controls for photo {id}: {:?}", edit.changed());
     }
 }
 
@@ -545,4 +566,144 @@ fn missing_and_unreadable_legacy_dngs_report_plain_messages_and_leave_edits_unch
         assert_eq!(cx.settings().i64("contrast"), 0, "photo {id}");
         assert!(cx.edit_state().changed().is_empty(), "photo {id}");
     }
+}
+
+#[test]
+fn missing_raw_default_applied_record_falls_back_to_current_enabled_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("legacy-070.dng");
+    std::fs::copy(linear_fixture(), &path).unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let active = json!({"scope":"master","enabled":true,"name":"Active","values":{"contrast":18,"blacks":-12}});
+    let disabled = json!({"scope":"master","enabled":false,"name":"Off","values":{"contrast":-40}});
+    catalog.save_preference("raw_defaults_v1", &json!([active, disabled])).unwrap();
+
+    // Simulate a photo whose `raw_default_applied` was lost (e.g. opened in 0.7.0 or Lightroom import).
+    let info = json!({"format":"DNG","linear_raw":true});
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -1.0);
+    let id = catalog.add(path.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    let mut edit = doc.load(id).unwrap();
+    assert_eq!(edit.origin().f64("exposure"), 0.75);
+    assert_eq!(edit.origin().i64("contrast"), 18);
+    assert_eq!(edit.origin().i64("blacks"), -12);
+    edit.reset();
+    assert_eq!(edit.settings().f64("exposure"), 0.75);
+    assert_eq!(edit.settings().i64("contrast"), 18);
+    assert!(edit.changed().is_empty());
+}
+
+#[test]
+fn test_library_with_legacy_origin_column_trigger_and_preference_works_without_migrating_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("linear.dng");
+    std::fs::copy(linear_fixture(), &path).unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let id = import::import_files(&catalog, std::slice::from_ref(&path), &[], &AtomicBool::new(false), &|_, _, _| {})
+        .unwrap()
+        .added[0];
+
+    // Inject the old development-build schema artifacts (`rs_import_start`, `rs_copy_import_start`)
+    // and stale `raw_import_origin:{id}` preference pointing to bogus values.
+    catalog
+        .connection()
+        .execute_batch(
+            "ALTER TABLE photos ADD COLUMN rs_import_start TEXT;
+             CREATE TRIGGER rs_copy_import_start AFTER INSERT ON photos
+             WHEN NEW.rs_import_start IS NULL AND NEW.virtual_source IS NOT NULL
+             BEGIN
+                 UPDATE photos SET rs_import_start = (
+                     SELECT rs_import_start FROM photos WHERE id = NEW.virtual_source
+                 ) WHERE id = NEW.id;
+             END;",
+        )
+        .unwrap();
+    let bogus = json!({"exposure": -4.5, "contrast": 99});
+    catalog
+        .connection()
+        .execute(
+            "UPDATE photos SET rs_import_start=? WHERE id=?",
+            grainy_catalog::rusqlite::params![bogus.to_string(), id],
+        )
+        .unwrap();
+    let pref_key = format!("raw_import_origin:{id}");
+    catalog.save_preference(&pref_key, &bogus).unwrap();
+
+    // Open, edit, create virtual copy, reset, and remove: everything uses calculated defaults
+    // and ignores the bogus stored column/trigger/preference without deleting or altering them.
+    let mut doc = CatalogDocument::with_catalog(Catalog::new(temp.path().join("library")).unwrap()).unwrap();
+    doc.refresh_now().unwrap();
+    assert!(doc.edit().changed().is_empty());
+    assert_eq!(doc.edit().origin().f64("exposure"), 0.75);
+
+    doc.edit_mut().set("exposure", -2.0);
+    doc.edit_mut().set("contrast", 24);
+    doc.edit_mut().commit("Edit");
+    doc.flush().unwrap();
+    assert_eq!(doc.virtual_copies().unwrap(), 1);
+    doc.refresh_now().unwrap();
+    assert_eq!(doc.photos().len(), 2);
+
+    for index in 0..2 {
+        doc.select(index);
+        doc.reset_open().unwrap();
+        doc.flush().unwrap();
+        assert_eq!(doc.edit().settings().f64("exposure"), 0.75);
+        assert_eq!(doc.edit().settings().i64("contrast"), 0);
+        assert!(doc.edit().changed().is_empty());
+    }
+
+    // Verify none of the legacy artifacts were dropped, modified, or migrated.
+    let conn = catalog.connection();
+    assert!(conn.column_exists(None, "photos", "rs_import_start").unwrap());
+    let trigger_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='rs_copy_import_start'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(trigger_count, 1);
+    assert_eq!(catalog.preference(&pref_key, Value::Null).unwrap(), bogus);
+}
+
+#[test]
+fn panel_lights_and_summaries_clear_on_untouched_and_reset_raw() {
+    use crate::{context::AppContext, panels, render::TestCard};
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("linear.dng");
+    std::fs::copy(linear_fixture(), &path).unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    import::import_files(&catalog, std::slice::from_ref(&path), &[], &AtomicBool::new(false), &|_, _, _| {}).unwrap();
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+
+    // Untouched RAW: no panel is marked edited, debug overlay sees 0 changes.
+    for (panel, _) in panels::PANELS {
+        assert!(!panels::edited(cx.edit_state(), panel), "untouched panel {panel} lit");
+    }
+    assert!(cx.edit_state().changed_values().is_empty());
+
+    // Edit controls across Basic and Detail panels -> both light up.
+    cx.doc.edit_mut().set("exposure", -1.25);
+    cx.doc.edit_mut().set("ai_denoise", 40);
+    cx.doc.edit_mut().commit("Edit");
+    cx.flush();
+    assert!(panels::edited(cx.edit_state(), "basic"));
+    assert!(panels::edited(cx.edit_state(), "detail"));
+    assert_eq!(cx.edit_state().changed_values().len(), 2);
+
+    // Reset clears every panel light and returns to exact RAW import defaults.
+    cx.run("develop.reset");
+    cx.flush();
+    for (panel, _) in panels::PANELS {
+        assert!(!panels::edited(cx.edit_state(), panel), "reset panel {panel} still lit");
+    }
+    assert!(cx.edit_state().changed_values().is_empty());
+    assert_eq!(cx.settings().f64("exposure"), 0.75);
+    assert_eq!(cx.settings().i64("blacks"), -30);
+    assert_eq!(cx.settings().i64("sharpen"), 60);
+    assert_eq!(cx.settings().i64("noise_color"), 25);
 }
