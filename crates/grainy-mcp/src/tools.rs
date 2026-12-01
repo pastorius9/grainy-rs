@@ -183,7 +183,8 @@ pub fn edits_description() -> String {
     let ranges = ranges.join("; ");
     format!(
         "One undoable batch; entries apply in order. copy_from reads the source's current state, including earlier \
-entries; groups limits the copy (default all but crop). preset names: list_films type presets. set rejects \
+entries; copy skips crop, masks and retouch by default. Named groups replace even if empty. \
+Presets include masks or retouch only when saved with them. Find names with list_films type presets. set rejects \
 out-of-range values; add results clamp to: exposure -5..5 stops; {ranges}; straighten -45..45 degrees; rotation \
 0/90/180/270 (crop resets); negative_density -3..3, negative_range 3..10 after inversion. Set only: \
 monochrome/flip booleans; film_look name ('' none); curve/rgb_curves [r,g,b], 2-16 [x,y] points 0..1 with x rising \
