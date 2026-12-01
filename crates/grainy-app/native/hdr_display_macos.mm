@@ -556,7 +556,7 @@ static bool idleSystemMemoryAvailable(uint64_t reserve) noexcept {
     bool ok = pageSize > 0 &&
         host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count) == KERN_SUCCESS;
     mach_port_deallocate(mach_task_self(), host);
-    return ok && (uint64_t(stats.free_count) + stats.inactive_count) * pageSize >= reserve;
+    return ok && (uint64_t(stats.free_count) + stats.inactive_count) * static_cast<uint64_t>(pageSize) >= reserve;
 }
 
 API uint64_t grainy_idle_window_number(intptr_t view) noexcept {
@@ -592,6 +592,7 @@ API bool grainy_metal_idle_tile_budget(const void *device, uint64_t window) noex
             if ([process respondsToSelector:@selector(isLowPowerModeEnabled)] &&
                 [(id<GrainyPowerPolicy>)process isLowPowerModeEnabled]) return false;
             constexpr uint64_t reserve = 1ull << 30;
+            if (!device) return false;
             id<MTLDevice> gpu = (__bridge id<MTLDevice>)device;
             uint64_t budget = gpu.recommendedMaxWorkingSetSize;
             uint64_t used = gpu.currentAllocatedSize;
