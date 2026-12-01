@@ -326,6 +326,11 @@ impl Renderer for Worker {
         let mut queues = lock(&self.shared.queues);
         let permission_changed = queues.allow_tile != allow_start;
         queues.allow_tile = allow_start;
+        #[cfg(feature = "zoom-diagnostics")]
+        if permission_changed {
+            let event = if allow_start { "idle_tile_resume" } else { "idle_tile_pause" };
+            grainy_core::timing::preview_event(event, hint.map_or(0, |h| h.fit_id));
+        }
         let retiring = queues.idle_tile.is_some();
         if let Some(old) = &queues.idle_tile {
             let same = hint == Some(old.hint);
@@ -1039,7 +1044,11 @@ impl PreviewState {
         let slot = self.zoom_source.as_ref().filter(|s| s.path == job.path && s.key == key)?;
         let photo = slot.decoded.get()?.as_ref()?.pixels_for_preview().clone();
         let Photo::Linear(image) = photo.as_ref() else { return None };
-        let gpu = self.gpu.as_ref()?.idle_device(plan.hint.window)?;
+        let Some(gpu) = self.gpu.as_ref()?.idle_device(plan.hint.window) else {
+            #[cfg(feature = "zoom-diagnostics")]
+            grainy_core::timing::preview_event("idle_tile_budget_denied", job.id);
+            return None;
+        };
         if plan.work.cancelled() {
             return None;
         }
@@ -1511,6 +1520,8 @@ fn preview_loop(shared: &Arc<Shared>) {
                 let tile_at = tile.map(|p| p.deadline);
                 if let Some(plan) = tile.filter(|p| p.deadline <= now).cloned() {
                     plan.phase.store(PREPARING, Ordering::Release);
+                    #[cfg(feature = "zoom-diagnostics")]
+                    grainy_core::timing::preview_event("idle_tile_attempt", plan.fit.id);
                     drop(queues);
                     if let Ok(Some(tile)) = caught(|| Ok(state.warm_tile(&plan))) {
                         plan.phase.store(READY, Ordering::Release);

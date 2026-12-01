@@ -35,13 +35,42 @@ impl App for Probe {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        assert!(!frame.winit_window().unwrap().has_focus(), "diagnostic window acquired focus");
+        use winit::platform::windows::WindowExtWindows;
+        {
+            let window = frame.winit_window().unwrap();
+            assert!(!window.has_focus(), "diagnostic window acquired focus");
+            // eframe calls window.set_visible(true) after frame 1; winit's style diff rewrites
+            // GWL_STYLE from WindowFlags, clearing WS_DISABLED. Re-disable once visible so the
+            // window stays non-activatable and satisfies the disabled-HWND diagnostic guard.
+            if window.is_visible() == Some(true) {
+                window.set_enable(false);
+            }
+        }
         if self.app.mode() != Mode::Develop && !self.app.document().photos().is_empty() {
             self.app.select_photo(0);
             self.app.set_mode(Mode::Develop);
         }
         self.app.ui(ui, frame);
         if self.settled.is_none() && self.app.idle() && self.app.frame().is_some_and(|f| f.gpu.is_some()) {
+            let window = frame.winit_window().unwrap();
+            let monitor = window.current_monitor().map(|m| m.size());
+            let inner = window.inner_size();
+            let photo_rect = self.app.photo_rect();
+            println!(
+                "# native Fit eligibility: visible={:?}, minimized={:?}, focused={}, pointer down={}, egui focused={}, hdr_enabled={}, scale={}, inner={}x{}, monitor={:?}, photo_rect={:?}",
+                window.is_visible(),
+                window.is_minimized(),
+                window.has_focus(),
+                ui.input(|i| i.pointer.any_down()),
+                ui.input(|i| i.focused),
+                grainy_app::hdr::enabled(),
+                window.scale_factor(),
+                inner.width,
+                inner.height,
+                monitor.map(|s| (s.width, s.height)),
+                photo_rect.map(|r| (r.width().round(), r.height().round())),
+            );
+            report_native_budget(frame);
             self.settled = Some(Instant::now());
             ui.ctx().request_repaint_after(Duration::from_secs(5));
         }
@@ -54,6 +83,27 @@ impl App for Probe {
     fn on_exit(&mut self) {
         self.app.on_exit();
     }
+}
+
+/// Sample the production adapter/power guard independently at the start of the native dwell.
+#[allow(unsafe_code)]
+fn report_native_budget(frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    unsafe extern "C" {
+        fn grainy_idle_tile_budget_test(vendor: u32, device: u32, window: u64) -> bool;
+        fn grainy_idle_tile_budget(vendor: u32, device: u32, window: u64) -> bool;
+    }
+    let window = frame.winit_window().unwrap();
+    let RawWindowHandle::Win32(handle) = window.window_handle().unwrap().as_raw() else { return };
+    let hwnd = handle.hwnd.get() as usize as u64;
+    let adapter = frame.wgpu_render_state().unwrap().adapter.get_info();
+    let prod_unfocused = unsafe { grainy_idle_tile_budget(adapter.vendor, adapter.device, hwnd) };
+    let eligible = unsafe { grainy_idle_tile_budget_test(adapter.vendor, adapter.device, hwnd) };
+    let device = unsafe { grainy_idle_tile_budget(adapter.vendor, adapter.device, 0) };
+    println!(
+        "# native budget: adapter={} ({:?}), adapter and power={}, prod_unfocused_hwnd={}, disabled_visible_hwnd={}",
+        adapter.name, adapter.backend, device, prod_unfocused, eligible
+    );
 }
 
 pub(super) fn run(path: &Path, scratch: &Path) {

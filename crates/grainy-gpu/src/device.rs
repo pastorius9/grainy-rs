@@ -1410,11 +1410,22 @@ mod tests {
     fn speculative_buffers_and_errors_are_private_to_the_preparation() {
         let Some(g) = Gpu::with_adapter(AdapterKind::Hardware).unwrap() else { return };
         let image = grainy_testkit::input("colours");
+        let mut settings = grainy_core::defaults();
+        settings.set("saturation", 24.0);
         let make = || {
             let mut resident = Resident::new(&g, &image).unwrap();
-            g.develop_resident(&mut resident, &grainy_core::defaults(), 1.0).unwrap()
+            g.develop_resident(&mut resident, &settings, 1.0).unwrap()
         };
-        let ready = g.while_idle(Arc::default(), make).unwrap();
+        let ready = g
+            .while_idle(Arc::default(), || {
+                let frame = make();
+                IDLE_TILE.with(|slot| {
+                    let state = slot.borrow();
+                    assert!(state.as_ref().unwrap().pools.outputs.lock().unwrap().allocations > 0);
+                });
+                frame
+            })
+            .unwrap();
         drop(ready);
         assert_eq!(g.batch_buffers.outputs.lock().unwrap().allocations, 0);
         // Safely force a device error on the optional lane without exhausting a shared GPU.
