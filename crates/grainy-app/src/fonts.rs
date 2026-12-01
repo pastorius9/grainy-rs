@@ -151,9 +151,13 @@ fn data(font: &SystemFont) -> Arc<FontData> {
     Arc::new(FontData::from_blob(blob, font.index))
 }
 
-/// Installs the interface font in `ctx`. Returns what was loaded.
-pub fn install(ctx: &egui::Context) -> Loaded {
-    let loaded = system().clone();
+/// The system faces and static UI subsets are shared across windows.
+pub fn definitions() -> &'static FontDefinitions {
+    static DEFINITIONS: OnceLock<FontDefinitions> = OnceLock::new();
+    DEFINITIONS.get_or_init(|| build_definitions(system()))
+}
+
+fn build_definitions(loaded: &Loaded) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
     let builtin_proportional = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let mut register = |name: &str, bytes: &'static [u8]| {
@@ -190,13 +194,38 @@ pub fn install(ctx: &egui::Context) -> Loaded {
         // Korean in monospace text (the debug overlay) comes from the interface font.
         defs.families.entry(FontFamily::Monospace).or_default().push("ui".to_owned());
     }
-    ctx.set_fonts(defs);
-    loaded
+    defs
+}
+
+/// Installs the interface font in `ctx`. Returns what was loaded.
+pub fn install(ctx: &egui::Context) -> Loaded {
+    ctx.set_fonts(definitions().clone());
+    system().clone()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_filename_and_tabular_digits() {
+        let ctx = egui::Context::default();
+        let installed = install(&ctx);
+        let mut output = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            ctx.fonts_mut(|fonts| {
+                for family in [FontFamily::Proportional, FontFamily::Name(BOLD.into())] {
+                    let face = egui::FontId::new(13.0, family);
+                    assert!(fonts.has_glyphs(&face, "빛과 흙 · Évora Ñ 0123456789 ★"));
+                    if cfg!(target_os = "windows") && installed.regular.is_some() {
+                        assert!(fonts.has_glyphs(&face, "韓國 日本語かな"));
+                    }
+                    let digit = fonts.glyph_width(&face, '0');
+                    assert!(('1'..='9').all(|c| fonts.glyph_width(&face, c) == digit));
+                }
+            });
+        });
+        output.textures_delta.clear();
+    }
 
     /// A font collection of `faces` (weight, italic), each with nothing but an `OS/2` table.
     fn collection(faces: &[(u16, bool)]) -> Vec<u8> {

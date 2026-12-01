@@ -13,7 +13,7 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("흑백 혼합", "B&W mix"),
     ("채널 곡선", "Channel curves"),
     ("파라메트릭 곡선", "Parametric curve"),
-    ("화면 글꼴: Archivo · Noto Sans KR (SIL OFL 1.1)", "Interface fonts: Archivo · Noto Sans KR (SIL OFL 1.1)"),
+    ("화면 글꼴 Archivo · Noto Sans KR (SIL OFL 1.1). 전문은 배포본의 THIRD_PARTY_NOTICES.txt에 있습니다.", "The interface uses Archivo and Noto Sans KR (SIL OFL 1.1). See THIRD_PARTY_NOTICES.txt for the licence."),
     ("커브 점의 수가 올바르지 않습니다.", "Invalid number of curve points."),
     ("XMP 문서의 중첩이 지원 범위를 넘었습니다.", "The XMP document is nested too deeply."),
     ("XMP 파일이 지원 크기를 넘었습니다.", "The XMP file exceeds the size limit."),

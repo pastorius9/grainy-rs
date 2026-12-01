@@ -62,7 +62,8 @@ impl MessageBox {
 }
 
 /// The attribution of the embedded Lensfun database (also in `THIRD_PARTY_NOTICES.md`).
-pub const FONT_NOTICE: &str = "화면 글꼴: Archivo · Noto Sans KR (SIL OFL 1.1)";
+pub const FONT_NOTICE: &str =
+    "화면 글꼴 Archivo · Noto Sans KR (SIL OFL 1.1). 전문은 배포본의 THIRD_PARTY_NOTICES.txt에 있습니다.";
 pub const LENSFUN_NOTICE: &str = "렌즈 보정 데이터: Lensfun 프로젝트 및 기여자, CC BY-SA 3.0";
 
 /// Port of `show_about`: the version and the notice of the licences and trademarks. The version line names the Rust

@@ -32,6 +32,11 @@ fn main() -> eframe::Result {
         grainy_app::session_state::show_refusal(&message);
         return Ok(());
     }
+    // Read the system fallback faces while wgpu creates the device. The worker exits after
+    // initializing the same OnceLock used by the GUI, including on a slow or missing font.
+    let _ = std::thread::Builder::new().name("ui-fonts".into()).spawn(|| {
+        grainy_app::fonts::definitions();
+    });
     let viewport = grainy_app::window_state::default_viewport();
     // The size, position and mode the window had when it closed (the Rust app's own settings file).
     let viewport = if args.memory {
