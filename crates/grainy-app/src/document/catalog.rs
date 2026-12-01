@@ -1558,17 +1558,20 @@ pub mod import {
             Ok(Self { path, settings, info, recipe, jpeg })
         }
 
-        fn add(&self, catalog: &Catalog) -> grainy_catalog::Result<i64> {
+        fn add(&self, catalog: &Catalog) -> grainy_catalog::Result<Option<i64>> {
             let path = self.path.to_string_lossy();
-            if self.settings.is_none() {
-                return catalog.add(&path, None, Some(&self.info), false);
-            }
-            catalog.transaction(|| {
-                let (id, added) = catalog.add_with_status(&path, self.settings.as_ref(), Some(&self.info), false)?;
-                if added {
+            catalog.immediate(|| {
+                // Catalog::add performs no writes for a duplicate. Both operations run on
+                // this connection under the same writer lock, including across app versions.
+                let previous = catalog.connection().total_changes();
+                let id = catalog.add(&path, self.settings.as_ref(), Some(&self.info), false)?;
+                if catalog.connection().total_changes() == previous {
+                    return Ok(None);
+                }
+                if self.settings.is_some() {
                     origin::store(catalog.connection(), id, &self.recipe)?;
                 }
-                Ok(id)
+                Ok(Some(id))
             })
         }
 
@@ -1608,11 +1611,12 @@ pub mod import {
     fn finish_import(
         catalog: &Catalog,
         photos: &[ImportPhoto<'_>],
-        ids: &[i64],
+        ids: &[Option<i64>],
         report: &mut Report,
         sync: &mut Option<grainy_library::folder_sync::FolderSync>,
     ) {
-        for (photo, &id) in photos.iter().zip(ids) {
+        let added = || photos.iter().zip(ids).filter_map(|(photo, id)| Some((photo, (*id)?)));
+        for (photo, id) in added() {
             report.added.push(id);
             if let Some(sync) = sync.as_mut() {
                 let path = photo.path.to_string_lossy();
@@ -1623,7 +1627,7 @@ pub mod import {
         }
         let _store = grainy_core::timing::Span::new("library.import.store");
         let store = || {
-            for (photo, &id) in photos.iter().zip(ids) {
+            for (photo, id) in added() {
                 photo.store(catalog, id);
             }
         };

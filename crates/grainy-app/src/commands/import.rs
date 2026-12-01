@@ -342,7 +342,23 @@ pub fn apply_import_extras(
             return Ok(None);
         }
     };
-    retrying(|| catalog.set_settings(id, &value)).map_err(text)?;
+    // Copy import applies its chosen preset after the decoder has produced the thumbnail.
+    // The completed import, including this preset, is what Develop first shows.
+    let start = record["rs_import_start"]
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .map(|inputs| crate::document::catalog::origin::recipe(&inputs, Path::new(&path), &value))
+        .transpose()?;
+    retrying(|| {
+        catalog.transaction(|| {
+            catalog.set_settings(id, &value)?;
+            if let Some(start) = &start {
+                crate::document::catalog::origin::store(catalog.connection(), id, start)?;
+            }
+            Ok(())
+        })
+    })
+    .map_err(text)?;
     Ok(Some(value))
 }
 

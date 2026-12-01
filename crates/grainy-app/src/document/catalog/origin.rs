@@ -30,7 +30,7 @@ pub(crate) fn store(db: &rusqlite::Connection, id: i64, recipe: &Value) -> rusql
 
 /// Preserve only the inputs the normal metadata refresh can overwrite and the differences a
 /// mutable user rule introduced. Plain imports need no second settings object or preference row.
-pub(super) fn recipe(info: &Value, path: &Path, initial: &Settings) -> Result<Value, String> {
+pub(crate) fn recipe(info: &Value, path: &Path, initial: &Settings) -> Result<Value, String> {
     let mut recipe = json!({});
     if let Some(iso) = raw_defaults::iso_value(info) {
         recipe["iso"] = json!(iso);

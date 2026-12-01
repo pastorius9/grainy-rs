@@ -175,17 +175,6 @@ impl Catalog {
         metadata: Option<&Value>,
         resolved: bool,
     ) -> Result<i64> {
-        self.add_with_status(path, settings_value, metadata, resolved).map(|(id, _)| id)
-    }
-
-    /// Also reports whether a new row was inserted, so import-only metadata is written exactly once.
-    pub fn add_with_status(
-        &self,
-        path: &str,
-        settings_value: Option<&Settings>,
-        metadata: Option<&Value>,
-        resolved: bool,
-    ) -> Result<(i64, bool)> {
         let path = self.path(path, resolved)?;
         if let Some(id) = self
             .db
@@ -194,7 +183,7 @@ impl Catalog {
             })
             .optional()?
         {
-            return Ok((id, false));
+            return Ok(id);
         }
         let values = settings(&settings_value.map(|s| Value::Object(s.0.clone())).unwrap_or(json!({})))?;
         self.transaction(|| {
@@ -215,7 +204,7 @@ impl Catalog {
             )?;
             let id = self.db.last_insert_rowid();
             self.retoken(id)?;
-            Ok((id, true))
+            Ok(id)
         })
     }
     /// Port of `Catalog.photos`; raw JSON columns are retained exactly.
