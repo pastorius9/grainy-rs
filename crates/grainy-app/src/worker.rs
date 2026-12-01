@@ -1616,6 +1616,9 @@ fn preview_loop(shared: &Arc<Shared>) {
                 if prepared.as_ref().is_some_and(|(p, _)| p.work.cancelled()) {
                     drop(queues);
                     prepared = None;
+                    if let Some(gpu) = &state.gpu {
+                        gpu.poll_device();
+                    }
                     grainy_core::timing::preview_event("idle_tile_released", 0);
                     queues = lock(&shared.queues);
                     continue;

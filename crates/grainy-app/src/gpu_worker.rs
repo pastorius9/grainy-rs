@@ -204,6 +204,12 @@ impl PreviewGpu {
         true
     }
 
+    pub(crate) fn poll_device(&self) {
+        if let Some(gpu) = &self.gpu {
+            let _ = gpu.device().poll(eframe::wgpu::PollType::Poll);
+        }
+    }
+
     pub(crate) fn has_shared_device(&self) -> bool {
         self.control.enabled() && self.shared.is_some() && (!self.attempted || self.shared_device)
     }

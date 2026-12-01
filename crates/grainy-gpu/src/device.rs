@@ -563,6 +563,8 @@ impl Gpu {
         let result = work();
         let errors = [validation, internal, oom].map(|scope| pollster::block_on(scope.pop()));
         if errors.iter().any(Option::is_some) {
+            drop(result);
+            let _ = self.device.poll(wgpu::PollType::Poll);
             grainy_core::timing::preview_event("idle_tile_device_error", 0);
             return None;
         }
@@ -1428,7 +1430,9 @@ mod tests {
             .unwrap();
         drop(ready);
         assert_eq!(g.batch_buffers.outputs.lock().unwrap().allocations, 0);
-        // Safely force a device error on the optional lane without exhausting a shared GPU.
+        // Install a fatal uncaptured-error callback (matching guard_surface_errors on a shared
+        // eframe device) and verify optional-lane errors stay trapped inside while_idle's scopes.
+        g.device.on_uncaptured_error(Arc::new(|error| panic!("uncaptured wgpu error: {error}")));
         let failed = g.while_idle(Arc::default(), || {
             let _invalid = g.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
