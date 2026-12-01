@@ -100,18 +100,25 @@ impl Dialog for NamePrompt {
                     (cx.settings(), "확인")
                 }
                 SaveTarget::Replace(source, _) => {
-                    ui.label(tr_with(
+                    let message = tr_with(
                         "‘{0}’ 프리셋을 교체할까요? 선택하지 않은 항목은 기존 프리셋에서도 빠집니다.",
                         &[&self.name],
-                    ));
+                    );
+                    widgets::label(ui, &message, t::TEXT, t::FONT_SIZE);
                     (source, "교체")
                 }
                 SaveTarget::File(path, source) => {
                     if path.exists() {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        ui.label(tr_with("‘{0}’ 프리셋을 교체할까요? 선택하지 않은 항목은 기존 프리셋에서도 빠집니다.", &[&name]));
+                        let message = tr_with(
+                            "‘{0}’ 프리셋을 교체할까요? 선택하지 않은 항목은 기존 프리셋에서도 빠집니다.",
+                            &[&name],
+                        );
+                        widgets::label(ui, &message, t::TEXT, t::FONT_SIZE);
                         (source, "교체")
-                    } else { (source, "확인") }
+                    } else {
+                        (source, "확인")
+                    }
                 }
             };
             ui.add_space(6.0);
@@ -127,7 +134,7 @@ impl Dialog for NamePrompt {
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(available, |ui| widgets::checkbox(ui, &mut self.include[i], &tr(label)));
                     if !available {
-                        widgets::label(ui, &tr(reason), t::MUTED, t::FONT_SIZE);
+                        widgets::label(ui, &format!("· {}", tr(reason)), t::MUTED, t::FONT_SIZE);
                     }
                 });
             }
