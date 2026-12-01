@@ -232,7 +232,21 @@ fn rs_copy_keys(legacy: &Value) -> Vec<String> {
 /// initial default copy/sync set so default Sync and Paste do not erase a target photo's masks and healing.
 /// Kept narrow to the initial default only; once `choose` explicitly selects groups, RS matches `rs_copy_keys`.
 fn rs_default_copy_keys(legacy: &Value) -> Vec<String> {
-    rs_copy_keys(legacy).into_iter().filter(|k| k != "masks" && k != "retouch").collect()
+    let mut keys = rs_copy_keys(legacy);
+    let original_len = keys.len();
+    keys.retain(|k| k != "masks" && k != "retouch");
+    assert_eq!(original_len - keys.len(), 2, "the Python default must include both masks and retouch");
+    keys
+}
+
+#[test]
+fn oracle_comparison_requires_both_local_keys_before_the_first_choice() {
+    let oracle = &case()["sessions"]["main"]["steps"][0]["copy_keys"];
+    for missing in ["masks", "retouch"] {
+        let mut changed = oracle.clone();
+        changed.as_array_mut().unwrap().retain(|key| key != missing);
+        assert!(std::panic::catch_unwind(|| rs_default_copy_keys(&changed)).is_err(), "accepted missing {missing}");
+    }
 }
 
 fn run_session(name: &str) {
@@ -334,8 +348,6 @@ fn the_copy_groups_and_the_default_copy_set_are_the_oracle_s() {
             "복구"
         ]
     );
-    let oracle_default = rs_copy_keys(&meta["default_copy_keys"]);
-    assert!(oracle_default.iter().any(|k| k == "masks") && oracle_default.iter().any(|k| k == "retouch"));
     // Intentional divergence from the Python oracle: Grainy RS omits masks and healing from the app's default copy
     // set so default Sync and Paste do not erase target photos' masks and healing.
     let default = rs_default_copy_keys(&meta["default_copy_keys"]);
