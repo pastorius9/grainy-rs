@@ -164,7 +164,7 @@ pub fn raw_white_balance(ui: &mut Ui, cx: &mut AppContext) {
     if cx.state::<WhiteDisplay>().key != Some(key) {
         let shown = raw::display_raw_white(cx.settings(), raw::source_info(cx.settings(), camera.as_ref()));
         let mut base = cx.edit_state().origin().clone();
-        if base.str("raw_mode") == "legacy" {
+        if base.str("raw_mode") == "legacy" && enabled {
             base.set("raw_mode", "as_shot");
         }
         let origin =

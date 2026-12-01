@@ -718,7 +718,7 @@ fn save(harness: &mut Harness<'_, GrainyApp>, name: &str) {
 }
 
 /// The window on a new library with the generated DNG open; the profile folders are the test's own.
-fn raw_harness<'a>(tag: &str) -> (Harness<'a, GrainyApp>, PathBuf) {
+fn raw_harness<'a>(tag: &str, window: HarnessBuilder<GrainyApp>) -> (Harness<'a, GrainyApp>, PathBuf) {
     let dir = common::temp_dir(&format!("raw-window-{tag}"));
     let photos = dir.join("photos");
     std::fs::create_dir_all(&photos).unwrap();
@@ -732,7 +732,7 @@ fn raw_harness<'a>(tag: &str) -> (Harness<'a, GrainyApp>, PathBuf) {
     let library = dir.join("Library");
     let data = dir.join("data");
     let own = profiles.clone();
-    let mut harness = builder().wgpu().build_eframe(move |cc| {
+    let mut harness = window.wgpu().build_eframe(move |cc| {
         let mut app = GrainyApp::with_library(&cc.egui_ctx, &library, Some(data));
         app.set_debug_overlay(false);
         let environment = app.cx.state::<ProfileEnvironment>();
@@ -750,11 +750,44 @@ fn raw_harness<'a>(tag: &str) -> (Harness<'a, GrainyApp>, PathBuf) {
     (harness, dir)
 }
 
+#[test]
+fn raw_meter_resets_to_the_open_cameras_white() {
+    let _turn = common::language_lock();
+    let (mut h, _dir) = raw_harness("meter-origin", builder().with_step_dt(0.02));
+    h.state_mut().set_mode(grainy_app::Mode::Develop);
+    h.state_mut().set_expanded_panels(&["basic"]);
+    settle(&mut h);
+    let imported = h.state().edit_state().origin();
+    assert_eq!(imported.f64("exposure"), h.state().settings().f64("exposure"));
+    assert!(!h.state().edit_state().changed().contains_key("exposure"));
+    let mut base = imported.clone();
+    if base.str("raw_mode") == "legacy" {
+        base.set("raw_mode", "as_shot");
+    }
+    let (kelvin, _) = raw::display_raw_white(&base, Some(&camera_info())).unwrap();
+    raw::raw_temperature_changed(h.state_mut().edit_state_mut(), 13000.0, 25.0);
+    h.state_mut().edit_state_mut().commit("보정 변경");
+    settle(&mut h);
+    let id = egui::Id::unique(("adjustment", "raw_kelvin")).with("slider");
+    let p = h.ctx.read_response(id).unwrap().interact_rect.center();
+    h.hover_at(p);
+    h.step();
+    for _ in 0..2 {
+        h.drag_at(p);
+        h.step();
+        h.drop_at(p);
+        h.step();
+    }
+    let spec = grainy_app::adjustments::spec("raw_kelvin").unwrap();
+    assert_eq!(h.state().settings().f64("raw_kelvin"), spec.value_at(spec.position(kelvin)));
+    assert_eq!(h.state().settings().f64("raw_tint"), 25.0);
+}
+
 /// The panel, the profile browser and the RAW defaults box on a RAW photo, end to end through the commands.
 fn window_flow(language: Language, tag: &str) {
     let _turn = common::language_lock();
     grainy_i18n::set_language(language);
-    let (mut harness, _dir) = raw_harness(tag);
+    let (mut harness, _dir) = raw_harness(tag, builder());
     assert!(harness.state().cx.doc.current().is_some(), "the DNG is open");
 
     // The camera profile browser lists the profiles of this camera; applying one pins it.
