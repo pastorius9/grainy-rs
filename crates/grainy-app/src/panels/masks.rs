@@ -186,7 +186,7 @@ fn mask_menu(
     item(ui, if shown { "마스크 숨기기" } else { "마스크 표시" }, Action::Enable(layer, !shown), action);
     item(ui, "마스크 반전", Action::ToggleInvert, action);
     let mut intersect = None;
-    ui.menu_button(tr("다음과 마스크 교차"), |ui| kinds_menu(ui, false, &mut intersect));
+    widgets::submenu(ui, tr("다음과 마스크 교차"), |ui| kinds_menu(ui, false, &mut intersect));
     if let Some(kind) = intersect {
         *action = Some(Action::Extend(kind, Operation::Intersect));
     }
@@ -210,31 +210,31 @@ fn tree_row(ui: &mut Ui, indent: f32, check: Option<bool>, text: &str, selected:
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, CornerRadius::ZERO, t::CHECKED);
+        painter.rect_filled(rect, CornerRadius::same(4), t::CHECKED);
     } else if response.hovered() {
-        painter.rect_filled(rect, CornerRadius::ZERO, t::BUTTON_HOVER);
+        painter.rect_filled(rect, CornerRadius::same(4), t::LIST_HOVER);
     }
     let mut x = rect.left() + 6.0 + indent;
     let mut toggled = false;
     if let Some(checked) = check {
-        let indicator = Rect::from_center_size(Pos2::new(x + 6.5, rect.center().y), Vec2::splat(13.0));
+        let indicator = Rect::from_center_size(Pos2::new(x + 7.0, rect.center().y), Vec2::splat(14.0));
         let hit = ui.interact(indicator.expand(2.0), response.id.with("check"), Sense::click());
         toggled = hit.clicked();
         let painter = ui.painter();
-        painter.rect(
-            indicator,
-            CornerRadius::ZERO,
-            t::INPUT_BG,
-            egui::Stroke::new(1.0, t::INPUT_BORDER),
-            egui::StrokeKind::Inside,
-        );
+        let (fill, border) = if checked {
+            let on = if hit.hovered() { t::BRAND } else { t::CHECK_ON };
+            (on, on)
+        } else {
+            (t::INPUT_BG, if hit.hovered() { t::BUTTON_HOVER_BORDER } else { t::INPUT_BORDER })
+        };
+        painter.rect(indicator, CornerRadius::same(3), fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
         if checked {
             let c = indicator.center();
-            let stroke = egui::Stroke::new(1.6, t::TEXT);
-            painter.line_segment([c + Vec2::new(-3.5, 0.0), c + Vec2::new(-1.0, 2.8)], stroke);
-            painter.line_segment([c + Vec2::new(-1.0, 2.8), c + Vec2::new(3.8, -3.0)], stroke);
+            let stroke = egui::Stroke::new(1.8, t::PRIMARY_TEXT);
+            painter.line_segment([c + Vec2::new(-3.4, 0.2), c + Vec2::new(-0.9, 2.7)], stroke);
+            painter.line_segment([c + Vec2::new(-0.9, 2.7), c + Vec2::new(3.6, -2.7)], stroke);
         }
-        x += 20.0;
+        x += 21.0;
     }
     let color = if selected { t::CHECKED_TEXT } else { t::TEXT };
     let room = rect.right() - x - 4.0;
@@ -259,54 +259,60 @@ fn tree(ui: &mut Ui, cx: &mut AppContext, action: &mut Option<Action>) {
     let has_component = layers::component_at(&list, layer, component).is_some();
     let rows = list.len() + layers::at(&list, layer).map_or(0, |l| layers::components(l).len());
     let height = (10.0 + 34.0 * rows.max(1) as f32).min(230.0);
-    egui::Frame::new().fill(t::INPUT_BG).stroke(egui::Stroke::new(1.0, t::INPUT_BORDER)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        egui::ScrollArea::vertical().id_salt("mask_tree").max_height(height).auto_shrink([false, true]).show(
-            ui,
-            |ui| {
-                ui.spacing_mut().item_spacing = Vec2::ZERO;
-                for (i, value) in list.iter().enumerate() {
-                    let i = i as isize;
-                    let empty = serde_json::Map::new();
-                    let object = value.as_object().unwrap_or(&empty);
-                    let enabled = layers::truthy(object.get("enabled"), true);
-                    let selected = i == layer && component < 0;
-                    let (response, toggled) = tree_row(ui, 0.0, Some(enabled), &layers::layer_name(object), selected);
-                    if toggled {
-                        *action = Some(Action::Enable(i, !enabled));
-                    } else if response.double_clicked() {
-                        *action = Some(Action::Rename);
-                    } else if response.clicked() {
-                        *action = Some(Action::Select(i, -1));
-                    }
-                    // A right click selects the row (Qt makes it current) and opens the mask's menu.
-                    if response.secondary_clicked() && i != layer {
-                        *action = Some(Action::Select(i, -1));
-                    }
-                    if i == layer {
-                        Popup::context_menu(&response).show(|ui| {
-                            mask_menu(ui, true, shown, has_component, action, layer);
-                        });
-                    }
-                    if i != layer {
-                        continue;
-                    }
-                    for (j, name) in layers::component_names(object).iter().enumerate() {
-                        let j = j as isize;
-                        let (response, _) = tree_row(ui, 14.0, None, name, j == component);
-                        if response.double_clicked() {
-                            *action = Some(Action::EditComponent);
+    egui::Frame::new()
+        .corner_radius(5)
+        .fill(t::INPUT_BG)
+        .stroke(egui::Stroke::new(1.0, t::PANEL_HEADER_LINE))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width()).max(20.0));
+            egui::ScrollArea::vertical().id_salt("mask_tree").max_height(height).auto_shrink([false, true]).show(
+                ui,
+                |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::ZERO;
+                    for (i, value) in list.iter().enumerate() {
+                        let i = i as isize;
+                        let empty = serde_json::Map::new();
+                        let object = value.as_object().unwrap_or(&empty);
+                        let enabled = layers::truthy(object.get("enabled"), true);
+                        let selected = i == layer && component < 0;
+                        let (response, toggled) =
+                            tree_row(ui, 0.0, Some(enabled), &layers::layer_name(object), selected);
+                        if toggled {
+                            *action = Some(Action::Enable(i, !enabled));
+                        } else if response.double_clicked() {
+                            *action = Some(Action::Rename);
                         } else if response.clicked() {
-                            *action = Some(Action::Select(i, j));
+                            *action = Some(Action::Select(i, -1));
                         }
-                        Popup::context_menu(&response).show(|ui| {
-                            mask_menu(ui, true, shown, j == component, action, layer);
-                        });
+                        // A right click selects the row (Qt makes it current) and opens the mask's menu.
+                        if response.secondary_clicked() && i != layer {
+                            *action = Some(Action::Select(i, -1));
+                        }
+                        if i == layer {
+                            Popup::context_menu(&response).show(|ui| {
+                                mask_menu(ui, true, shown, has_component, action, layer);
+                            });
+                        }
+                        if i != layer {
+                            continue;
+                        }
+                        for (j, name) in layers::component_names(object).iter().enumerate() {
+                            let j = j as isize;
+                            let (response, _) = tree_row(ui, 14.0, None, name, j == component);
+                            if response.double_clicked() {
+                                *action = Some(Action::EditComponent);
+                            } else if response.clicked() {
+                                *action = Some(Action::Select(i, j));
+                            }
+                            Popup::context_menu(&response).show(|ui| {
+                                mask_menu(ui, true, shown, j == component, action, layer);
+                            });
+                        }
                     }
-                }
-            },
-        );
-    });
+                },
+            );
+        });
 }
 
 /// The rename box (`QInputDialog.getText(tr('마스크 이름'), tr('이름'))`).
@@ -386,10 +392,12 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     let has = layer.is_some();
     let component = actions::current_component(cx);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let each = ((width - 44.0 - 8.0) / 2.0).floor();
-        for (text, operation) in [("추가", Operation::Add), ("빼기", Operation::Subtract)] {
-            let response = Button::new(&tr(text)).enabled(has).width(each).show(ui);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let each = ((width - 44.0 - 12.0) / 2.0).floor().max(24.0);
+        for (i, (text, operation)) in [("추가", Operation::Add), ("빼기", Operation::Subtract)].into_iter().enumerate()
+        {
+            let w = if i == 1 { (width - 44.0 - 12.0 - each).max(each) } else { each };
+            let response = Button::new(&tr(text)).enabled(has).width(w).show(ui);
             let mut kind = None;
             Popup::menu(&response).show(|ui| kinds_menu(ui, false, &mut kind));
             if let Some(kind) = kind {
@@ -402,6 +410,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         let index = actions::state(cx).layer;
         Popup::menu(&more).show(|ui| mask_menu(ui, has, shown, component.is_some(), &mut action, index));
     });
+    ui.add_space(3.0);
 
     // 반전, 오버레이 표시 (O)
     ui.horizontal(|ui| {
@@ -475,8 +484,12 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         widgets::muted(ui, &tr("방사형 그레이디언트는 사진 밖에서 시작하거나 사진 밖까지 그릴 수 있습니다."));
     }
 
-    if mode.drawing() && Button::new(&tr("완료")).width(width).show(ui).clicked() {
-        action = Some(Action::Done);
+    if mode.drawing() {
+        ui.add_space(4.0);
+        if Button::new(&tr("완료")).width(width).show(ui).clicked() {
+            action = Some(Action::Done);
+        }
+        ui.add_space(4.0);
     }
 
     // The selected mask's adjustments.

@@ -48,23 +48,30 @@ impl Panel for Transform {
 fn body(ui: &mut Ui, cx: &mut AppContext) {
     let width = ui.available_width();
     widgets::muted(ui, &tr("직선 기준 자동 정렬"));
+    ui.add_space(4.0);
     let idle = buttons_enabled(cx);
     let labels = MODES.map(|(label, _)| tr(label));
     let row: Vec<Button<'_>> = labels.iter().map(|l| Button::new(l).enabled(idle)).collect();
-    if let Some(i) = widgets::button_row(ui, &row, width, 4.0) {
+    if let Some(i) = widgets::button_row(ui, &row, width, 6.0) {
         auto_upright(cx, MODES[i].1);
     }
+    ui.add_space(2.0);
     cx.setting_checkbox(ui, "upright_crop", "자동 원근의 빈 가장자리 맞춤");
     widgets::muted(ui, &label(cx));
+    ui.add_space(4.0);
     if Button::new(&tr("자동 정렬 초기화")).width(width).show(ui).clicked() {
         clear_upright(cx);
     }
+    ui.add_space(4.0);
     cx.sliders(ui, Place::Panel("transform"));
+    ui.add_space(4.0);
     if Button::new(&tr("가이드 원근 · 네 모서리 선택")).checked(guides::is_on(cx)).width(width).show(ui).clicked()
     {
         guides::start(cx);
     }
+    ui.add_space(3.0);
     widgets::muted(ui, &tr("사각형의 좌상 → 우상 → 우하 → 좌하 모서리를 클릭합니다."));
+    ui.add_space(3.0);
     if Button::new(&tr("가이드 원근 초기화")).width(width).show(ui).clicked() {
         guides::clear(cx);
     }

@@ -90,7 +90,7 @@ pub fn choice(ui: &mut Ui, id: &str, accessible: &str, names: &[String], index: 
     ui.scope(|ui| {
         if in_dev {
             ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
-            ui.spacing_mut().interact_size.y = if compact_h { 22.0 } else { 24.0 };
+            ui.spacing_mut().interact_size.y = if compact_h { 21.0 } else { 23.0 };
         } else {
             ui.spacing_mut().button_padding = Vec2::new(8.0, 6.0);
             ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
@@ -100,16 +100,13 @@ pub fn choice(ui: &mut Ui, id: &str, accessible: &str, names: &[String], index: 
         } else {
             egui::RichText::new(selected.clone()).font(t::font(t::FONT_SIZE))
         };
-        let response = egui::ComboBox::from_id_salt(id)
-            .width((width - 2.0).max(24.0))
-            .selected_text(shown_text)
-            .show_ui(ui, |ui| {
-                for (i, name) in names.iter().enumerate() {
-                    if ui.selectable_label(i == index, name).clicked() {
-                        chosen = Some(i);
-                    }
+        let response = widgets::combo_box(id).width(width.max(24.0)).selected_text(shown_text).show_ui(ui, |ui| {
+            for (i, name) in names.iter().enumerate() {
+                if ui.selectable_label(i == index, name).clicked() {
+                    chosen = Some(i);
                 }
-            });
+            }
+        });
         // The accessible name: the choice's own name where the oracle gives one, else what it shows.
         let label = if accessible.is_empty() { selected } else { accessible.to_owned() };
         response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label));

@@ -20,7 +20,7 @@ pub fn develop_column(ui: &mut Ui, cx: &mut AppContext, panels: &mut [Box<dyn Pa
     ui.spacing_mut().interact_size.y = if compact_h { 22.0 } else { 24.0 };
     ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
     let footer = EguiPanel::bottom("develop_footer")
-        .frame(Frame::new().inner_margin(Margin { left: 2, right: 2, top: if compact_h { 5 } else { 8 }, bottom: 2 }))
+        .frame(Frame::new().inner_margin(Margin { left: 12, right: 15, top: if compact_h { 5 } else { 7 }, bottom: 2 }))
         .show_separator_line(false)
         .resizable(false)
         .show(ui, |ui| {
@@ -40,7 +40,7 @@ pub fn develop_column(ui: &mut Ui, cx: &mut AppContext, panels: &mut [Box<dyn Pa
     let fr = footer.response.rect;
     ui.painter().hline(fr.x_range(), fr.top() + 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
     egui::CentralPanel::no_frame().show(ui, |ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(4.0, if compact_h { 2.0 } else { 5.0 });
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
         let info = match cx.doc.current() {
             Some(photo) => match photo.original {
                 Some((w, h)) => format!("{}  ·  {w} × {h}", photo.name),
@@ -51,24 +51,30 @@ pub fn develop_column(ui: &mut Ui, cx: &mut AppContext, panels: &mut [Box<dyn Pa
             }
             None => tr("사진 정보"),
         };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            widgets::section(ui, "HISTOGRAM");
-            ui.add_space(12.0);
-            let width = ui.available_width().max(0.0);
-            let caption = widgets::elided_middle(ui, &info, t::font(11.5), t::MUTED, width);
-            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, caption.size().y.max(16.0)), Sense::hover());
-            let pos = Pos2::new(rect.right() - caption.size().x, rect.center().y - caption.size().y / 2.0);
-            ui.painter().galley(pos, caption, t::MUTED);
-            response.on_hover_text(&info);
-        });
-        histogram(ui, cx, compact_h);
         let summaries = super::summary::for_photo(cx);
-        tool_strip(ui, cx, &summaries, compact_h);
+        let col_x = ui.max_rect().x_range();
+        Frame::new().inner_margin(Margin { left: 12, right: 15, top: 0, bottom: 0 }).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(4.0, if compact_h { 2.0 } else { 4.0 });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                widgets::section(ui, "HISTOGRAM");
+                ui.add_space(12.0);
+                let width = ui.available_width().max(0.0);
+                let caption = widgets::elided_middle(ui, &info, t::font(11.5), t::MUTED, width);
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(width, caption.size().y.max(16.0)), Sense::hover());
+                let pos = Pos2::new(rect.right() - caption.size().x, rect.center().y - caption.size().y / 2.0);
+                ui.painter().galley(pos, caption, t::MUTED);
+                response.on_hover_text(&info);
+            });
+            histogram(ui, cx, compact_h);
+            tool_strip(ui, cx, &summaries, compact_h);
+        });
+        let strip_bottom = ui.cursor().top();
+        ui.painter().hline(col_x, strip_bottom - 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
         egui::ScrollArea::vertical().id_salt("develop_panels").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            // Room for the fixed scroll bar so switches and slider values stay clear.
-            let width = (ui.available_width() - 9.0).max(20.0);
+            let width = ui.available_width().max(20.0);
             ui.set_max_width(width);
             for (key, title) in PANELS {
                 if TOOLS.contains(&key) && cx.tool.panel() != Some(key) {
@@ -139,7 +145,7 @@ fn histogram_adjustments(ui: &mut Ui, cx: &mut AppContext, rect: Rect, hdr: bool
 /// The histogram of the picture on screen (`Histogram.paintEvent`) with the two clipping buttons.
 fn histogram(ui: &mut Ui, cx: &mut AppContext, compact_h: bool) {
     let width = ui.available_width().max(24.0);
-    let height = if compact_h { 58.0 } else { 82.0 };
+    let height = if compact_h { 54.0 } else { 74.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(5), t::HISTOGRAM_BG);
@@ -252,9 +258,8 @@ fn tool_strip(
     let width = ui.available_width().max(24.0);
     let gap = 4.0;
     let each = ((width - gap * 3.0) / 4.0).max(16.0);
-    let height = if compact_h { 24.0 } else { 28.0 };
+    let height = if compact_h { 23.0 } else { 26.0 };
     let (strip, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    ui.painter().hline(strip.x_range(), strip.bottom() - 0.5, Stroke::new(1.0, t::PANEL_HEADER_LINE));
     for (i, (tool, title)) in TOOL_STRIP.iter().enumerate() {
         let rect =
             Rect::from_min_size(strip.min + Vec2::new(i as f32 * (each + gap), 0.0), Vec2::new(each, strip.height()));
@@ -319,11 +324,11 @@ fn panel(
     let width = ui.available_width().max(24.0);
     let title_text = tr(title);
     let galley = widgets::galley(ui, title_text.clone(), t::bold(t::FONT_SIZE), t::PANEL_HEADER_TEXT);
-    let height = if compact_h { 25.0 } else { 31.0 };
+    let height = if compact_h { 23.0 } else { 25.0 };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     let header_label = title_text.clone();
     response.widget_info(move || WidgetInfo::selected(Role::Button, true, expanded, header_label.clone()));
-    let (sw_w, sw_h) = if compact_h { (24.0, 14.0) } else { (28.0, 16.0) };
+    let (sw_w, sw_h) = if compact_h { (24.0, 14.0) } else { (26.0, 15.0) };
     let switch_rect =
         Rect::from_min_size(Pos2::new(rect.right() - 8.0 - sw_w, rect.center().y - sw_h * 0.5), Vec2::new(sw_w, sw_h));
     let switch_response = switch.then(|| {
@@ -347,14 +352,14 @@ fn panel(
     }
     let text_color = if on { t::PANEL_HEADER_TEXT } else { t::PANEL_OFF_TEXT };
     let arrow_color = if on { t::MUTED } else { t::PANEL_OFF_TEXT };
-    widgets::arrow(ui, Pos2::new(rect.left() + 10.0, rect.center().y), expanded, arrow_color);
+    widgets::arrow(ui, Pos2::new(rect.left() + 14.5, rect.center().y), expanded, arrow_color);
     let text_galley = widgets::galley(ui, title_text.clone(), t::bold(t::FONT_SIZE), text_color);
     ui.painter().galley(
-        Pos2::new(rect.left() + 24.0, rect.center().y - text_galley.size().y / 2.0),
+        Pos2::new(rect.left() + 25.0, rect.center().y - text_galley.size().y / 2.0),
         text_galley,
         text_color,
     );
-    let summary_left = rect.left() + 32.0 + galley.size().x;
+    let summary_left = rect.left() + 33.0 + galley.size().x;
     let summary_right = switch_rect.left() - 8.0;
     let room = summary_right - summary_left;
     if !on || (!expanded && edited) {
@@ -400,14 +405,14 @@ fn panel(
         Frame::new()
             .fill(t::PANEL_BODY)
             .inner_margin(Margin {
-                left: 8,
+                left: 12,
                 right: 8,
                 top: if compact_h { 2 } else { 4 },
-                bottom: if compact_h { 3 } else { 7 },
+                bottom: if compact_h { 3 } else { 5 },
             })
             .show(ui, |ui| {
-                ui.set_width((width - 16.0).max(20.0));
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, if compact_h { 0.0 } else { 1.0 });
+                ui.set_width((width - 20.0).max(20.0));
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
                 let mut body = |ui: &mut Ui| match panels.iter_mut().find(|p| p.key() == key) {
                     Some(panel) => panel.ui(ui, cx),
                     None => cx.sliders(ui, crate::adjustments::Place::Panel(key)),

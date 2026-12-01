@@ -41,11 +41,13 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     let labels = [tr("렌즈 자동 선택"), tr("카메라·렌즈 선택")];
     let ids = ["lens.auto", "lens.choose"];
     // `button_row`, with the tooltip of the first button.
-    let each = ((width - 4.0) / 2.0).floor();
+    let gap = 6.0;
+    let each = ((width - gap) / 2.0).floor().max(24.0);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (label, id) in labels.iter().zip(ids) {
-            let response = Button::new(label).width(each).show(ui);
+        ui.spacing_mut().item_spacing.x = gap;
+        for (i, (label, id)) in labels.iter().zip(ids).enumerate() {
+            let w = if i == 1 { (width - each - gap).max(each) } else { each };
+            let response = Button::new(label).width(w).show(ui);
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
             let response = if id == "lens.auto" {
                 response.on_hover_text(tr("촬영 정보의 카메라·렌즈·초점 거리로 프로파일을 선택합니다."))
@@ -57,6 +59,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
             }
         }
     });
+    ui.add_space(4.0);
     for (key, text) in SWITCHES {
         switch(ui, cx, key, text);
     }
@@ -67,6 +70,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     cx.set_foldout("lens_manual", open);
     if open {
         cx.sliders(ui, Place::LensManual);
+        ui.add_space(4.0);
         for (text, id) in [("현재 렌즈 프로파일 저장", "lens.save"), ("렌즈 프로파일 불러오기", "lens.load")]
         {
             let label = tr(text);
@@ -75,6 +79,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
             if response.clicked() {
                 cx.run(id);
             }
+            ui.add_space(4.0);
         }
         let manual = lens_commands::manual_label(cx.settings());
         widgets::muted(ui, &manual);

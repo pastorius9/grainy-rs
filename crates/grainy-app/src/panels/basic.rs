@@ -50,29 +50,54 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     let compact_h = t::compact_height(ui.ctx());
     let width = ui.available_width();
     let gap = 6.0;
+    let quick_gap = 5.0;
+    let quick_font = 12.0;
     let negative = cx.settings().bool("negative");
     let auto_color_amount = crate::commands::auto::active_auto_color_amount(cx);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = gap;
+        ui.spacing_mut().item_spacing.x = quick_gap;
         let mut mono = cx.settings().bool("monochrome");
-        if widgets::checkbox(ui, &mut mono, &tr("흑백")).changed() {
+        if widgets::checkbox_sized(ui, &mut mono, &tr("흑백"), quick_font).changed() {
             cx.doc.edit_mut().set("monochrome", mono);
             cx.doc.edit_mut().commit("보정 변경");
         }
-        let cell = ((ui.available_width() - 2.0 * gap) / 3.0).floor().max(24.0);
+        let neg_label = crate::text::tr("네거티브");
+        let tone_label = tr("자동 톤");
+        let color_label = tr("자동 색");
+        let rest = (ui.available_width() - 2.0 * quick_gap).max(72.0);
+        let nat = [
+            widgets::galley(ui, &neg_label, t::bold(quick_font), t::TEXT).size().x,
+            widgets::galley(ui, &tone_label, t::bold(quick_font), t::TEXT).size().x,
+            widgets::galley(ui, &color_label, t::bold(quick_font), t::TEXT).size().x,
+        ];
+        let nat_sum: f32 = nat.iter().sum();
+        let widths = if nat_sum > 0.0 && rest >= nat_sum + 18.0 {
+            let extra = (rest - nat_sum) / 3.0;
+            let w0 = (nat[0] + extra).floor();
+            let w1 = (nat[1] + extra).floor();
+            let w2 = (rest - w0 - w1).max(24.0);
+            [w0, w1, w2]
+        } else {
+            let scale = if nat_sum > 0.0 { rest / nat_sum } else { 1.0 / 3.0 };
+            let w0 = (nat[0] * scale).floor().max(24.0);
+            let w1 = (nat[1] * scale).floor().max(24.0);
+            let w2 = (rest - w0 - w1).max(24.0);
+            [w0, w1, w2]
+        };
         let tip = tr("스캔한 네거티브 필름을 사진으로 바꿉니다. 필름 베이스 색(컬러 네거티브의 주황색)을 빼고 채널별로 뒤집습니다. 다른 보정은 반전한 사진에 그대로 적용됩니다.");
-        if Button::new(&crate::text::tr("네거티브")).checked(negative).width(cell).show(ui).on_hover_text(tip).clicked() {
+        if Button::new(&neg_label).checked(negative).font_size(quick_font).width(widths[0]).show(ui).on_hover_text(tip).clicked() {
             cx.run("develop.negative");
         }
         let tone_tip = tr("현재 크롭 영역의 밝기 하위·상위 0.1%를 기준으로 분석합니다. 검정·흰색 양끝에 3% 여유를 두고 약 8–247/255로 보정합니다.");
-        if Button::new(&tr("자동 톤")).width(cell).show(ui).on_hover_text(format!("{tone_tip} ({})", controls::hint("Ctrl+U"))).clicked() {
+        if Button::new(&tone_label).font_size(quick_font).width(widths[1]).show(ui).on_hover_text(format!("{tone_tip} ({})", controls::hint("Ctrl+U"))).clicked() {
             cx.run("develop.auto_tone");
         }
         let color_tip = tr("어두운 곳·중간·밝은 곳의 무채색 영역을 각각 찾아 색 틀어짐(녹색 끼 등)을 채널 커브로 바로잡습니다. 밝기는 그대로 둡니다. 강한 색 조명만 있는 영역은 건드리지 않습니다.");
         let strength_hint = crate::text::tr("자동 색 세기 슬라이더로 적용 정도(0–100%)를 실시간으로 조절할 수 있습니다.");
-        if Button::new(&tr("자동 색"))
+        if Button::new(&color_label)
             .checked(auto_color_amount.is_some())
-            .width(cell)
+            .font_size(quick_font)
+            .width(widths[2])
             .show(ui)
             .on_hover_text(format!("{color_tip} {strength_hint} ({})", controls::hint("Ctrl+Shift+U")))
             .clicked()
@@ -114,15 +139,16 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         "사진에서 중성 회색이나 흰색을 클릭하거나, 드래그해 사각형 영역의 평균으로 맞춥니다. ({0})",
         controls::hint("W")
     );
-    ui.add_space(if compact_h { 3.0 } else { 7.0 });
+    ui.add_space(if compact_h { 3.0 } else { 5.0 });
     ui.horizontal(|ui| {
-        ui.set_min_height(if compact_h { 22.0 } else { 25.0 });
+        ui.set_min_height(if compact_h { 21.0 } else { 23.0 });
         widgets::section(ui, &tr("화이트 밸런스"));
         ui.with_layout(eframe::egui::Layout::right_to_left(eframe::egui::Align::Center), |ui| {
-            let btn_h = if compact_h { 22.0 } else { 24.0 };
+            let btn_h = if compact_h { 21.0 } else { 22.0 };
             if Button::new(&crate::text::tr("스포이드"))
                 .kind(widgets::Kind::Normal)
                 .checked(tools::eyedropper::wb_checked(cx))
+                .font_size(12.0)
                 .height(btn_h)
                 .show(ui)
                 .on_hover_text(wb_tip)
@@ -132,7 +158,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
             }
         });
     });
-    ui.add_space(if compact_h { 1.0 } else { 3.0 });
+    ui.add_space(if compact_h { 1.0 } else { 2.0 });
     cx.sliders(ui, Place::WhiteBalance);
     if cx.raw_view() {
         super::calibration::raw_white_balance(ui, cx);
@@ -163,10 +189,10 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     let current = cx.settings().str("tone_mapping").to_owned();
     let index = modes.iter().position(|(v, _)| *v == current).unwrap_or(0);
     let names: Vec<String> = modes.iter().map(|(_, n)| tr(n)).collect();
-    ui.add_space(if compact_h { 4.0 } else { 8.0 });
+    ui.add_space(if compact_h { 3.0 } else { 5.0 });
     let chosen = ui
         .horizontal(|ui| {
-            ui.set_min_height(if compact_h { 22.0 } else { 25.0 });
+            ui.set_min_height(if compact_h { 21.0 } else { 23.0 });
             let title = tr("톤");
             let title_w = widgets::galley(ui, &title, t::bold(12.0), t::MUTED).size().x;
             widgets::section(ui, &title);
@@ -179,7 +205,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
             .inner
         })
         .inner;
-    ui.add_space(if compact_h { 2.0 } else { 4.0 });
+    ui.add_space(if compact_h { 1.0 } else { 2.0 });
     if let Some(chosen) = chosen {
         if modes[chosen].0 != current {
             cx.set_and_commit("tone_mapping", modes[chosen].0, "톤 매핑");

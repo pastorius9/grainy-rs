@@ -34,10 +34,11 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     };
     let mut chosen: Option<String> = None;
     ui.scope(|ui| {
-        ui.spacing_mut().button_padding = Vec2::new(7.0, 7.0);
-        ui.spacing_mut().interact_size.y = 30.0;
-        let response = egui::ComboBox::from_id_salt("film_look")
-            .width(width - 2.0)
+        let compact_h = crate::theme::compact_height(ui.ctx());
+        ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+        ui.spacing_mut().interact_size.y = if compact_h { 23.0 } else { 26.0 };
+        let response = widgets::combo_box("film_look")
+            .width(width.max(24.0))
             .height(28.0 * 22.0)
             .selected_text(shown.clone())
             .show_ui(ui, |ui| {
