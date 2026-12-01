@@ -360,9 +360,34 @@ impl Dialog for FilterDialog {
             let dialog_w = (label_w + 290.0).max(480.0);
             ui.set_width(dialog_w);
             title(ui, &self.title);
-            egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
-                for (index, (key, label)) in FIELDS.iter().enumerate() {
+            egui::ScrollArea::vertical()
+                .max_height(room)
+                .min_scrolled_height(room.min(636.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
+                    for (index, (key, label)) in FIELDS.iter().enumerate() {
+                        let row_w = ui.available_width();
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(row_w, t::CONTROL_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
+                                let (rect, _) = ui
+                                    .allocate_exact_size(egui::vec2(label_w, t::CONTROL_HEIGHT), egui::Sense::hover());
+                                let text = tr(label);
+                                widgets::paint_left(ui, rect, &text, t::font(t::FONT_SIZE), t::SECTION);
+                                let field =
+                                    widgets::line_edit(ui, &format!("filter_{key}"), &mut self.form.fields[index], "");
+                                if !self.focused && index == 0 {
+                                    field.request_focus();
+                                    self.focused = true;
+                                }
+                            },
+                        );
+                    }
+                    widgets::checkbox(ui, &mut self.form.missing, &tr("누락 원본만"));
+                    widgets::checkbox(ui, &mut self.form.virtual_only, &tr("가상 사본만"));
                     let row_w = ui.available_width();
                     ui.allocate_ui_with_layout(
                         egui::vec2(row_w, t::CONTROL_HEIGHT),
@@ -371,58 +396,40 @@ impl Dialog for FilterDialog {
                             ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
                             let (rect, _) =
                                 ui.allocate_exact_size(egui::vec2(label_w, t::CONTROL_HEIGHT), egui::Sense::hover());
-                            let text = tr(label);
-                            widgets::paint_left(ui, rect, &text, t::font(t::FONT_SIZE), t::SECTION);
-                            let field =
-                                widgets::line_edit(ui, &format!("filter_{key}"), &mut self.form.fields[index], "");
-                            if !self.focused && index == 0 {
-                                field.request_focus();
-                                self.focused = true;
+                            widgets::paint_left(ui, rect, &tr("방향"), t::font(t::FONT_SIZE), t::SECTION);
+                            let names: Vec<String> = ORIENTATIONS.iter().map(|(label, _)| tr(label)).collect();
+                            let current =
+                                ORIENTATIONS.iter().position(|(_, value)| *value == self.form.orientation).unwrap_or(0);
+                            let combo_w = ui.available_width().max(150.0);
+                            if let Some(i) = crate::panels::controls::choice(
+                                ui,
+                                "filter_orientation",
+                                &tr("방향"),
+                                &names,
+                                current,
+                                combo_w,
+                            ) {
+                                self.form.orientation = ORIENTATIONS[i].1.to_owned();
                             }
                         },
                     );
-                }
-                widgets::checkbox(ui, &mut self.form.missing, &tr("누락 원본만"));
-                widgets::checkbox(ui, &mut self.form.virtual_only, &tr("가상 사본만"));
-                let row_w = ui.available_width();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(row_w, t::CONTROL_HEIGHT),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(label_w, t::CONTROL_HEIGHT), egui::Sense::hover());
-                        widgets::paint_left(ui, rect, &tr("방향"), t::font(t::FONT_SIZE), t::SECTION);
-                        let names: Vec<String> = ORIENTATIONS.iter().map(|(label, _)| tr(label)).collect();
-                        let current =
-                            ORIENTATIONS.iter().position(|(_, value)| *value == self.form.orientation).unwrap_or(0);
-                        if let Some(i) = crate::panels::controls::choice(
+                    if let Some(text) = &self.details {
+                        widgets::checkbox(
                             ui,
-                            "filter_orientation",
-                            &tr("방향"),
-                            &names,
-                            current,
-                            150.0,
-                        ) {
-                            self.form.orientation = ORIENTATIONS[i].1.to_owned();
-                        }
-                    },
-                );
-                if let Some(text) = &self.details {
-                    widgets::checkbox(
-                        ui,
-                        &mut self.form.keep_complex,
-                        &tr("기존 복합 조건 유지 · 위 조건을 추가로 적용"),
-                    );
-                    ui.label(
-                        egui::RichText::new(tr("기존 복합 검색 조건")).font(t::font(t::FONT_SIZE)).color(t::MUTED),
-                    );
-                    let mut view: &str = text;
-                    egui::ScrollArea::vertical().max_height(110.0).id_salt("filter_details").show(ui, |ui| {
-                        ui.add(egui::TextEdit::multiline(&mut view).desired_width(f32::INFINITY).text_color(t::TEXT));
-                    });
-                }
-            });
+                            &mut self.form.keep_complex,
+                            &tr("기존 복합 조건 유지 · 위 조건을 추가로 적용"),
+                        );
+                        ui.label(
+                            egui::RichText::new(tr("기존 복합 검색 조건")).font(t::font(t::FONT_SIZE)).color(t::MUTED),
+                        );
+                        let mut view: &str = text;
+                        egui::ScrollArea::vertical().max_height(110.0).id_salt("filter_details").show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut view).desired_width(f32::INFINITY).text_color(t::TEXT),
+                            );
+                        });
+                    }
+                });
             ui.add_space(10.0);
             answer = buttons(ui);
         });

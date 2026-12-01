@@ -24,7 +24,7 @@ use crate::theme as t;
 use crate::widgets::{self, Button, Kind};
 
 const LABEL_WIDTH: f32 = 136.0;
-const FIELD_WIDTH: f32 = 414.0;
+const FIELD_WIDTH: f32 = 422.0;
 
 /// Sample photo metadata used to render a live filename example inside the export dialog.
 #[derive(Debug, Clone)]
@@ -398,7 +398,7 @@ impl Dialog for ExportDialog {
 
         let max_body = (ctx.content_rect().height() - 150.0).clamp(320.0, 820.0);
         let response = egui::Modal::new(egui::Id::unique("export_dialog")).frame(frame).show(ctx, |ui| {
-            ui.set_width(576.0);
+            ui.set_width(571.0);
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 7.0);
 
             // Header
@@ -721,19 +721,21 @@ impl Dialog for ExportDialog {
                 ui.label(egui::RichText::new(message).color(t::BRAND));
             }
             ui.add_space(4.0);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                if widgets::button(ui, &tr("취소")).clicked() {
-                    action = Some(false);
-                }
-                ui.add_space(6.0);
-                let save_label = if self.multi_preset_mode {
-                    tr_with("프리셋 {0}개로 저장", &[&self.selected_presets.len().to_string()])
-                } else {
-                    tr("저장")
-                };
-                if Button::new(&save_label).kind(Kind::Primary).show(ui).clicked() {
-                    action = Some(true);
-                }
+            ui.allocate_ui(Vec2::new(564.0, t::CONTROL_HEIGHT), |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if widgets::button(ui, &tr("취소")).clicked() {
+                        action = Some(false);
+                    }
+                    ui.add_space(6.0);
+                    let save_label = if self.multi_preset_mode {
+                        tr_with("프리셋 {0}개로 저장", &[&self.selected_presets.len().to_string()])
+                    } else {
+                        tr("저장")
+                    };
+                    if Button::new(&save_label).kind(Kind::Primary).show(ui).clicked() {
+                        action = Some(true);
+                    }
+                });
             });
             if crate::hdr::enabled() {
                 widgets::muted(
