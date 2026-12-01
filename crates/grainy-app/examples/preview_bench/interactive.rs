@@ -810,6 +810,135 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
         return;
     }
     wait_at_fit(&mut app, &mut frame, dwell, &repaints);
+    if matches!(case, "view-zoom-pan" | "view-zoom-slider" | "view-zoom-fit-zoom") {
+        let key_z = |pressed| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: Some(egui::Key::Z),
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        if case == "view-zoom-fit-zoom" {
+            let seq_start = Instant::now();
+            let pre_z1_id = app.frame().map_or(0, |f| f.id);
+            frame(&mut app, vec![key_z(true)]);
+            // Switch back to Fit on the very next frame while decode/check is in flight.
+            app.run("view.fit");
+            frame(&mut app, vec![key_z(false)]);
+            let mut fit_seen_between = false;
+            for _ in 0..5 {
+                frame(&mut app, vec![]);
+                if app.frame().is_some_and(|f| f.resolution == Resolution::Fit && f.id > pre_z1_id) {
+                    fit_seen_between = true;
+                }
+            }
+            let span_ms = elapsed(seq_start);
+            let pre_z2_id = app.frame().map_or(0, |f| f.id);
+            let last_z_start = Instant::now();
+            frame(&mut app, vec![key_z(true)]);
+            let mut released = false;
+            loop {
+                if let Some(f) = app.frame().filter(|f| f.resolution == Resolution::Full && f.id > pre_z2_id) {
+                    let ready_ms = elapsed(last_z_start);
+                    assert_eq!(f.scale, 1.0, "expected original photo pixels");
+                    println!(
+                        "# z-fit-z span={span_ms:.2} ms fit_between={fit_seen_between} accepted {}x{}, gpu={} tile={:?}, worker={:.2} ms",
+                        f.preview.width,
+                        f.preview.height,
+                        f.gpu.is_some(),
+                        f.tile_uv,
+                        f.millis
+                    );
+                    report("last z to sharp", vec![ready_ms]);
+                    return;
+                }
+                assert!(elapsed(last_z_start) < 180_000., "view-zoom-fit-zoom timeout");
+                let ev = if !released {
+                    released = true;
+                    vec![key_z(false)]
+                } else {
+                    vec![]
+                };
+                frame(&mut app, ev);
+            }
+        }
+        let (drag_start_pos, drag_end_pos) = if case == "view-zoom-pan" {
+            let rect = app.photo_rect().expect("visible photo");
+            let dx = rect.width() * 0.12;
+            let dy = (rect.height() * 0.08).min(60.0);
+            (egui::pos2(rect.right() - dx, rect.center().y - dy), egui::pos2(rect.left() + dx, rect.center().y + dy))
+        } else {
+            let slider = egui::Id::unique(("adjustment", "exposure")).with("slider");
+            let track = ctx.read_response(slider).expect("visible exposure slider").rect.shrink2(egui::vec2(4., 0.));
+            (track.left_center().lerp(track.right_center(), 0.35), track.left_center().lerp(track.right_center(), 0.80))
+        };
+        const STEPS: usize = 30;
+        let z_start = Instant::now();
+        let mut first_sharp_ms: Option<f64> = None;
+        let mut record_first = |app: &GrainyApp| {
+            if first_sharp_ms.is_none() && app.frame().is_some_and(|f| f.resolution == Resolution::Full) {
+                first_sharp_ms = Some(elapsed(z_start));
+            }
+        };
+        // Frame 0: press Z.
+        frame(&mut app, vec![key_z(true)]);
+        record_first(&app);
+        // Frame 1 (next frame): begin pointer drag immediately.
+        frame(&mut app, vec![key_z(false), egui::Event::PointerMoved(drag_start_pos), button(drag_start_pos, true)]);
+        record_first(&app);
+        for step in 1..=STEPS {
+            let pos = drag_start_pos.lerp(drag_end_pos, step as f32 / STEPS as f32);
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            record_first(&app);
+        }
+        let drag_end = Instant::now();
+        frame(&mut app, vec![button(drag_end_pos, false)]);
+        record_first(&app);
+        let mut last_full_id = app.frame().filter(|f| f.resolution == Resolution::Full).map(|f| f.id);
+        let mut final_sharp_ms = last_full_id.map(|_| elapsed(drag_end));
+        let mut quiet = 0;
+        while quiet < 3 {
+            frame(&mut app, vec![]);
+            record_first(&app);
+            if let Some(f) = app.frame().filter(|f| f.resolution == Resolution::Full) {
+                if Some(f.id) != last_full_id {
+                    last_full_id = Some(f.id);
+                    final_sharp_ms = Some(elapsed(drag_end));
+                    quiet = 0;
+                } else if app.idle() {
+                    quiet += 1;
+                }
+            }
+            assert!(elapsed(z_start) < 180_000., "{case} timeout");
+        }
+        let final_frame = app.frame().expect("settled sharp frame");
+        assert_eq!(final_frame.resolution, Resolution::Full);
+        assert_eq!(final_frame.scale, 1.0, "expected original photo pixels");
+        if case == "view-zoom-slider" {
+            assert!(
+                (app.settings().f64("exposure") - settings.f64("exposure")).abs() > 0.05,
+                "slider drag must change exposure"
+            );
+        }
+        println!(
+            "# {case} accepted {}x{}, gpu={} tile={:?}, exposure={:.2}, worker={:.2} ms",
+            final_frame.preview.width,
+            final_frame.preview.height,
+            final_frame.gpu.is_some(),
+            final_frame.tile_uv,
+            app.settings().f64("exposure"),
+            final_frame.millis
+        );
+        report("z to first sharp", vec![first_sharp_ms.expect("first sharp frame")]);
+        report("drag end to final sharp", vec![final_sharp_ms.expect("final sharp frame")]);
+        return;
+    }
     // The driver can deliver input on an observed worker event without changing its scheduler.
     let on_signal = std::env::var_os("GRAINY_BENCH_INPUT_SIGNAL").is_some();
     if on_signal {
@@ -888,7 +1017,7 @@ fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::Rende
     }
     let mut first_picture = None;
     let mut visit = 0;
-    let last_visit = if change.is_some() || on_signal {
+    let last_visit = if change.is_some() || on_signal || std::env::var_os("GRAINY_BENCH_SINGLE_VISIT").is_some() {
         0
     } else if indices.len() == 2 {
         3
