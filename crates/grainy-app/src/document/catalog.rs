@@ -680,23 +680,24 @@ impl CatalogDocument {
     }
 
     /// Port of `manager.edit_photo` for a photo that is not open: one stored step with its own undo stack.
-    fn edit_photo(&mut self, id: u64, settings: &Settings, label: &str) -> Result<(), String> {
+    fn edit_photo(&mut self, id: u64, settings: &Settings, label: &str) -> Result<bool, String> {
         if self.read_only {
             let mut edit = match self.memory.remove(&id) {
                 Some(edit) => edit,
                 None => self.load(id)?,
             };
+            let changed = !crate::state::settings_eq(edit.settings(), settings);
             edit.replace(settings.clone(), label);
             edit.take_journal();
             self.memory.insert(id, edit);
             self.bump(id);
-            return Ok(());
+            return Ok(changed);
         }
         let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
         let previous = row["settings"].clone();
         let new = stored(settings);
         if grainy_catalog::json::equivalent(&previous, &new) {
-            return Ok(());
+            return Ok(false);
         }
         let mut state = self.catalog.preference(&format!("undo:{id}"), json!({"undo": [], "redo": []})).map_err(err)?;
         let mut undo = state.get("undo").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -711,7 +712,7 @@ impl CatalogDocument {
             })
             .map_err(err)?;
         self.bump(id);
-        Ok(())
+        Ok(true)
     }
 
     fn selected_ids(&self) -> Vec<u64> {
@@ -991,24 +992,26 @@ impl Document for CatalogDocument {
         }
     }
 
-    fn edit_photos(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<usize, String> {
+    fn edit_photos_changed(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String> {
         if ids.len() != settings.len() {
             return Err("일괄 보정 대상이 올바르지 않습니다.".into());
         }
         let current = self.open.as_ref().map(|o| o.id);
-        let mut count = 0;
+        let mut changed = Vec::new();
         for (&id, value) in ids.iter().zip(settings) {
             let value = crate::commands::sync::fitted(value, &Document::photo_info(self, id))?;
             if Some(id) == current {
                 // The window's own state: one undo step, stored by the flush.
+                if !crate::state::settings_eq(self.edit.settings(), &value) {
+                    changed.push(id);
+                }
                 self.edit.replace(value, label);
                 Document::flush(self)?;
-            } else {
-                self.edit_photo(id, &value, label)?;
+            } else if self.edit_photo(id, &value, label)? {
+                changed.push(id);
             }
-            count += 1;
         }
-        Ok(count)
+        Ok(changed)
     }
 
     fn edit_photos_batch(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String> {

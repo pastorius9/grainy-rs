@@ -382,7 +382,12 @@ pub trait Document {
     /// `rawcolor.retarget`) becomes photo `ids[i]`'s edits as one history row `label` and one undo step of its own
     /// (`undo:{id}`); the open photo goes through its edit state. Photos whose settings do not change write
     /// nothing. Returns how many photos it went through.
-    fn edit_photos(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<usize, String>;
+    fn edit_photos(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<usize, String> {
+        self.edit_photos_changed(ids, settings, label).map(|_| ids.len())
+    }
+
+    /// Same write, returning only the IDs whose fitted settings actually changed.
+    fn edit_photos_changed(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String>;
 
     /// Port of `command_batch.apply(..., remember=False, switch=False)` as `WorkflowTools.apply_edits(...,
     /// retarget=True)` calls it: the values fitted with `rawcolor.retarget`, all written in one transaction (a

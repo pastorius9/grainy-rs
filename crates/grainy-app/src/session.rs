@@ -419,16 +419,21 @@ impl Document for Session {
         Ok(self.settings_of(index).clone())
     }
 
-    fn edit_photos(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<usize, String> {
+    fn edit_photos_changed(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String> {
         if ids.len() != settings.len() {
             return Err("일괄 보정 대상이 올바르지 않습니다.".into());
         }
+        let mut changed = Vec::new();
         for (&id, value) in ids.iter().zip(settings) {
             let index = self.index_of(id).ok_or("photo not found")?;
             let value = crate::commands::sync::fitted(value, &Document::photo_info(self, id))?;
-            self.edit_of_mut(index).replace(value, label);
+            let edit = self.edit_of_mut(index);
+            if !crate::state::settings_eq(edit.settings(), &value) {
+                changed.push(id);
+            }
+            edit.replace(value, label);
         }
-        Ok(ids.len())
+        Ok(changed)
     }
 
     fn edit_photos_batch(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String> {
