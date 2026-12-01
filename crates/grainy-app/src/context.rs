@@ -1136,9 +1136,17 @@ impl AppContext {
                 && self.egui.input(|i| i.viewport().minimized != Some(true)))
             .then_some(crate::render::ActualHint { fit_id: frame.id, window: self.actual_window, roi, viewport })
         });
+        // Periodic folder-tree and watch-folder polls do not use the GPU; if a scan finds
+        // new files it starts an "import" job, which immediately retires the tile above.
+        let quiet_jobs = !self.jobs.running_other_than(&[
+            "folders",
+            crate::folder_watch::SCAN_KIND,
+            "offline-index",
+            "folder_access",
+        ]);
         let allow_start = hint.is_some()
             && self.renderer.idle()
-            && self.jobs.jobs_idle()
+            && quiet_jobs
             && !self.doc.listing_pending()
             && self.egui.input(|i| i.focused && !i.pointer.any_down());
         self.renderer.hint_actual(hint, allow_start);
