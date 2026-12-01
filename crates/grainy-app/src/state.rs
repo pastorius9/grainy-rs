@@ -468,6 +468,11 @@ impl EditState {
                     let value = self.settings.value(key);
                     let differs = if key == "ai_denoise" {
                         !same_number(self.settings.f64(key), base.f64(key))
+                    } else if matches!(key.as_str(), "tone_version" | "detail_version") {
+                        // Versions 1..=3 are internal classic-PV3 compatibility tiers inferred for
+                        // older saved settings; only switching between PV3 (< 4) and PV4 (>= 4) is
+                        // a visible Process Version change.
+                        (self.settings.i64(key) >= 4) != (base.i64(key) >= 4)
                     } else {
                         !display_eq(value, base.value(key))
                     };
@@ -517,6 +522,36 @@ mod origin_tests {
         assert_eq!(edit.changed().len(), 1);
         edit.set("dcp_amount", 99);
         assert_eq!(edit.changed().len(), 2);
+    }
+
+    #[test]
+    fn legacy_process_versions_missing_from_older_settings_do_not_light_up() {
+        // Older saved settings lacking `tone_version` / `detail_version` normalize to tier 1/2.
+        let legacy: Map<String, Value> = serde_json::from_value(
+            serde_json::json!({"exposure": 1.5, "blacks": -30, "sharpen": 60, "noise_color": 25}),
+        )
+        .unwrap();
+        let loaded = normalized(&legacy);
+        assert_eq!(loaded.i64("tone_version"), 1);
+        assert_eq!(loaded.i64("detail_version"), 1);
+        let mut origin = grainy_core::defaults();
+        origin.set("exposure", 1.5);
+        origin.set("blacks", -30);
+        origin.set("sharpen", 60);
+        origin.set("noise_color", 25);
+        assert_eq!(origin.i64("tone_version"), 3);
+        assert_eq!(origin.i64("detail_version"), 3);
+
+        let mut edit = EditState::new(loaded);
+        edit.set_origin(origin);
+        assert!(edit.changed().is_empty(), "legacy PV1/2 tiers must not light up: {:?}", edit.changed());
+
+        // Switching explicitly to PV4 lights up Process Version and clears on reset.
+        edit.set("tone_version", 4);
+        edit.set("detail_version", 4);
+        assert!(edit.changed().contains_key("tone_version"));
+        edit.reset();
+        assert!(edit.changed().is_empty());
     }
 
     #[test]

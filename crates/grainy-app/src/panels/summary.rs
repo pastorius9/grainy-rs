@@ -82,6 +82,9 @@ pub(super) fn for_photo(cx: &mut AppContext) -> Arc<Panels> {
                 }
                 continue;
             }
+            if key == "detail_version" && edit.changed_values().contains_key("tone_version") {
+                continue;
+            }
             let Some(panel) = super::table::develop_owner(key) else { continue };
             let list = panels.entry(panel).or_default();
             describe(list, key, value, edit);
