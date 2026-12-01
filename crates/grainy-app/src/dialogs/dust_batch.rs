@@ -1699,10 +1699,11 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
     };
     let mut chosen = None;
     ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
         plain(ui, &tr("저장한 작업"));
         ui.add_enabled_ui(selector_enabled, |ui| {
             let shown = works.get(work).map(|w| w.0.clone()).unwrap_or_default();
-            egui::ComboBox::from_id_salt("dust_works").width(420.0).selected_text(shown).show_ui(ui, |ui| {
+            widgets::combo_box("dust_works").width(420.0).selected_text(shown).show_ui(ui, |ui| {
                 for (i, (text, _, tip)) in works.iter().enumerate() {
                     let response = ui.selectable_label(i == work, text);
                     let response = if tip.is_empty() { response } else { response.on_hover_text(tip) };
@@ -1731,10 +1732,11 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
     let scopes = [("선택한 사진", "selection"), ("현재 폴더 전체", "folder")];
     let mut new_scope = scope.clone();
     ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
         plain(ui, &tr("대상"));
         ui.add_enabled_ui(scope_enabled, |ui| {
             let shown = scopes.iter().find(|(_, k)| *k == scope).map_or(String::new(), |(l, _)| tr(l));
-            egui::ComboBox::from_id_salt("dust_scope").width(300.0).selected_text(shown).show_ui(ui, |ui| {
+            widgets::combo_box("dust_scope").width(300.0).selected_text(shown).show_ui(ui, |ui| {
                 for (label, key) in scopes {
                     ui.selectable_value(&mut new_scope, key.to_owned(), tr(label));
                 }
@@ -1756,6 +1758,7 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
         let (en_det, en_soft, en_red, en_sup, en_scr, en_width) =
             (e("detailed"), e("soft"), e("reduce_patterns"), e("suppress_grain"), e("scratches"), e("scratch_width"));
         ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
             plain(ui, &tr("민감도"));
             changed |= spin(ui, &mut b.sensitivity, 1..=100, "", en_sens);
             plain(ui, &tr("최소 점 크기"));
@@ -1767,7 +1770,7 @@ fn body(shared: &Shared, ui: &mut egui::Ui, cx: &mut AppContext) -> bool {
             ui.add_enabled_ui(en_pol, |ui| {
                 let shown =
                     dust::POLARITIES.iter().find(|(_, k)| *k == b.polarity).map_or(String::new(), |(l, _)| tr(l));
-                egui::ComboBox::from_id_salt("dust_batch_polarity").selected_text(shown).show_ui(ui, |ui| {
+                widgets::combo_box("dust_batch_polarity").selected_text(shown).show_ui(ui, |ui| {
                     for (label, key) in dust::POLARITIES {
                         ui.selectable_value(&mut b.polarity, key.to_owned(), tr(label));
                     }

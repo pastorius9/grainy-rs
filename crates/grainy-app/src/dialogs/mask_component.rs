@@ -352,9 +352,13 @@ pub fn open(cx: &mut AppContext) {
 
 /// The label column of a row.
 fn row_label(ui: &mut egui::Ui, text: &str) {
-    ui.allocate_ui_with_layout(egui::vec2(130.0, 26.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.label(egui::RichText::new(text).font(t::font(t::FONT_SIZE)).color(t::TEXT));
-    });
+    ui.allocate_ui_with_layout(
+        egui::vec2(130.0, t::CONTROL_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(egui::RichText::new(text).font(t::font(t::FONT_SIZE)).color(t::SECTION));
+        },
+    );
 }
 
 fn number_row(ui: &mut egui::Ui, field: &mut Field) {
@@ -362,7 +366,7 @@ fn number_row(ui: &mut egui::Ui, field: &mut Field) {
     let mut value = field.value;
     let speed = 10f64.powi(-(field.decimals as i32));
     let response = ui.add_sized(
-        egui::vec2(160.0, 24.0),
+        egui::vec2(160.0, t::CONTROL_HEIGHT),
         egui::DragValue::new(&mut value).range(field.low..=field.high).fixed_decimals(field.decimals).speed(speed),
     );
     if response.changed() {

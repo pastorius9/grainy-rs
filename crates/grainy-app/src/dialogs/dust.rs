@@ -1239,10 +1239,17 @@ fn spin(ui: &mut egui::Ui, value: &mut i32, range: std::ops::RangeInclusive<i32>
 
 fn form_row(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.add_sized([150.0, 22.0], egui::Label::new(egui::RichText::new(label).color(t::TEXT)));
-        changed = add(ui);
-    });
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, t::CONTROL_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(150.0, t::CONTROL_HEIGHT), egui::Sense::hover());
+            widgets::paint_left(ui, rect, label, t::font(t::FONT_SIZE), t::SECTION);
+            changed = add(ui);
+        },
+    );
     changed
 }
 
@@ -1262,8 +1269,9 @@ fn check(ui: &mut egui::Ui, value: &mut bool, text: &str, enabled: bool, tip: Op
 fn combo(ui: &mut egui::Ui, id: &str, value: &mut String, items: &[(&str, &str)], enabled: bool) -> bool {
     let before = value.clone();
     ui.add_enabled_ui(enabled, |ui| {
+        ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
         let shown = items.iter().find(|(_, k)| *k == value.as_str()).map_or(String::new(), |(l, _)| tr(l));
-        egui::ComboBox::from_id_salt(id).width(SPIN_WIDTH * 1.8).selected_text(shown).show_ui(ui, |ui| {
+        widgets::combo_box(id).width(SPIN_WIDTH * 1.8).selected_text(shown).show_ui(ui, |ui| {
             for (label, key) in items {
                 ui.selectable_value(value, (*key).to_owned(), tr(label));
             }

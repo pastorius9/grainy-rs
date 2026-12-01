@@ -83,10 +83,11 @@ fn review_screens() {
     let _lock = common::language_lock();
     let dir = PathBuf::from(std::env::var_os("GRAINY_REVIEW_OUTPUT").unwrap());
     std::fs::create_dir_all(&dir).unwrap();
-    for (lang, suffix, w, hgt) in [
-        (Language::Korean, "ko", 1600., 1000.),
-        (Language::English, "en", 1600., 1000.),
-        (Language::Korean, "ko-small", 1366., 768.),
+    for (lang, suffix, w, hgt, full_suite) in [
+        (Language::Korean, "ko", 1600., 1000., true),
+        (Language::Korean, "ko-1920", 1920., 1040., false),
+        (Language::English, "en", 1600., 1000., true),
+        (Language::Korean, "ko-small", 1366., 768., false),
     ] {
         grainy_i18n::set_language(lang);
         let mut h = build([w, hgt]);
@@ -95,7 +96,31 @@ fn review_screens() {
         common::snapshot::settle_frame(&mut h);
         let film = h.get_by_label(&grainy_i18n::tr("필름")).rect();
         let basic = h.get_by_label(&grainy_i18n::tr("기본")).rect();
-        println!("PANEL {suffix} height={}", film.top() - basic.top());
+        let footer = h.get_by_label(&grainy_i18n::tr("동기화")).rect();
+        let scroll_bottom = footer.top() - 8.0;
+        let closed_panels: Vec<_> = grainy_app::panels::PANELS
+            .iter()
+            .filter(|(k, _)| !matches!(*k, "crop" | "healing" | "masks" | "basic"))
+            .collect();
+        let mut visible_closed = 0usize;
+        let mut hidden_names = Vec::new();
+        for &(_, title) in &closed_panels {
+            let r = h.get_by_label(&grainy_i18n::tr(title)).rect();
+            if r.bottom() <= scroll_bottom + 1.0 {
+                visible_closed += 1;
+            } else {
+                hidden_names.push(title);
+            }
+        }
+        println!(
+            "PANEL {suffix} basicHeight={} closedHeaderHeight={} visibleClosed={}/{} hiddenClosed={} ({:?})",
+            film.top() - basic.top(),
+            film.height(),
+            visible_closed,
+            closed_panels.len(),
+            hidden_names.len(),
+            hidden_names,
+        );
         let id = |s| egui::Id::unique(("adjustment", s)).with("slider");
         let vid = |s| egui::Id::unique(("adjustment", s)).with("value");
         let first = h.ctx.read_response(id("temperature")).unwrap().rect;
@@ -113,7 +138,7 @@ fn review_screens() {
         );
         h.ctx.memory_mut(|m| m.request_focus(id("shadows")));
         shot(&mut h, &dir, &format!("develop-{suffix}"));
-        if w < 1500. {
+        if !full_suite {
             continue;
         }
         h.state_mut().doc.toggle_selected(1);

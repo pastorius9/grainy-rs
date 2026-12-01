@@ -210,19 +210,27 @@ const LABEL_WIDTH: f32 = 150.0;
 const FIELD_WIDTH: f32 = 380.0;
 
 fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL_WIDTH, 28.0), egui::Sense::hover());
-        widgets::paint_left(ui, rect, label, t::font(t::FONT_SIZE), t::TEXT);
-        add(ui);
-    });
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, t::CONTROL_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().interact_size.y = t::CONTROL_HEIGHT;
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(LABEL_WIDTH, t::CONTROL_HEIGHT), egui::Sense::hover());
+            widgets::paint_left(ui, rect, label, t::font(t::FONT_SIZE), t::SECTION);
+            add(ui);
+        },
+    );
 }
 
-fn folder_row(ui: &mut Ui, label: &str, text: &mut String, clicked: &mut bool) {
+fn folder_row(ui: &mut Ui, id: &str, label: &str, text: &mut String, clicked: &mut bool) {
     row(ui, label, |ui| {
         let label = label.to_owned();
-        ui.add_sized(Vec2::new(FIELD_WIDTH - 96.0, 26.0), egui::TextEdit::singleline(text))
+        let btn_label = tr("폴더 선택");
+        let btn_w = (widgets::galley(ui, &btn_label, t::font(t::FONT_SIZE), t::TEXT).size().x + 22.0).max(88.0);
+        widgets::line_edit_width(ui, id, text, "", (FIELD_WIDTH - btn_w - ui.spacing().item_spacing.x).max(120.0))
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &label));
-        if widgets::button(ui, &tr("폴더 선택")).clicked() {
+        if Button::new(&btn_label).width(btn_w).show(ui).clicked() {
             *clicked = true;
         }
     });
@@ -232,8 +240,8 @@ fn folder_row(ui: &mut Ui, label: &str, text: &mut String, clicked: &mut bool) {
 fn form_ui(ui: &mut Ui, form: &mut Form, presets: &[String]) -> (Option<bool>, Option<Field>) {
     let mut pick = None;
     let (mut source, mut destination, mut backup) = (false, false, false);
-    folder_row(ui, &tr("가져올 곳 (카드·폴더)"), &mut form.source, &mut source);
-    folder_row(ui, &tr("복사할 곳"), &mut form.destination, &mut destination);
+    folder_row(ui, "import_copy_source", &tr("가져올 곳 (카드·폴더)"), &mut form.source, &mut source);
+    folder_row(ui, "import_copy_destination", &tr("복사할 곳"), &mut form.destination, &mut destination);
     row(ui, &tr("정리"), |ui| {
         let names: Vec<String> = SUBFOLDERS.iter().map(|(_, label)| tr(label)).collect();
         let current = SUBFOLDERS.iter().position(|(k, _)| *k == form.subfolders).unwrap_or(0);
@@ -245,17 +253,14 @@ fn form_ui(ui: &mut Ui, form: &mut Form, presets: &[String]) -> (Option<bool>, O
     });
     row(ui, &tr("파일 이름"), |ui| {
         let label = tr("파일 이름");
-        ui.add_sized(Vec2::new(FIELD_WIDTH, 26.0), egui::TextEdit::singleline(&mut form.template))
+        widgets::line_edit_width(ui, "import_copy_template", &mut form.template, "", FIELD_WIDTH)
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &label));
     });
     widgets::muted(ui, &tr("{stem} 원래 이름 · {date} 촬영일 · {time} 촬영 시각 · {n:04d} 순번 · {camera} 카메라"));
     widgets::checkbox(ui, &mut form.use_backup, &tr("두 번째 사본(백업)도 만들기"));
-    folder_row(ui, &tr("백업 위치"), &mut form.backup, &mut backup);
+    folder_row(ui, "import_copy_backup", &tr("백업 위치"), &mut form.backup, &mut backup);
     row(ui, &tr("키워드"), |ui| {
-        ui.add_sized(
-            Vec2::new(FIELD_WIDTH, 26.0),
-            egui::TextEdit::singleline(&mut form.keywords).hint_text(tr("쉼표로 구분")),
-        );
+        widgets::line_edit_width(ui, "import_copy_keywords", &mut form.keywords, &tr("쉼표로 구분"), FIELD_WIDTH);
     });
     row(ui, &tr("현상 프리셋"), |ui| {
         let mut names = vec![tr("없음")];
