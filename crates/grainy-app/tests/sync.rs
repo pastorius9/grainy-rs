@@ -492,7 +492,7 @@ fn dialog_snapshot(language: Language, name: &str) {
     // A user can select either group independently, including when the source has nothing to copy.
     let phrases = match language {
         Language::Korean => ["체크한 항목만", "대상 사진에서도 지워집니다"],
-        Language::English => ["each checked item", "that item is cleared"],
+        Language::English => ["Copying a checked item", "that item is cleared"],
     };
     assert!(
         harness.output().shapes.iter().any(|shape| match &shape.shape {
@@ -1225,6 +1225,20 @@ fn auto_sync_never_erases_masks_or_healing_by_default_and_follows_choices() {
     assert_eq!(cx.doc.stored_settings_of(2).unwrap().value("masks"), &shared_mask);
     assert_eq!(cx.doc.stored_settings_of(1).unwrap().value("retouch"), &r1);
     assert_eq!(cx.doc.stored_settings_of(2).unwrap().value("retouch"), &r2);
+
+    // With both boxes checked, clearing masks copies only masks. The source's empty healing stays local.
+    cx.doc.edit_mut().set("retouch", json!([]));
+    cx.doc.edit_mut().commit("복구");
+    frame(&mut cx);
+    choose(&mut cx, &titles_with_choices(true, true));
+    cx.doc.edit_mut().set("masks", json!([]));
+    cx.doc.edit_mut().commit("마스크 삭제");
+    frame(&mut cx);
+    for (id, healing) in [(1, r1), (2, r2)] {
+        let target = cx.doc.stored_settings_of(id).unwrap();
+        assert_eq!(target.value("masks"), &json!([]));
+        assert_eq!(target.value("retouch"), &healing);
+    }
 }
 
 #[test]
