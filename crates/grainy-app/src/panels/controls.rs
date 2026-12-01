@@ -32,10 +32,17 @@ impl AppContext {
     /// One slider row on its settings key: live values while dragging, one undo step when released.
     pub fn slider(&mut self, ui: &mut Ui, spec: &Spec, enabled: bool) {
         let value = self.settings().f64(spec.key);
-        let pending = spec.key == "exposure" && self.edit_state().pending_exposure.is_some();
-        let enabled = enabled && !pending;
-        let origin = if pending { value.into() } else { self.edit_state().scalar_origin(spec) };
+        let unknown_exposure = spec.key == "exposure" && self.edit_state().pending_exposure.is_some();
+        let origin = if unknown_exposure { value.into() } else { self.edit_state().scalar_origin(spec) };
         let event = widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, enabled);
+        if unknown_exposure && event.reset {
+            let slider = crate::state::SliderReset::scalar(spec);
+            if let Err(message) = self.doc.reset_open_slider(slider, "보정 변경") {
+                self.set_status(message);
+            }
+            self.before = false;
+            return;
+        }
         self.apply_slider(spec, event);
     }
 

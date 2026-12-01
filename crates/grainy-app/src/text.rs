@@ -8,6 +8,14 @@ use grainy_i18n::Language;
 pub const ENGLISH: &[(&str, &str)] = &[
     ("패널 꺼짐", "Panel off"),
     ("패널 켜짐", "Panel on"),
+    (
+        "원본 파일이 없어 RAW 기본 보정으로 초기화할 수 없습니다.",
+        "Cannot reset to RAW defaults because the original file is missing.",
+    ),
+    (
+        "원본 파일을 읽을 수 없어 RAW 기본 보정으로 초기화할 수 없습니다.",
+        "Cannot reset to RAW defaults because the original file cannot be read.",
+    ),
     ("{0} 켜짐", "{0} on"),
     ("{0} 꺼짐", "{0} off"),
     ("+{0}", "+{0}"),

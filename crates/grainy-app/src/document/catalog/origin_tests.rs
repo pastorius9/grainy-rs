@@ -285,3 +285,264 @@ fn store_metadata_preserves_raw_default_applied_and_linear_raw() {
     assert_eq!(reloaded.origin().f64("exposure"), 0.75);
     assert!(reloaded.changed().is_empty());
 }
+
+fn wait_until_settled(doc: &mut CatalogDocument) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while doc.pending_origin() {
+        doc.flush().unwrap();
+        if !doc.pending_origin() {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "background DNG probe did not settle");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    doc.flush().unwrap();
+}
+
+#[test]
+fn pending_legacy_dng_hides_exposure_light_defers_reset_and_resolves_from_decoder() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("legacy.dng");
+    std::fs::copy(linear_fixture(), &path).unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -2.0);
+    edited.set("contrast", 15);
+    edited.set("blacks", -30);
+    edited.set("sharpen", 60);
+    edited.set("noise_color", 25);
+    let info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let id = catalog.add(path.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let slot = Arc::new(std::sync::OnceLock::new());
+    doc.edit_mut().pending_exposure = Some(origin::DngExposure::with_slot(path, slot, 0.75, 1.5));
+
+    // While linear_raw is unknown, only exposure's light is hidden; other diffs still light up.
+    let changed = doc.edit().changed();
+    assert!(!changed.contains_key("exposure"), "exposure light must stay off while pending");
+    assert!(changed.contains_key("contrast"), "non-exposure diffs still light up");
+
+    // Resetting while pending waits in the background instead of applying a wrong mosaic exposure.
+    doc.reset_open().unwrap();
+    assert!(doc.pending_origin());
+    assert_eq!(doc.edit().settings().f64("exposure"), -2.0);
+    assert_eq!(doc.edit().settings().i64("contrast"), 15);
+
+    // Background preview decode reports linear_raw = true; flush applies the deferred reset.
+    doc.set_linear_raw(id, true);
+    doc.flush().unwrap();
+    assert!(!doc.pending_origin());
+    assert_eq!(doc.edit().settings().f64("exposure"), 0.75);
+    assert_eq!(doc.edit().settings().i64("contrast"), 0);
+    assert!(doc.edit().changed().is_empty());
+}
+
+#[test]
+fn pending_legacy_dng_deferred_reset_is_cancelled_by_later_edit() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("legacy-cancel.dng");
+    std::fs::copy(linear_fixture(), &path).unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -2.0);
+    edited.set("blacks", -30);
+    edited.set("sharpen", 60);
+    edited.set("noise_color", 25);
+    let info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let id = catalog.add(path.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let slot = Arc::new(std::sync::OnceLock::new());
+    doc.edit_mut().pending_exposure = Some(origin::DngExposure::with_slot(path, slot, 0.75, 1.5));
+
+    doc.reset_open().unwrap();
+    assert!(doc.pending_origin());
+    // User edits the photo before the DNG header returns: the queued reset is cancelled,
+    // while the resolved origin still illuminates the exposure light accurately.
+    doc.edit_mut().set("contrast", 25);
+    doc.edit_mut().commit("Contrast");
+    doc.flush().unwrap();
+
+    doc.set_linear_raw(id, true);
+    doc.flush().unwrap();
+    assert!(!doc.pending_origin());
+    assert_eq!(doc.edit().settings().f64("exposure"), -2.0);
+    assert_eq!(doc.edit().settings().i64("contrast"), 25);
+    assert_eq!(doc.edit().origin().f64("exposure"), 0.75);
+    assert!(doc.edit().changed().contains_key("exposure"));
+    assert!(doc.edit().changed().contains_key("contrast"));
+}
+
+#[test]
+fn pending_legacy_dng_exposure_slider_reset_waits_and_auto_syncs_peers() {
+    use crate::{adjustments, context::AppContext, render::TestCard, state::SliderReset};
+    let temp = tempfile::tempdir().unwrap();
+    let dng = temp.path().join("legacy-slider.dng");
+    std::fs::copy(linear_fixture(), &dng).unwrap();
+    let nef = temp.path().join("peer.nef");
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+
+    let mut dng_edited = grainy_core::defaults();
+    dng_edited.set("exposure", -1.5);
+    dng_edited.set("contrast", 20);
+    dng_edited.set("blacks", -30);
+    dng_edited.set("sharpen", 60);
+    dng_edited.set("noise_color", 25);
+    let dng_info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let dng_id = catalog.add(dng.to_str().unwrap(), Some(&dng_edited), Some(&dng_info), false).unwrap() as u64;
+
+    let nef_info = json!({"format":"NEF","iso":400,"raw_default_applied":["RAW 기본 현상"]});
+    let (mut nef_edited, _) = grainy_raw::raw_defaults::resolve(&nef_info, &[], Some(&nef), None).unwrap();
+    nef_edited.set("exposure", 3.0);
+    nef_edited.set("contrast", 20);
+    let nef_id = catalog.add(nef.to_str().unwrap(), Some(&nef_edited), Some(&nef_info), false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let slot = Arc::new(std::sync::OnceLock::new());
+    doc.edit_mut().pending_exposure = Some(origin::DngExposure::with_slot(dng, slot, 0.75, 1.5));
+
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.doc.select(0);
+    cx.doc.select_range(1, false);
+    cx.flush();
+    cx.state::<crate::commands::sync::SyncState>().auto = true;
+
+    let spec = adjustments::spec("exposure").unwrap();
+    cx.doc.reset_open_slider(SliderReset::scalar(spec), "보정 변경").unwrap();
+    assert!(cx.doc.pending_origin());
+    assert_eq!(cx.settings().f64("exposure"), -1.5);
+    assert_eq!(cx.doc.stored_settings_of(nef_id).unwrap().f64("exposure"), 3.0);
+
+    cx.doc.set_linear_raw(dng_id, true);
+    cx.flush();
+    assert!(!cx.doc.pending_origin());
+    assert_eq!(cx.settings().f64("exposure"), 0.75);
+    assert_eq!(cx.settings().i64("contrast"), 20);
+    assert_eq!(cx.doc.stored_settings_of(nef_id).unwrap().f64("exposure"), 1.5);
+    assert_eq!(cx.doc.stored_settings_of(nef_id).unwrap().i64("contrast"), 20);
+}
+
+#[test]
+fn missing_and_unreadable_legacy_dngs_report_plain_messages_and_leave_edits_unchanged() {
+    use crate::{adjustments, context::AppContext, render::TestCard, state::SliderReset};
+    let temp = tempfile::tempdir().unwrap();
+    let missing_dng = temp.path().join("missing-legacy.dng");
+    let corrupt_dng = temp.path().join("corrupt-legacy.dng");
+    std::fs::write(&corrupt_dng, b"not a valid dng").unwrap();
+    let known_dng = temp.path().join("known-missing.dng");
+    let missing_nef = temp.path().join("missing.nef");
+    let ruled_dng = temp.path().join("ruled-missing.dng");
+
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let rule = json!({"scope":"master","enabled":true,"name":"Fixed EV","values":{"exposure":0.25}});
+    catalog.save_preference("raw_defaults_v1", &json!([rule])).unwrap();
+
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -2.5);
+    edited.set("contrast", 30);
+    edited.set("blacks", -30);
+    edited.set("sharpen", 60);
+    edited.set("noise_color", 25);
+
+    let legacy_info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let known_info = json!({"format":"DNG","linear_raw":true,"raw_default_applied":["RAW 기본 현상"]});
+    let nef_info = json!({"format":"NEF","iso":400,"raw_default_applied":["RAW 기본 현상"]});
+    let ruled_info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상","RAW 기본값: Fixed EV"]});
+
+    let missing_id =
+        catalog.add(missing_dng.to_str().unwrap(), Some(&edited), Some(&legacy_info), false).unwrap() as u64;
+    let corrupt_id =
+        catalog.add(corrupt_dng.to_str().unwrap(), Some(&edited), Some(&legacy_info), false).unwrap() as u64;
+    let known_id = catalog.add(known_dng.to_str().unwrap(), Some(&edited), Some(&known_info), false).unwrap() as u64;
+    let nef_id = catalog.add(missing_nef.to_str().unwrap(), Some(&edited), Some(&nef_info), false).unwrap() as u64;
+    let ruled_id = catalog.add(ruled_dng.to_str().unwrap(), Some(&edited), Some(&ruled_info), false).unwrap() as u64;
+
+    // Verify both Korean and English plain messages exist in text.rs.
+    let missing_ko = origin::unavailable_message(origin::DngKind::Missing);
+    let unreadable_ko = origin::unavailable_message(origin::DngKind::Unreadable);
+    let missing_en = crate::text::ENGLISH.iter().find(|(k, _)| *k == missing_ko).map(|(_, e)| *e);
+    let unreadable_en = crate::text::ENGLISH.iter().find(|(k, _)| *k == unreadable_ko).map(|(_, e)| *e);
+    assert_eq!(missing_en, Some("Cannot reset to RAW defaults because the original file is missing."));
+    assert_eq!(unreadable_en, Some("Cannot reset to RAW defaults because the original file cannot be read."));
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    wait_until_settled(&mut doc);
+
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+
+    // Missing legacy DNG: both whole reset and exposure double-click leave the photo unchanged and set status.
+    cx.doc.select(cx.doc.index_of(missing_id).unwrap());
+    assert!(!cx.edit_state().changed().contains_key("exposure"));
+    assert!(cx.edit_state().changed().contains_key("contrast"));
+    cx.run("develop.reset");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cx.doc.pending_origin() {
+        cx.flush();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.flush();
+    assert_eq!(cx.settings().f64("exposure"), -2.5);
+    assert_eq!(cx.settings().i64("contrast"), 30);
+    assert_eq!(cx.status, crate::text::tr(missing_ko));
+
+    let spec = adjustments::spec("exposure").unwrap();
+    cx.status.clear();
+    cx.doc.reset_open_slider(SliderReset::scalar(spec), "보정 변경").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cx.doc.pending_origin() {
+        cx.flush();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.flush();
+    assert_eq!(cx.settings().f64("exposure"), -2.5);
+    assert_eq!(cx.settings().i64("contrast"), 30);
+    assert_eq!(cx.status, crate::text::tr(missing_ko));
+
+    // Once the missing DNG file returns on disk, retrying reset succeeds immediately via background reprobe.
+    std::fs::copy(linear_fixture(), &missing_dng).unwrap();
+    cx.run("develop.reset");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cx.doc.pending_origin() {
+        cx.flush();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.flush();
+    assert_eq!(cx.settings().f64("exposure"), 0.75);
+    assert_eq!(cx.settings().i64("contrast"), 0);
+    assert!(cx.edit_state().changed().is_empty());
+
+    // Unreadable legacy DNG: leaves photo unchanged and reports unreadable message.
+    cx.doc.select(cx.doc.index_of(corrupt_id).unwrap());
+    cx.status.clear();
+    cx.run("develop.reset");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cx.doc.pending_origin() {
+        cx.flush();
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.flush();
+    assert_eq!(cx.settings().f64("exposure"), -2.5);
+    assert_eq!(cx.settings().i64("contrast"), 30);
+    assert_eq!(cx.status, crate::text::tr(unreadable_ko));
+
+    // Missing DNG with stored linear_raw, missing non-DNG RAW, and missing legacy DNG whose rule sets exposure
+    // all reset cleanly without touching the disk.
+    for (id, expected_ev) in [(known_id, 0.75), (nef_id, 1.5), (ruled_id, 0.25)] {
+        cx.doc.select(cx.doc.index_of(id).unwrap());
+        assert!(!cx.doc.pending_origin(), "photo {id} should not need disk probe");
+        cx.run("develop.reset");
+        cx.flush();
+        assert_eq!(cx.settings().f64("exposure"), expected_ev, "photo {id}");
+        assert_eq!(cx.settings().i64("contrast"), 0, "photo {id}");
+        assert!(cx.edit_state().changed().is_empty(), "photo {id}");
+    }
+}

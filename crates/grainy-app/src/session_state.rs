@@ -542,7 +542,23 @@ fn after_load(cx: &mut AppContext) {
                 "",
                 move |_| {
                     grainy_engine::files::load_photo(&path, Some(64), &settings)
-                        .map(|loaded| loaded.metadata)
+                        .map(|mut loaded| {
+                            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) {
+                                let fp = crate::document::catalog::origin::fingerprint_of_map(&loaded.metadata);
+                                let kind =
+                                    crate::document::catalog::origin::cached_dng_linear(&path, fp).or_else(|| {
+                                        let found = grainy_raw::raw_defaults::dng_linear_kind(&path);
+                                        if let Some(linear) = found {
+                                            crate::document::catalog::origin::remember_dng_linear(&path, fp, linear);
+                                        }
+                                        found
+                                    });
+                                if let Some(linear) = kind {
+                                    loaded.metadata.insert("linear_raw".into(), Value::Bool(linear));
+                                }
+                            }
+                            loaded.metadata
+                        })
                         .map_err(|e| e.to_string())
                 },
                 move |cx: &mut AppContext, result: Result<Map<String, Value>, String>| {

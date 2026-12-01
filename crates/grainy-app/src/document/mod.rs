@@ -340,6 +340,14 @@ pub trait Document {
         false
     }
 
+    /// Records whether a decoded original DNG is linear so a pending RAW starting point resolves immediately.
+    fn set_linear_raw(&mut self, _id: u64, _linear: bool) {}
+
+    /// Takes the last plain status notice from a background RAW-default check (for example, a missing DNG).
+    fn take_notice(&mut self) -> Option<String> {
+        None
+    }
+
     /// The History list of the open photo, newest first.
     fn history(&self) -> Vec<HistoryEntry> {
         self.history_rows().into_owned()
@@ -382,6 +390,15 @@ pub trait Document {
     fn reset_photo(&mut self, id: u64, label: &str) -> Result<(), String> {
         self.edit_photos(&[id], &[grainy_core::defaults()], label)?;
         Ok(())
+    }
+
+    /// Resets one slider control on the open photo, deferring in the background if its RAW default is pending.
+    fn reset_open_slider(&mut self, slider: crate::state::SliderReset, label: &str) -> Result<(), String> {
+        let id = self.current_id();
+        if id == 0 {
+            return Ok(());
+        }
+        self.reset_slider(id, slider, label)
     }
 
     /// Auto Sync of a double-click resolves the same component on each selected peer.

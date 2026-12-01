@@ -423,6 +423,13 @@ impl EditState {
         }
     }
 
+    pub(crate) fn resolve_linear_raw(&mut self, linear: bool) {
+        if let Some(pending) = &self.pending_exposure {
+            pending.resolve_known(linear);
+            self.poll_exposure();
+        }
+    }
+
     pub fn origin(&self) -> &Settings {
         static DEFAULTS: OnceLock<Settings> = OnceLock::new();
         self.origin.as_deref().unwrap_or_else(|| DEFAULTS.get_or_init(grainy_core::defaults))

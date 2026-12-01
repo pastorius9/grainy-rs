@@ -984,6 +984,9 @@ impl AppContext {
         if let Err(message) = self.doc.flush() {
             self.status = tr_with("처리하지 못했습니다: {0}", &[&message]);
         }
+        if let Some(notice) = self.doc.take_notice() {
+            self.status = notice;
+        }
         crate::commands::sync::after_flush(self);
     }
 
@@ -1029,6 +1032,9 @@ impl AppContext {
                         continue;
                     }
                     self.doc.set_original(frame.photo, frame.original);
+                    if let Some(linear) = frame.linear_raw {
+                        self.doc.set_linear_raw(frame.photo, linear);
+                    }
                     if !preserve_status {
                         self.status = if self.before {
                             tr("원본 비교 중")

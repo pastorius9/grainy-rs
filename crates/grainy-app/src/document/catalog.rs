@@ -218,10 +218,16 @@ struct Overlay {
     label: Option<String>,
 }
 
+enum DeferredTarget {
+    Whole,
+    Slider(crate::state::SliderReset),
+}
+
 /// A requested reset waiting for a legacy DNG header. A later edit or replacement cancels it.
 struct DeferredReset {
     start: origin::Start,
-    token: String,
+    target: DeferredTarget,
+    token: Option<String>,
     version: u64,
     label: String,
 }
@@ -250,6 +256,7 @@ pub struct CatalogDocument {
     open: Option<PhotoEntry>,
     edit: EditState,
     deferred_resets: HashMap<u64, DeferredReset>,
+    notice: Option<String>,
     selection: BTreeSet<u64>,
     selection_anchor: Option<u64>,
     copied: Option<Settings>,
@@ -490,6 +497,7 @@ impl CatalogDocument {
             open: None,
             edit: EditState::default(),
             deferred_resets: HashMap::new(),
+            notice: None,
             selection: BTreeSet::new(),
             selection_anchor: None,
             copied: None,
@@ -685,23 +693,47 @@ impl CatalogDocument {
             .collect();
         for (id, state, exposure) in finished {
             let Some(request) = self.deferred_resets.remove(&id) else { continue };
-            if self.reset_token(id)?.as_ref() != Some(&request.token)
-                || self.versions.get(&id).copied().unwrap_or(0) != request.version
+            if self.reset_token(id)? != request.token || self.versions.get(&id).copied().unwrap_or(0) != request.version
             {
                 continue;
             }
             let Some(ev) = exposure else {
-                let _ = state;
+                self.notice = Some(crate::text::tr(origin::unavailable_message(state)));
                 continue;
             };
             let mut base = request.start.settings;
             base.set("exposure", ev);
-            if self.current_id() == id {
-                if !self.edit.dirty() && !self.edit.has_journal() {
-                    self.edit.reset_to(base, &request.label);
+            match request.target {
+                DeferredTarget::Whole => {
+                    if self.current_id() == id {
+                        if !self.edit.dirty() && !self.edit.has_journal() {
+                            self.edit.set_origin(base.clone());
+                            self.edit.pending_exposure = None;
+                            self.edit.reset_to(base, &request.label);
+                        }
+                    } else {
+                        self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)?;
+                    }
                 }
-            } else {
-                self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)?;
+                DeferredTarget::Slider(slider) => {
+                    if self.current_id() == id {
+                        if !self.edit.dirty() && !self.edit.has_journal() {
+                            self.edit.set_origin(base);
+                            self.edit.pending_exposure = None;
+                            slider.apply(&mut self.edit);
+                            if self.edit.commit(&request.label) {
+                                self.edit.mark_last_commit_slider(slider);
+                            }
+                        }
+                    } else {
+                        let mut edit = EditState::new(self.stored_settings(id)?);
+                        edit.set_origin(base);
+                        slider.apply(&mut edit);
+                        if edit.dirty() {
+                            self.edit_photo(id, edit.settings(), &request.label)?;
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -1003,6 +1035,24 @@ impl Document for CatalogDocument {
             || !self.deferred_resets.is_empty()
     }
 
+    fn set_linear_raw(&mut self, id: u64, linear: bool) {
+        if self.open.as_ref().is_some_and(|o| o.id == id) {
+            self.edit.resolve_linear_raw(linear);
+        }
+        if let Some(edit) = self.memory.get_mut(&id) {
+            edit.resolve_linear_raw(linear);
+        }
+        if let Some(request) = self.deferred_resets.get(&id) {
+            if let Some(pending) = &request.start.pending {
+                pending.resolve_known(linear);
+            }
+        }
+    }
+
+    fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
     fn flush(&mut self) -> Result<(), String> {
         self.poll_resets()?;
         let Some(id) = self.open.as_ref().map(|o| o.id) else { return Ok(()) };
@@ -1063,6 +1113,16 @@ impl Document for CatalogDocument {
         }
     }
 
+    fn reset_open_slider(&mut self, slider: crate::state::SliderReset, label: &str) -> Result<(), String> {
+        let id = self.current_id();
+        if id == 0 {
+            return Ok(());
+        }
+        self.edit.commit("보정 변경");
+        self.flush()?;
+        self.reset_slider(id, slider, label)
+    }
+
     fn reset_photo(&mut self, id: u64, label: &str) -> Result<(), String> {
         let current = self.open.as_ref().is_some_and(|p| p.id == id);
         let live = if current { Some(&self.edit) } else { self.memory.get(&id) };
@@ -1074,15 +1134,29 @@ impl Document for CatalogDocument {
             origin::read(&self.catalog, &row)?
         };
         if let Some(mut start) = start {
-            if let Some(probe) = &start.pending {
+            if let Some(probe) = start.pending.take() {
                 if let Some(ev) = probe.exposure() {
                     start.settings.set("exposure", ev);
-                } else if let Some(token) = self.reset_token(id)? {
+                    if current {
+                        self.edit.poll_exposure();
+                    }
+                } else {
+                    let probe = if probe.is_pending() {
+                        probe
+                    } else {
+                        let fresh = probe.reprobe();
+                        if current {
+                            self.edit.pending_exposure = Some(fresh.clone());
+                        }
+                        fresh
+                    };
+                    start.pending = Some(probe);
                     self.deferred_resets.insert(
                         id,
                         DeferredReset {
                             start,
-                            token,
+                            target: DeferredTarget::Whole,
+                            token: self.reset_token(id)?,
                             version: self.versions.get(&id).copied().unwrap_or(0),
                             label: label.to_owned(),
                         },
@@ -1115,16 +1189,43 @@ impl Document for CatalogDocument {
         };
         if let Some(mut start) = start {
             if slider.key == "exposure" {
-                if let Some(probe) = &start.pending {
+                if let Some(probe) = start.pending.take() {
                     if let Some(ev) = probe.exposure() {
                         start.settings.set("exposure", ev);
+                        if current {
+                            self.edit.poll_exposure();
+                        }
+                    } else {
+                        let probe = if probe.is_pending() {
+                            probe
+                        } else {
+                            let fresh = probe.reprobe();
+                            if current {
+                                self.edit.pending_exposure = Some(fresh.clone());
+                            }
+                            fresh
+                        };
+                        start.pending = Some(probe);
+                        self.deferred_resets.insert(
+                            id,
+                            DeferredReset {
+                                start,
+                                target: DeferredTarget::Slider(slider),
+                                token: self.reset_token(id)?,
+                                version: self.versions.get(&id).copied().unwrap_or(0),
+                                label: label.to_owned(),
+                            },
+                        );
+                        return Ok(());
                     }
                 }
             }
             if current {
                 self.edit.commit("보정 변경");
                 slider.apply(&mut self.edit);
-                self.edit.commit(label);
+                if self.edit.commit(label) {
+                    self.edit.mark_last_commit_slider(slider);
+                }
                 self.flush()?;
             } else {
                 let mut edit = EditState::new(self.stored_settings(id)?);
@@ -1414,6 +1515,9 @@ impl Document for CatalogDocument {
     }
 
     fn store_metadata(&mut self, id: u64, metadata: &Value) -> Result<(), String> {
+        if let Some(linear) = metadata.get("linear_raw").and_then(Value::as_bool) {
+            self.set_linear_raw(id, linear);
+        }
         if self.read_only {
             return Ok(());
         }

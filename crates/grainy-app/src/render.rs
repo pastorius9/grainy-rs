@@ -121,6 +121,8 @@ pub struct Frame {
     pub tile_uv: Option<[f32; 4]>,
     /// Full cropped frame dimensions `(width, height)` in pixels (matches `preview` except on 1:1 tiles).
     pub full_size: (usize, usize),
+    /// Whether a decoded original DNG is linear (`Some(true)`) or mosaic (`Some(false)`).
+    pub linear_raw: Option<bool>,
 }
 
 impl Frame {
@@ -356,6 +358,7 @@ impl TestCard {
             gpu: None,
             tile_uv: None,
             full_size: (w, h),
+            linear_raw: None,
         }
     }
 }

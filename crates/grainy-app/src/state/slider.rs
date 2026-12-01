@@ -24,13 +24,22 @@ pub struct SliderReset {
 impl EditState {
     pub(crate) fn finish_slider(&mut self, label: &str, event: RowEvent, spec: &Spec, part: SliderPart) {
         if event.commit && self.commit(label) && event.reset {
-            self.commits.last_mut().expect("slider commit").slider_reset =
-                Some(SliderReset { key: spec.key, part, fixed: spec.reset_value() });
+            self.mark_last_commit_slider(SliderReset { key: spec.key, part, fixed: spec.reset_value() });
+        }
+    }
+
+    pub(crate) fn mark_last_commit_slider(&mut self, slider: SliderReset) {
+        if let Some(last) = self.commits.last_mut() {
+            last.slider_reset = Some(slider);
         }
     }
 }
 
 impl SliderReset {
+    pub(crate) fn scalar(spec: &Spec) -> Self {
+        Self { key: spec.key, part: SliderPart::Scalar, fixed: spec.reset_value() }
+    }
+
     pub(crate) fn apply(self, edit: &mut EditState) {
         let raw = edit.raw_origin().is_some();
         match self.part {

@@ -28,9 +28,13 @@ fn dng_cache() -> &'static Mutex<HashMap<(PathBuf, Fingerprint), bool>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn fingerprint_of(info: &Value) -> Option<Fingerprint> {
+pub(crate) fn fingerprint_of_map(info: &Map<String, Value>) -> Option<Fingerprint> {
     let fp = info.get("file_fingerprint")?;
     Some((fp.get("size")?.as_u64()?, fp.get("mtime_ns")?.as_u64()?))
+}
+
+pub(crate) fn fingerprint_of(info: &Value) -> Option<Fingerprint> {
+    fingerprint_of_map(info.as_object()?)
 }
 
 pub(crate) fn remember_dng_linear(path: &Path, fingerprint: Option<Fingerprint>, linear: bool) {
@@ -42,7 +46,7 @@ pub(crate) fn remember_dng_linear(path: &Path, fingerprint: Option<Fingerprint>,
     cache.insert((path.to_path_buf(), fingerprint), linear);
 }
 
-fn cached_dng_linear(path: &Path, fingerprint: Option<Fingerprint>) -> Option<bool> {
+pub(crate) fn cached_dng_linear(path: &Path, fingerprint: Option<Fingerprint>) -> Option<bool> {
     let fingerprint = fingerprint?;
     let cache = dng_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.get(&(path.to_path_buf(), fingerprint)).copied()
@@ -64,6 +68,8 @@ fn probe_dng_file(path: &Path) -> DngKind {
 /// Dropped requests skip queued disk reads.
 #[derive(Clone, Debug)]
 pub(crate) struct DngExposure {
+    path: PathBuf,
+    fingerprint: Option<Fingerprint>,
     kind: Arc<std::sync::OnceLock<DngKind>>,
     linear: f64,
     mosaic: f64,
@@ -95,7 +101,12 @@ impl DngExposure {
         if queue.send((path.to_owned(), fingerprint, Arc::downgrade(&kind))).is_err() {
             let _ = kind.set(DngKind::Unreadable);
         }
-        Self { kind, linear, mosaic }
+        Self { path: path.to_owned(), fingerprint, kind, linear, mosaic }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_slot(path: PathBuf, kind: Arc<std::sync::OnceLock<DngKind>>, linear: f64, mosaic: f64) -> Self {
+        Self { path, fingerprint: None, kind, linear, mosaic }
     }
 
     pub(crate) fn state(&self) -> DngKind {
@@ -112,6 +123,15 @@ impl DngExposure {
             DngKind::Known(false) => Some(self.mosaic),
             DngKind::Pending | DngKind::Missing | DngKind::Unreadable => None,
         }
+    }
+
+    pub(crate) fn resolve_known(&self, linear: bool) {
+        remember_dng_linear(&self.path, self.fingerprint, linear);
+        let _ = self.kind.set(DngKind::Known(linear));
+    }
+
+    pub(crate) fn reprobe(&self) -> Self {
+        Self::probe(&self.path, self.fingerprint, self.linear, self.mosaic)
     }
 }
 
@@ -203,4 +223,12 @@ pub(super) fn read(catalog: &Catalog, row: &Value) -> Result<Option<Start>, Stri
     }
     let probe = DngExposure::probe(path, fingerprint, linear.f64("exposure"), mosaic.f64("exposure"));
     Ok(Some(Start { settings: mosaic, pending: Some(probe) }))
+}
+
+/// Plain error message when a RAW photo's unknown DNG kind cannot be read from disk.
+pub(crate) fn unavailable_message(kind: DngKind) -> &'static str {
+    match kind {
+        DngKind::Missing => "원본 파일이 없어 RAW 기본 보정으로 초기화할 수 없습니다.",
+        _ => "원본 파일을 읽을 수 없어 RAW 기본 보정으로 초기화할 수 없습니다.",
+    }
 }
