@@ -122,9 +122,7 @@ pub(crate) fn browser(cx: &mut AppContext, ui: &mut egui::Ui) {
             cx.doc.edit_mut().set_control(spec.key, next, event.reset);
             cx.before = false;
         }
-        if event.commit {
-            cx.doc.edit_mut().commit("크리에이티브 프로파일");
-        }
+        cx.doc.edit_mut().finish_slider("크리에이티브 프로파일", event, spec, crate::state::SliderPart::Scalar);
         if ui.button(tr("해제")).clicked() {
             cx.set_and_commit("creative_profile", Value::Null, "크리에이티브 프로파일");
         }

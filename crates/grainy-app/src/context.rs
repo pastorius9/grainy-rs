@@ -733,9 +733,20 @@ impl AppContext {
             self.doc.edit_mut().set_control(key, value, event.reset);
             self.before = false;
         }
-        if event.commit {
+        if let Some(spec) = crate::adjustments::spec(key) {
+            self.doc.edit_mut().finish_slider("보정 변경", event, spec, crate::state::SliderPart::Scalar);
+        } else if event.commit {
             self.doc.edit_mut().commit("보정 변경");
         }
+    }
+
+    /// Applies what a slider row with an explicit spec did (including controls outside `ADJUSTMENTS`).
+    pub(crate) fn apply_slider(&mut self, spec: &crate::adjustments::Spec, event: RowEvent) {
+        if let Some(value) = event.set {
+            self.doc.edit_mut().set_control(spec.key, value, event.reset);
+            self.before = false;
+        }
+        self.doc.edit_mut().finish_slider("보정 변경", event, spec, crate::state::SliderPart::Scalar);
     }
 
     /// Sets a value and commits it as one undo step with `label` (buttons, check boxes, choices).

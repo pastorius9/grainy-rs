@@ -384,6 +384,16 @@ pub trait Document {
         Ok(())
     }
 
+    /// Auto Sync of a double-click resolves the same component on each selected peer.
+    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<(), String> {
+        let mut edit = EditState::new(self.stored_settings_of(id)?);
+        slider.apply(&mut edit);
+        if edit.dirty() {
+            self.edit_photos(&[id], &[edit.settings().clone()], label)?;
+        }
+        Ok(())
+    }
+
     /// The stored `info` of photo `id` (`catalog.photo(id)['info']`); a photo without one has its file format.
     fn photo_info(&self, id: u64) -> Value {
         let format = self

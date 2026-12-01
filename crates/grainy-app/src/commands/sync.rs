@@ -433,6 +433,8 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
         }
         state.copy_keys.clone()
     };
+    let selected = grainy_core::settings::copy_keys_with_extensions(&keys);
+    let slider_reset = commit.slider_reset.filter(|slider| selected.contains(slider.key));
     // Rendered-file targets retain the changes the historical reset would have broadcast.
     let legacy;
     let source = if commit.whole_reset && cx.edit_state().raw_origin().is_some() {
@@ -442,7 +444,7 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
         commit
     };
     let (changes, panels) = auto_changes(source, &keys);
-    if !commit.whole_reset && changes.is_empty() && panels.is_empty() {
+    if !commit.whole_reset && slider_reset.is_none() && changes.is_empty() && panels.is_empty() {
         return Ok(());
     }
     cx.state::<SyncState>().syncing = true;
@@ -450,6 +452,10 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
         for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
             if commit.whole_reset && cx.doc.index_of(target_id).is_some_and(|i| cx.doc.photos()[i].is_raw()) {
                 cx.doc.reset_photo(target_id, "Auto Sync")?;
+                continue;
+            }
+            if let Some(slider) = slider_reset {
+                cx.doc.reset_slider(target_id, slider, "Auto Sync")?;
                 continue;
             }
             if changes.is_empty() && panels.is_empty() {

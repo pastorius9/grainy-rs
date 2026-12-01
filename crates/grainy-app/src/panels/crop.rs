@@ -99,9 +99,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         if let Some(value) = event.set {
             crop::straighten_slider(cx, value);
         }
-        if event.commit {
-            cx.doc.edit_mut().commit("보정 변경");
-        }
+        cx.doc.edit_mut().finish_slider("보정 변경", event, spec, crate::state::SliderPart::Scalar);
     }
     widgets::muted(
         ui,

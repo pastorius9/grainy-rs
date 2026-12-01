@@ -433,6 +433,14 @@ impl Document for Session {
         Ok(())
     }
 
+    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<(), String> {
+        let index = self.index_of(id).ok_or("photo not found")?;
+        let edit = self.edit_of_mut(index);
+        slider.apply(edit);
+        edit.commit(label);
+        Ok(())
+    }
+
     fn edit_photos(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<usize, String> {
         if ids.len() != settings.len() {
             return Err("일괄 보정 대상이 올바르지 않습니다.".into());

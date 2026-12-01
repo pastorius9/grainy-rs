@@ -217,8 +217,8 @@ fn point_colors(ui: &mut Ui, cx: &mut AppContext, width: f32) {
                 cx.set_before(false);
             }
         }
-        if event.commit && has_photo {
-            cx.doc.edit_mut().commit("보정 변경");
+        if let Some(index) = point_index.filter(|_| has_photo) {
+            cx.doc.edit_mut().finish_slider("보정 변경", event, &spec, crate::state::SliderPart::Point(index, key));
         }
     }
     if Button::new(&tr("선택 색상 제거")).width(width).show(ui).clicked() && has_photo {

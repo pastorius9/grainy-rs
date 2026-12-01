@@ -1122,6 +1122,47 @@ impl Document for CatalogDocument {
         Ok(())
     }
 
+    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<(), String> {
+        let current = self.open.as_ref().is_some_and(|p| p.id == id);
+        let live = if current { Some(&self.edit) } else { self.memory.get(&id) };
+        let start = if let Some(edit) = live {
+            edit.raw_origin()
+                .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
+        } else {
+            let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
+            origin::read(&self.catalog, &row)?
+        };
+        if let Some(mut start) = start {
+            if slider.key == "exposure" {
+                if let Some(probe) = &start.pending {
+                    if let Some(ev) = probe.ready() {
+                        start.settings.set("exposure", ev);
+                    }
+                }
+            }
+            if current {
+                self.edit.commit("보정 변경");
+                slider.apply(&mut self.edit);
+                self.edit.commit(label);
+                self.flush()?;
+            } else {
+                let mut edit = EditState::new(self.stored_settings(id)?);
+                edit.set_origin(start.settings);
+                slider.apply(&mut edit);
+                if edit.dirty() {
+                    self.edit_photo(id, edit.settings(), label)?;
+                }
+            }
+        } else {
+            let mut edit = EditState::new(self.stored_settings_of(id)?);
+            slider.apply(&mut edit);
+            if edit.dirty() {
+                self.edit_photos(&[id], &[edit.settings().clone()], label)?;
+            }
+        }
+        Ok(())
+    }
+
     fn photo_info(&self, id: u64) -> Value {
         match self.catalog.photo(id as i64) {
             Ok(Some(row)) if row["info"].is_object() => row["info"].clone(),

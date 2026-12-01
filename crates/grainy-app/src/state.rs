@@ -7,6 +7,9 @@
 //! (the catalogue writes `Catalog.edit` for a commit and `Catalog.set_settings` for an undo or redo, then the
 //! `undo:{id}` preference), so code that edits never has to know where the photo lives.
 
+mod slider;
+pub use slider::{SliderPart, SliderReset};
+
 use std::sync::{Arc, OnceLock};
 
 use grainy_core::{normalized, Settings};
@@ -95,6 +98,7 @@ pub enum Change {
 pub struct Commit {
     pub label: String,
     pub(crate) whole_reset: bool,
+    pub(crate) slider_reset: Option<SliderReset>,
     /// `last_saved` before the commit.
     pub previous: Settings,
     pub settings: Settings,
@@ -218,7 +222,18 @@ impl EditState {
                 && self
                     .last_transition(|s| s.i64("tone_version") == 3)
                     .is_some_and(|(before, after)| before.i64("tone_version") == 2 && !tones_match(before, after));
-            self.settings.set(key, value);
+            let value = value.into();
+            let absent_in_origin = !self.origin().0.contains_key(key);
+            let matches_origin = if key == "ai_denoise" {
+                value.is_null() || value.as_f64().is_some_and(|v| same_number(v, self.origin().f64(key)))
+            } else {
+                display_eq(&value, self.origin().value(key))
+            };
+            if absent_in_origin && matches_origin {
+                self.settings.0.remove(key);
+            } else {
+                self.settings.set(key, value);
+            }
             if let Some(panel) = panel.filter(|p| panel_controls_match(p, self.settings(), self.origin())) {
                 if let Some(switch) = panels::switch_key(panel) {
                     self.settings.set(switch, false);
@@ -261,6 +276,7 @@ impl EditState {
         self.redo.clear();
         self.commits.push(Commit {
             whole_reset: false,
+            slider_reset: None,
             label: label.to_owned(),
             previous: self.last_saved.clone(),
             settings: self.settings.clone(),

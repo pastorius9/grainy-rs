@@ -128,9 +128,7 @@ pub fn profile_box(ui: &mut Ui, cx: &mut AppContext) {
             cx.doc.edit_mut().set_control(spec.key, next, event.reset);
             cx.before = false;
         }
-        if event.commit {
-            cx.doc.edit_mut().commit("DCP 프로파일");
-        }
+        cx.doc.edit_mut().finish_slider("DCP 프로파일", event, spec, crate::state::SliderPart::Scalar);
     }
 }
 
@@ -191,9 +189,7 @@ pub fn raw_white_balance(ui: &mut Ui, cx: &mut AppContext) {
             raw::raw_temperature_changed(cx.doc.edit_mut(), kelvin, tint);
             cx.before = false;
         }
-        if event.commit {
-            cx.doc.edit_mut().commit("보정 변경");
-        }
+        cx.doc.edit_mut().finish_slider("보정 변경", event, spec, crate::state::SliderPart::White);
     }
 }
 
@@ -238,9 +234,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         cx.doc.edit_mut().set_control(spec.key, next, event.reset);
         cx.before = false;
     }
-    if event.commit {
-        cx.doc.edit_mut().commit("그림자 색조");
-    }
+    cx.doc.edit_mut().finish_slider("그림자 색조", event, spec, crate::state::SliderPart::Scalar);
     for (i, title) in ["빨강 원색 보정", "초록 원색 보정", "파랑 원색 보정"].iter().enumerate() {
         widgets::muted(ui, &tr(title));
         for (j, name) in ["색상", "채도"].iter().enumerate() {

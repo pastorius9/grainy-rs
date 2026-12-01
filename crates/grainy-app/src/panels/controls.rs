@@ -36,7 +36,7 @@ impl AppContext {
         let enabled = enabled && !pending;
         let origin = if pending { value.into() } else { self.edit_state().scalar_origin(spec) };
         let event = widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, enabled);
-        self.apply_row(spec.key, event);
+        self.apply_slider(spec, event);
     }
 
     /// A slider on `key[index]` or `key[index][column]`.
@@ -67,9 +67,7 @@ impl AppContext {
                 self.before = false;
             }
         }
-        if event.commit {
-            self.doc.edit_mut().commit("보정 변경");
-        }
+        self.doc.edit_mut().finish_slider("보정 변경", event, spec, crate::state::SliderPart::List(index, column));
     }
 
     /// A check box on a boolean settings key: one undo step.
