@@ -94,7 +94,8 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     // The angle slider: `set_straighten` (the frame opens, the crop follows); released, one undo step.
     if let Some(spec) = adjustments::spec("straighten") {
         let value = cx.settings().f64("straighten");
-        let event = widgets::adjustment(ui, spec, value, true);
+        let event =
+            widgets::meter(ui, spec.key, &tr(spec.label), spec, value, cx.edit_state().scalar_origin(spec), true);
         if let Some(value) = event.set {
             crop::straighten_slider(cx, value);
         }

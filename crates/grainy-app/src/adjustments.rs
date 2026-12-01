@@ -195,7 +195,7 @@ impl Spec {
     pub fn reset_value(&self) -> f64 {
         let target = match self.reset {
             Reset::Zero => 0.0,
-            Reset::Default => grainy_core::defaults().f64(self.key),
+            Reset::Default => grainy_core::Settings(Default::default()).f64(self.key),
             Reset::Value(v) => v,
         };
         self.value_at(self.position(target))

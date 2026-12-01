@@ -122,7 +122,7 @@ pub fn profile_box(ui: &mut Ui, cx: &mut AppContext) {
     if cx.settings().bool("dcp_profile") {
         let spec = &crate::adjustments::DCP_AMOUNT;
         let value = cx.settings().f64(spec.key);
-        let origin = cx.edit_state().origin().f64(spec.key);
+        let origin = cx.edit_state().scalar_origin(spec);
         let event = crate::widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, true);
         if let Some(next) = event.set {
             cx.doc.edit_mut().set(spec.key, next);
@@ -163,12 +163,9 @@ pub fn raw_white_balance(ui: &mut Ui, cx: &mut AppContext) {
     let key = (cx.document_generation, cx.doc.current_id(), cx.doc.edit().version(), camera.is_some());
     if cx.state::<WhiteDisplay>().key != Some(key) {
         let shown = raw::display_raw_white(cx.settings(), raw::source_info(cx.settings(), camera.as_ref()));
-        let mut base = cx.edit_state().origin().clone();
-        if base.str("raw_mode") == "legacy" && enabled {
-            base.set("raw_mode", "as_shot");
-        }
-        let origin =
-            raw::display_raw_white(&base, camera.as_ref()).unwrap_or((base.f64("raw_kelvin"), base.f64("raw_tint")));
+        let base = cx.edit_state().origin();
+        let origin = raw::display_raw_white(base, raw::source_info(base, camera.as_ref()))
+            .unwrap_or((base.f64("raw_kelvin"), base.f64("raw_tint")));
         *cx.state::<WhiteDisplay>() = WhiteDisplay { key: Some(key), shown, origin };
     }
     let shown = cx.state::<WhiteDisplay>().shown;
@@ -177,8 +174,26 @@ pub fn raw_white_balance(ui: &mut Ui, cx: &mut AppContext) {
         let value = if spec.key == "raw_kelvin" { displayed.0 } else { displayed.1 };
         let origin = cx.state::<WhiteDisplay>().origin;
         let base = if spec.key == "raw_kelvin" { origin.0 } else { origin.1 };
-        let event = widgets::meter(ui, spec.key, &tr(spec.label), spec, value, base, enabled);
-        if let Some(new) = event.set {
+        let event = widgets::meter(
+            ui,
+            spec.key,
+            &tr(spec.label),
+            spec,
+            value,
+            cx.edit_state().meter_origin(spec, base),
+            enabled,
+        );
+        if event.reset && cx.edit_state().raw_origin().is_some() {
+            let edit = cx.doc.edit_mut();
+            if edit.origin().str("raw_mode") == "custom" && edit.settings().str("raw_mode") == "custom" {
+                edit.set(spec.key, edit.origin().value(spec.key).clone());
+            } else {
+                for key in ["raw_mode", "raw_neutral", "raw_kelvin", "raw_tint"] {
+                    edit.set(key, edit.origin().value(key).clone());
+                }
+            }
+            cx.before = false;
+        } else if let Some(new) = event.set {
             // The other slider keeps what it shows (`control.slider.value()` of both).
             let (kelvin, tint) = if spec.key == "raw_kelvin" { (new, displayed.1) } else { (displayed.0, new) };
             raw::raw_temperature_changed(cx.doc.edit_mut(), kelvin, tint);
@@ -225,7 +240,7 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     crate::dialogs::creative::browser(cx, ui);
     let spec = &crate::adjustments::SHADOWS_TINT;
     let value = cx.settings().f64(spec.key);
-    let origin = cx.edit_state().origin().f64(spec.key);
+    let origin = cx.edit_state().scalar_origin(spec);
     let event = crate::widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, true);
     if let Some(next) = event.set {
         cx.doc.edit_mut().set(spec.key, next);

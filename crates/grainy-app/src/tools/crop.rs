@@ -937,11 +937,11 @@ fn reset_crop(s: &mut CropSession, cx: &mut AppContext) {
     end_crop(s);
     set_aspect(s, cx, 0);
     s.size_text.clear();
-    set_setting(cx, "crop", Value::Null);
-    set_setting(cx, "straighten", 0);
+    set_setting(cx, "crop", cx.edit_state().origin().value("crop").clone());
+    set_setting(cx, "straighten", cx.edit_state().origin().value("straighten").clone());
     let level = cx.settings().value("upright").get("mode").and_then(Value::as_str) == Some("level");
     if level {
-        set_setting(cx, "upright", Value::Null);
+        set_setting(cx, "upright", cx.edit_state().origin().value("upright").clone());
     }
     commit(cx, "크롭·수평 초기화");
     cx.set_zoom(Zoom::Fit);

@@ -79,10 +79,10 @@ fn one_undo_step_per_commit() {
 #[test]
 fn panel_switch_dot_and_switch_on() {
     let mut edit = EditState::default();
-    assert!(!panels::edited(edit.settings(), "effects"));
+    assert!(!panels::edited(&edit, "effects"));
     edit.set("vignette", 20.0);
     edit.commit("보정 변경");
-    assert!(panels::edited(edit.settings(), "effects"));
+    assert!(panels::edited(&edit, "effects"));
     edit.switch_panel("effects", false);
     assert!(!panels::is_on(edit.settings(), "effects"));
     assert_eq!(edit.settings().value("panels_off"), &json!(["effects"]));
@@ -96,7 +96,7 @@ fn panel_switch_dot_and_switch_on() {
     // A value back at its default (0 vs 0.0) is not an edit.
     edit.set("vignette", 0);
     edit.set("grain", 0.0);
-    assert!(!panels::edited(edit.settings(), "effects"));
+    assert!(!panels::edited(&edit, "effects"));
 }
 
 #[test]

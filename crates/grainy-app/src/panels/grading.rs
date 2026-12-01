@@ -83,7 +83,8 @@ fn paint_wheel(ui: &mut Ui, cx: &mut AppContext, index: usize, short_title: &str
             let mut commit = false;
             if has_photo {
                 if response.double_clicked_by(egui::PointerButton::Primary) {
-                    next = Some((0.0, 0.0));
+                    let row = &cx.edit_state().origin().value("grading")[index];
+                    next = Some((row[0].as_f64().unwrap_or_default(), row[1].as_f64().unwrap_or_default()));
                     commit = true;
                 } else if response.dragged_by(egui::PointerButton::Primary)
                     || response.clicked_by(egui::PointerButton::Primary)

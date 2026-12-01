@@ -100,14 +100,14 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     ];
     let active_color = cx.state::<TargetedAdjust>().hsl_color.min(7);
     let mut picked_swatch = None;
-    let settings_hsl = cx.settings().clone();
+    let edit = cx.edit_state();
     ui.horizontal(|ui| {
         let gap = 4.0;
         let each = ((width - gap * 7.0) / 8.0).max(16.0);
         ui.spacing_mut().item_spacing.x = gap;
         for (i, swatch) in swatches.into_iter().enumerate() {
             let (rect, resp) = ui.allocate_exact_size(eframe::egui::vec2(each, 16.0), eframe::egui::Sense::click());
-            let edited = shown_hsl(&settings_hsl, i).iter().any(|v| v.abs() > 0.01);
+            let edited = !crate::state::display_eq(&edit.settings().value("hsl")[i], &edit.origin().value("hsl")[i]);
             let painter = ui.painter();
             painter.circle_filled(rect.center(), 5.5, swatch);
             if i == active_color {

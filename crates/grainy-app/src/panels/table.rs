@@ -124,9 +124,8 @@ pub fn is_on(settings: &Settings, panel: &str) -> bool {
 }
 
 /// Port of `panel_keys.edited`: any of the panel's values differs from its default.
-pub fn edited(settings: &Settings, panel: &str) -> bool {
-    let defaults = grainy_core::defaults();
-    keys(panel).iter().any(|key| !crate::state::py_eq(settings.value(key), defaults.value(key)))
+pub fn edited(edit: &crate::state::EditState, panel: &str) -> bool {
+    keys(panel).iter().any(|key| edit.changed_values().contains_key(key))
 }
 
 /// The `panels_off` list with `panel` added or removed, in `OFF_PANELS` order.

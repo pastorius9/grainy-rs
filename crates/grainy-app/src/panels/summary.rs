@@ -76,7 +76,10 @@ pub(super) fn for_photo(cx: &mut AppContext) -> Arc<Panels> {
                 "negative" | "negative_range" | "negative_density" | "negative_base" | "negative_peak" | "raw_mode"
                 | "raw_kelvin" | "raw_tint" | "raw_neutral" | "dcp_profile" | "dcp_amount" => "basic",
                 "hdr" | "dcp_huesat" | "dcp_look" | "dcp_tone" | "dcp_exposure" | "embedded_gain_map" => "basic",
-                "working_space" | "creative_profile" | "profile_amount" => "calibration",
+                "working_space" | "creative_profile" | "profile_amount" | "tone_version" | "detail_version" => {
+                    "calibration"
+                }
+                "crop" | "rotation" | "straighten" | "flip" => "crop",
                 other => match super::owner(other) {
                     Some(panel) => panel,
                     None => continue,
@@ -95,7 +98,7 @@ fn describe(out: &mut Vec<String>, key: &str, value: &Value, edit: &EditState) {
         let origin = edit.origin().value(key);
         for (i, color) in super::mixer::COLOURS.iter().enumerate() {
             for (j, label) in super::mixer::COLUMNS.iter().enumerate() {
-                if !crate::state::py_eq(&value[i][j], &origin[i][j]) {
+                if !crate::state::display_eq(&value[i][j], &origin[i][j]) {
                     let v = value[i][j].as_f64().unwrap_or_default();
                     out.push(format!("{} {} {v:+}", tr(color), tr(label)));
                 }
@@ -122,6 +125,7 @@ fn describe(out: &mut Vec<String>, key: &str, value: &Value, edit: &EditState) {
         "monochrome" => "흑백",
         "negative" | "negative_base" | "negative_peak" => "네거티브",
         "raw_mode" | "raw_neutral" | "kelvin_enabled" => "화이트 밸런스",
+        "tone_version" | "detail_version" => "프로세스 버전",
         "working_space" => "작업 색공간",
         "tone_mapping" => "톤 매핑",
         "ai_denoise" => "AI 노이즈 제거",

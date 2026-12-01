@@ -88,7 +88,9 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     let combined = bins
         .as_ref()
         .map(|bins| std::array::from_fn(|i| bins[0][i].saturating_add(bins[1][i]).saturating_add(bins[2][i])));
-    let signals = curve::develop_editor(ui, &mut cx.state::<CurveEditors>().main, &points, hdr, combined.as_ref());
+    let origin = points_of(cx.edit_state().origin().value("curve"));
+    let signals =
+        curve::develop_editor(ui, &mut cx.state::<CurveEditors>().main, &points, hdr, combined.as_ref(), &origin);
     apply(cx, Target::Tone, signals);
     let on = targeted::checked(cx, Kind::Curve);
     let response = Button::new(&tr("사진에서 드래그로 조정"))
@@ -121,12 +123,14 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
         let index = *cx.choices.get("channel").unwrap_or(&0);
         let points = channel_points(cx, index);
         // The channel curve is never on the HDR axis (only the tone curve gets `set_hdr`).
+        let origin = points_of(&cx.edit_state().origin().value("rgb_curves")[index]);
         let signals = curve::develop_editor(
             ui,
             &mut cx.state::<CurveEditors>().channel,
             &points,
             false,
             bins.as_ref().and_then(|b| b.get(index)),
+            &origin,
         );
         apply(cx, Target::Channel(index), signals);
     }
