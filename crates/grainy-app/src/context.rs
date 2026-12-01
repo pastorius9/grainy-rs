@@ -150,6 +150,7 @@ pub struct AppContext {
     /// Set when a newly received preview frame is bound during this UI pass so end-of-frame
     /// persistence waits until after the frame is painted.
     frame_presented: bool,
+    frame_reset_polled: bool,
     pub(crate) frame: Option<Arc<Frame>>,
     pub(crate) texture: Option<egui::TextureHandle>,
     /// Shared `eframe` wgpu render state for zero-copy native texture binding (`None` in headless/CPU tests).
@@ -272,6 +273,7 @@ impl AppContext {
             document_generation: 0,
             answered: 0,
             frame_presented: false,
+            frame_reset_polled: false,
             frame: None,
             texture: None,
             wgpu_render_state: None,
@@ -996,11 +998,16 @@ impl AppContext {
     /// Resets per-frame presentation tracking at the start of a UI pass.
     pub(crate) fn begin_frame(&mut self) {
         self.frame_presented = false;
+        self.frame_reset_polled = false;
     }
 
-    /// Stores the edits recorded this frame.
+    /// Stores the edits recorded this frame (draining all finished deferred resets).
     pub(crate) fn flush(&mut self) {
-        if let Err(message) = self.doc.flush() {
+        self.flush_with_budget(None);
+    }
+
+    fn flush_with_budget(&mut self, budget: Option<std::time::Duration>) {
+        if let Err(message) = self.doc.flush_budgeted(budget) {
             self.status = tr_with("처리하지 못했습니다: {0}", &[&message]);
         }
         while let Some(report) = self.doc.take_reset_report() {
@@ -1016,6 +1023,7 @@ impl AppContext {
     /// Stores committed edits once no preview render is waiting to reach the screen.
     /// Explicit flushes (`commit_document`, photo switch, export, exit) remain synchronous.
     pub(crate) fn flush_when_ready(&mut self) {
+        const FRAME_RESET_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
         let preview_busy = self.answered < self.requests || self.frame_presented;
         let dragging = self.doc.edit().dirty() || self.egui.dragged_id().is_some();
         if self.doc.edit().has_journal() {
@@ -1024,8 +1032,10 @@ impl AppContext {
                 self.schedule_reset_deadline(dragging);
                 return;
             }
-            self.flush();
+            let budget = if self.frame_reset_polled { std::time::Duration::ZERO } else { FRAME_RESET_BUDGET };
+            self.flush_with_budget(Some(budget));
             if self.doc.origin_ready_to_poll() {
+                self.frame_reset_polled = true;
                 self.egui.request_repaint();
             }
             self.schedule_reset_deadline(dragging);
@@ -1042,12 +1052,21 @@ impl AppContext {
             if dragging {
                 return;
             }
+            if self.frame_reset_polled {
+                self.egui.request_repaint();
+                self.schedule_reset_deadline(dragging);
+                return;
+            }
             let status_before = self.status.clone();
             let version_before = self.doc.edit().version();
             let had_pending = self.doc.edit().pending_exposure.is_some();
-            self.flush();
+            self.flush_with_budget(Some(FRAME_RESET_BUDGET));
+            let more_ready = self.doc.origin_ready_to_poll();
+            if more_ready {
+                self.frame_reset_polled = true;
+            }
             let resolved_light = had_pending && self.doc.edit().pending_exposure.is_none();
-            if self.doc.origin_ready_to_poll()
+            if more_ready
                 || self.status != status_before
                 || self.doc.edit().version() != version_before
                 || resolved_light

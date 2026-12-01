@@ -98,7 +98,11 @@ fn append_error_clause(status: &mut String, errors: &[String]) {
 
 /// Shows the final status line when a deferred reset batch finishes, times out, or hits errors.
 pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::ResetBatchReport) {
-    let has_failures = report.timed_out > 0 || report.missing > 0 || report.unreadable > 0 || !report.errors.is_empty();
+    let has_failures = report.timed_out > 0
+        || report.not_started > 0
+        || report.missing > 0
+        || report.unreadable > 0
+        || !report.errors.is_empty();
     if !has_failures {
         if report.changed.is_empty() && report.finished == 0 {
             return;
@@ -108,7 +112,12 @@ pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::
         return;
     }
     if report.changed.is_empty() {
-        if report.timed_out > 0 && report.missing == 0 && report.unreadable == 0 && report.errors.is_empty() {
+        if report.timed_out > 0
+            && report.not_started == 0
+            && report.missing == 0
+            && report.unreadable == 0
+            && report.errors.is_empty()
+        {
             cx.status = if report.timed_out == 1 {
                 tr("원본 파일이 응답하지 않아 초기화하지 못했습니다.")
             } else {
@@ -118,21 +127,51 @@ pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::
             keep_batch_notice(cx);
             return;
         }
-        if report.missing == 1 && report.timed_out == 0 && report.unreadable == 0 && report.errors.is_empty() {
+        if report.not_started > 0
+            && report.timed_out == 0
+            && report.missing == 0
+            && report.unreadable == 0
+            && report.errors.is_empty()
+        {
+            cx.status = if report.not_started == 1 {
+                tr("다른 원본 파일이 응답하지 않아 초기화하지 못했습니다.")
+            } else {
+                let count = crate::dialogs::dust::thousands(report.not_started);
+                tr_with("다른 원본 파일이 응답하지 않아 {0}장을 초기화하지 못했습니다.", &[&count])
+            };
+            keep_batch_notice(cx);
+            return;
+        }
+        if report.missing == 1
+            && report.timed_out == 0
+            && report.not_started == 0
+            && report.unreadable == 0
+            && report.errors.is_empty()
+        {
             cx.status = tr(crate::document::catalog::origin::unavailable_message(
                 crate::document::catalog::origin::DngKind::Missing,
             ));
             keep_batch_notice(cx);
             return;
         }
-        if report.unreadable == 1 && report.timed_out == 0 && report.missing == 0 && report.errors.is_empty() {
+        if report.unreadable == 1
+            && report.timed_out == 0
+            && report.not_started == 0
+            && report.missing == 0
+            && report.errors.is_empty()
+        {
             cx.status = tr(crate::document::catalog::origin::unavailable_message(
                 crate::document::catalog::origin::DngKind::Unreadable,
             ));
             keep_batch_notice(cx);
             return;
         }
-        if report.errors.len() == 1 && report.timed_out == 0 && report.missing == 0 && report.unreadable == 0 {
+        if report.errors.len() == 1
+            && report.timed_out == 0
+            && report.not_started == 0
+            && report.missing == 0
+            && report.unreadable == 0
+        {
             cx.status = tr_with("처리하지 못했습니다: {0}", &[&tr(&report.errors[0])]);
             keep_batch_notice(cx);
             return;
@@ -143,6 +182,10 @@ pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::
     if report.timed_out > 0 {
         let n = crate::dialogs::dust::thousands(report.timed_out);
         parts.push(tr_with("응답 없음 {0}장", &[&n]));
+    }
+    if report.not_started > 0 {
+        let n = crate::dialogs::dust::thousands(report.not_started);
+        parts.push(tr_with("확인하지 못함 {0}장", &[&n]));
     }
     if report.missing > 0 {
         let n = crate::dialogs::dust::thousands(report.missing);

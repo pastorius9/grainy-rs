@@ -63,7 +63,16 @@ pub const ENGLISH: &[(&str, &str)] = &[
         "{0}장의 원본 파일이 응답하지 않아 초기화하지 못했습니다.",
         "Could not reset {0} photos because their original files did not respond.",
     ),
+    (
+        "다른 원본 파일이 응답하지 않아 초기화하지 못했습니다.",
+        "Could not reset because other original files did not respond.",
+    ),
+    (
+        "다른 원본 파일이 응답하지 않아 {0}장을 초기화하지 못했습니다.",
+        "Could not reset {0} photos because other original files did not respond.",
+    ),
     ("응답 없음 {0}장", "{0} timed out"),
+    ("확인하지 못함 {0}장", "{0} not checked"),
     ("원본 없음 {0}장", "{0} missing"),
     ("읽기 실패 {0}장", "{0} unreadable"),
     ("오류 {0}장 ({1})", "{0} failed ({1})"),

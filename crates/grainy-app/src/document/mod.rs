@@ -238,7 +238,10 @@ pub struct ResetBatchReport {
     pub changed: Vec<u64>,
     /// Count of waiting photos that finished normally (changed or unchanged; excludes cancelled/deleted).
     pub finished: usize,
+    /// Count of waiting photos whose own read ran for the time limit without responding.
     pub timed_out: usize,
+    /// Count of waiting photos whose read never started because no reader finished any read for the time limit.
+    pub not_started: usize,
     pub missing: usize,
     pub unreadable: usize,
     pub errors: Vec<String>,
@@ -387,6 +390,12 @@ pub trait Document {
     /// Stores what the edit state recorded (commits, undo, redo). Called every frame and before anything that reads
     /// the stored settings. Returns the message of a failed write.
     fn flush(&mut self) -> Result<(), String>;
+
+    /// Like [`Document::flush`], limiting deferred background reset writes to `budget` per frame when set so
+    /// large bursts apply smoothly across frames.
+    fn flush_budgeted(&mut self, _budget: Option<std::time::Duration>) -> Result<(), String> {
+        self.flush()
+    }
 
     /// A legacy RAW starting point or a requested reset is waiting for its file header.
     fn pending_origin(&self) -> bool {

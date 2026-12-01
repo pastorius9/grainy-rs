@@ -236,7 +236,7 @@ struct DeferredReset {
     token: Option<String>,
     version: u64,
     open_mutations: Option<u64>,
-    deadline: Instant,
+    requested_at: Instant,
     batch_id: u64,
     label: String,
 }
@@ -247,6 +247,7 @@ struct ResetBatch {
     waiting: BTreeSet<u64>,
     finished: usize,
     timed_out: usize,
+    not_started: usize,
     missing: usize,
     unreadable: usize,
     errors: Vec<String>,
@@ -256,11 +257,18 @@ enum BatchOutcome {
     Changed,
     Unchanged,
     TimedOut,
+    NotStarted,
     Missing,
     Unreadable,
     Deleted,
     Cancelled,
     Error(String),
+}
+
+enum TimeoutState {
+    PendingUntil(Instant),
+    ReadTimedOut,
+    NeverStartedStalled,
 }
 
 /// A library folder.
@@ -719,7 +727,11 @@ impl CatalogDocument {
     }
 
     fn read_origin(&self, row: &Value) -> Result<Option<origin::Start>, String> {
-        origin::read_with(&self.catalog, row, &self.probe_pool, &self.mono_clock, self.origin_waker.clone())
+        self.read_origin_with(row, origin::ProbePriority::High)
+    }
+
+    fn read_origin_with(&self, row: &Value, priority: origin::ProbePriority) -> Result<Option<origin::Start>, String> {
+        origin::read_with(&self.catalog, row, &self.probe_pool, &self.mono_clock, self.origin_waker.clone(), priority)
     }
 
     #[cfg(test)]
@@ -760,7 +772,7 @@ impl CatalogDocument {
         let token = self.reset_token(id)?;
         let version = self.versions.get(&id).copied().unwrap_or(0);
         let open_mutations = current.then(|| self.edit.mutations());
-        let deadline = self.now() + origin::RESET_TIMEOUT;
+        let requested_at = self.now();
         let batch_id = self.next_batch_id;
         self.next_batch_id += 1;
         self.reset_batches.insert(
@@ -771,6 +783,7 @@ impl CatalogDocument {
                 waiting: BTreeSet::from([id]),
                 finished: 0,
                 timed_out: 0,
+                not_started: 0,
                 missing: 0,
                 unreadable: 0,
                 errors: Vec::new(),
@@ -787,7 +800,7 @@ impl CatalogDocument {
                 token,
                 version,
                 open_mutations,
-                deadline,
+                requested_at,
                 batch_id,
                 label: label.to_owned(),
             },
@@ -923,6 +936,50 @@ impl CatalogDocument {
     pub(super) fn cancel_all_deferred(&mut self) {
         self.deferred_resets.clear();
         self.reset_batches.clear();
+        self.probe_pool.prune();
+    }
+
+    fn deferred_timeout_state(&self, req: &DeferredReset, now: Instant) -> TimeoutState {
+        let Some(probe) = req.start.pending.as_ref() else {
+            return TimeoutState::PendingUntil(now);
+        };
+        if let Some(finished_at) = probe.finished_at() {
+            if let Some((started_at, last_finish_before)) = probe.started_info() {
+                let start_limit =
+                    last_finish_before.map_or(req.requested_at, |t| t.max(req.requested_at)) + origin::RESET_TIMEOUT;
+                if started_at > start_limit {
+                    return TimeoutState::NeverStartedStalled;
+                }
+                if finished_at > started_at + origin::RESET_TIMEOUT {
+                    return TimeoutState::ReadTimedOut;
+                }
+            } else {
+                let last_finish = self.probe_pool.last_finish();
+                let limit = last_finish.map_or(req.requested_at, |t| t.max(req.requested_at)) + origin::RESET_TIMEOUT;
+                if finished_at > limit {
+                    return TimeoutState::ReadTimedOut;
+                }
+            }
+            return TimeoutState::PendingUntil(finished_at);
+        }
+        if let Some((started_at, last_finish_before)) = probe.started_info() {
+            let start_limit =
+                last_finish_before.map_or(req.requested_at, |t| t.max(req.requested_at)) + origin::RESET_TIMEOUT;
+            if started_at > start_limit {
+                return TimeoutState::NeverStartedStalled;
+            }
+            let limit = started_at + origin::RESET_TIMEOUT;
+            if now >= limit { TimeoutState::ReadTimedOut } else { TimeoutState::PendingUntil(limit) }
+        } else {
+            let last_finish = self.probe_pool.last_finish();
+            let idle_since = last_finish.map_or(req.requested_at, |t| t.max(req.requested_at));
+            let limit = idle_since + origin::RESET_TIMEOUT;
+            if now >= limit {
+                if probe.is_legacy_slot() { TimeoutState::ReadTimedOut } else { TimeoutState::NeverStartedStalled }
+            } else {
+                TimeoutState::PendingUntil(limit)
+            }
+        }
     }
 
     fn finish_batch_entry(&mut self, batch_id: u64, id: u64, outcome: BatchOutcome) {
@@ -938,6 +995,9 @@ impl CatalogDocument {
             }
             BatchOutcome::TimedOut => {
                 batch.timed_out += 1;
+            }
+            BatchOutcome::NotStarted => {
+                batch.not_started += 1;
             }
             BatchOutcome::Missing => {
                 batch.missing += 1;
@@ -955,6 +1015,7 @@ impl CatalogDocument {
             if !batch.changed.is_empty()
                 || batch.finished > 0
                 || batch.timed_out > 0
+                || batch.not_started > 0
                 || batch.missing > 0
                 || batch.unreadable > 0
                 || !batch.errors.is_empty()
@@ -964,6 +1025,7 @@ impl CatalogDocument {
                     changed: batch.changed.into_iter().collect(),
                     finished: batch.finished,
                     timed_out: batch.timed_out,
+                    not_started: batch.not_started,
                     missing: batch.missing,
                     unreadable: batch.unreadable,
                     errors: batch.errors,
@@ -999,163 +1061,304 @@ impl CatalogDocument {
             .map_err(err)
     }
 
-    fn poll_resets(&mut self) {
+    fn compute_deferred_target(own: &Settings, base: Settings, target: &DeferredTarget) -> Option<Settings> {
+        match target {
+            DeferredTarget::Whole => {
+                let next = crate::state::full_reset_settings(base);
+                (!crate::state::settings_eq(own, &next)).then_some(next)
+            }
+            DeferredTarget::Partial { keys, panels } => {
+                let base_full = crate::state::full_reset_settings(base);
+                let next = super::apply_reset_keys(own, &base_full, keys, panels);
+                (!crate::state::settings_eq(own, &next)).then_some(next)
+            }
+            DeferredTarget::Slider { slider, allowed } => {
+                let mut edit = EditState::new(own.clone());
+                edit.set_origin(base);
+                slider.apply_allowed(&mut edit, allowed.as_ref());
+                edit.dirty().then(|| edit.settings().clone())
+            }
+        }
+    }
+
+    fn poll_resets(&mut self, budget: Option<Duration>) {
         self.edit.poll_exposure();
+        if self.deferred_resets.is_empty() || budget.is_some_and(|limit| limit.is_zero()) {
+            return;
+        }
         let now = self.now();
         let mut ready: Vec<u64> = self
             .deferred_resets
             .iter()
             .filter_map(|(&id, req)| {
                 let cancelled = self.is_deferred_cancelled(id, req);
-                let expired = now >= req.deadline;
+                let expired = !matches!(self.deferred_timeout_state(req, now), TimeoutState::PendingUntil(_));
                 let done = req.start.pending.as_ref().is_none_or(|p| !p.is_pending());
                 (cancelled || expired || done).then_some(id)
             })
             .collect();
+        if ready.is_empty() {
+            return;
+        }
         ready.sort_unstable();
-        for id in ready {
-            let Some(request) = self.deferred_resets.remove(&id) else { continue };
-            let batch_id = request.batch_id;
-            if self.is_deferred_cancelled(id, &request) {
-                self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
-                continue;
+
+        const WRITE_CHUNK: usize = 25;
+        let frame_start = Instant::now();
+        let mut processed_any = false;
+        let mut idx = 0;
+
+        while idx < ready.len() {
+            if processed_any && budget.is_some_and(|limit| frame_start.elapsed() >= limit) {
+                break;
             }
-            let Some(probe) = request.start.pending.as_ref() else {
-                self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
-                continue;
-            };
-            let state = probe.state();
-            if state == origin::DngKind::Pending {
-                // Reached the 10-second time limit without an answer: cancel reset, leave photo unchanged.
-                self.finish_batch_entry(batch_id, id, BatchOutcome::TimedOut);
-                continue;
-            }
-            if probe.finished_at().is_some_and(|finished| finished > request.deadline) {
-                // Late answer after the 10-second time limit: never reset the photo (lights/cache may still update).
-                self.finish_batch_entry(batch_id, id, BatchOutcome::TimedOut);
-                continue;
-            }
-            if !self.read_only {
-                let row = match self.catalog.photo(id as i64) {
-                    Ok(Some(row)) => row,
-                    Ok(None) => {
-                        self.finish_batch_entry(batch_id, id, BatchOutcome::Deleted);
-                        continue;
-                    }
-                    Err(error) => {
-                        self.finish_batch_entry(batch_id, id, BatchOutcome::Error(err(error)));
-                        continue;
-                    }
+            // Group up to WRITE_CHUNK consecutive ready non-open writable Known items into one SQLite transaction,
+            // preserving one complete history row + `undo:{id}` stack per photo.
+            let mut tx_batch: Vec<(u64, DeferredReset, f64)> = Vec::new();
+            while idx < ready.len() && tx_batch.len() < WRITE_CHUNK {
+                if processed_any && tx_batch.is_empty() && budget.is_some_and(|limit| frame_start.elapsed() >= limit) {
+                    break;
+                }
+                let id = ready[idx];
+                idx += 1;
+                processed_any = true;
+                let Some(request) = self.deferred_resets.remove(&id) else { continue };
+                let batch_id = request.batch_id;
+                if self.is_deferred_cancelled(id, &request) {
+                    self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                    continue;
+                }
+                let Some(probe) = request.start.pending.as_ref() else {
+                    self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                    continue;
                 };
-                let row_path = Path::new(row["path"].as_str().unwrap_or_default());
-                let row_fp = origin::fingerprint_of(&row["info"]);
-                if row_path != request.path || row_fp != request.fingerprint {
-                    self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                match self.deferred_timeout_state(&request, now) {
+                    TimeoutState::ReadTimedOut => {
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::TimedOut);
+                        continue;
+                    }
+                    TimeoutState::NeverStartedStalled => {
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::NotStarted);
+                        continue;
+                    }
+                    TimeoutState::PendingUntil(_) => {}
+                }
+                let state = probe.state();
+                if state == origin::DngKind::Pending {
+                    // Shouldn't happen if not expired, keep waiting safely.
+                    self.deferred_resets.insert(id, request);
                     continue;
                 }
-                if let (Some(expected_fp), Some(observed_fp)) = (request.fingerprint, probe.observed_fingerprint()) {
-                    if observed_fp != expected_fp {
-                        self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
-                        continue;
-                    }
-                }
-                match self.reset_token(id) {
-                    Ok(tok) if tok == request.token => {}
-                    Ok(_) => {
-                        self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
-                        continue;
-                    }
-                    Err(error) => {
-                        self.finish_batch_entry(batch_id, id, BatchOutcome::Error(error));
-                        continue;
-                    }
-                }
-                if self.current_id() != id
-                    && !crate::state::settings_eq(&settings_value(&row["settings"]), &request.expected_settings)
-                {
-                    self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                let Some(ev) = probe.exposure() else {
+                    let outcome = match state {
+                        origin::DngKind::Missing => BatchOutcome::Missing,
+                        _ => BatchOutcome::Unreadable,
+                    };
+                    self.finish_batch_entry(batch_id, id, outcome);
+                    continue;
+                };
+                if !self.read_only && self.current_id() != id {
+                    tx_batch.push((id, request, ev));
                     continue;
                 }
-            } else if self.current_id() != id {
-                if let Some(mem) = self.memory.get(&id) {
-                    if !crate::state::settings_eq(mem.settings(), &request.expected_settings) {
+                // Open photo or read-only library: handle individually.
+                if !self.read_only {
+                    let row = match self.catalog.photo(id as i64) {
+                        Ok(Some(row)) => row,
+                        Ok(None) => {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Deleted);
+                            continue;
+                        }
+                        Err(error) => {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Error(err(error)));
+                            continue;
+                        }
+                    };
+                    let row_path = Path::new(row["path"].as_str().unwrap_or_default());
+                    let row_fp = origin::fingerprint_of(&row["info"]);
+                    if row_path != request.path || row_fp != request.fingerprint {
                         self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
                         continue;
                     }
+                    if let (Some(expected_fp), Some(observed_fp)) =
+                        (request.fingerprint, probe.observed_fingerprint())
+                    {
+                        if observed_fp != expected_fp {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                            continue;
+                        }
+                    }
+                    match self.reset_token(id) {
+                        Ok(tok) if tok == request.token => {}
+                        Ok(_) => {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                            continue;
+                        }
+                        Err(error) => {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Error(error));
+                            continue;
+                        }
+                    }
+                } else if self.current_id() != id {
+                    if let Some(mem) = self.memory.get(&id) {
+                        if !crate::state::settings_eq(mem.settings(), &request.expected_settings) {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                            continue;
+                        }
+                    }
                 }
-            }
-            let Some(ev) = probe.exposure() else {
-                let outcome = match state {
-                    origin::DngKind::Missing => BatchOutcome::Missing,
-                    _ => BatchOutcome::Unreadable,
+                let mut base = request.start.settings;
+                base.set("exposure", ev);
+                let applied: Result<bool, String> = (|| match request.target {
+                    DeferredTarget::Whole => {
+                        if self.current_id() == id {
+                            self.edit.set_origin(base.clone());
+                            self.edit.pending_exposure = None;
+                            Ok(self.edit.reset_to(base, &request.label))
+                        } else {
+                            self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)
+                        }
+                    }
+                    DeferredTarget::Partial { keys, panels } => {
+                        let base_full = crate::state::full_reset_settings(base.clone());
+                        if self.current_id() == id {
+                            self.edit.set_origin(base);
+                            self.edit.pending_exposure = None;
+                            let next = super::apply_reset_keys(self.edit.settings(), &base_full, &keys, &panels);
+                            if !crate::state::settings_eq(self.edit.settings(), &next) {
+                                self.edit.replace(next, &request.label);
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        } else {
+                            let own = self.stored_settings(id)?;
+                            let next = super::apply_reset_keys(&own, &base_full, &keys, &panels);
+                            if !crate::state::settings_eq(&own, &next) {
+                                self.edit_photo(id, &next, &request.label)
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                    }
+                    DeferredTarget::Slider { slider, allowed } => {
+                        if self.current_id() == id {
+                            self.edit.set_origin(base);
+                            self.edit.pending_exposure = None;
+                            slider.apply_allowed(&mut self.edit, allowed.as_ref());
+                            if self.edit.commit(&request.label) {
+                                self.edit.mark_last_commit_slider(slider);
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        } else {
+                            let mut edit = EditState::new(self.stored_settings(id)?);
+                            edit.set_origin(base);
+                            slider.apply_allowed(&mut edit, allowed.as_ref());
+                            if edit.dirty() {
+                                self.edit_photo(id, edit.settings(), &request.label)
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                    }
+                })();
+                let outcome = match applied {
+                    Ok(true) => BatchOutcome::Changed,
+                    Ok(false) => BatchOutcome::Unchanged,
+                    Err(error) if error == "photo not found" => BatchOutcome::Deleted,
+                    Err(error) => BatchOutcome::Error(error),
                 };
                 self.finish_batch_entry(batch_id, id, outcome);
+                if budget.is_some() && self.current_id() == id && self.edit.has_journal() {
+                    break;
+                }
+            }
+
+            if tx_batch.is_empty() {
                 continue;
-            };
-            let mut base = request.start.settings;
-            base.set("exposure", ev);
-            let applied: Result<bool, String> = (|| match request.target {
-                DeferredTarget::Whole => {
-                    if self.current_id() == id {
-                        self.edit.set_origin(base.clone());
-                        self.edit.pending_exposure = None;
-                        Ok(self.edit.reset_to(base, &request.label))
-                    } else {
-                        self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)
+            }
+            // Write the chunk of non-open photos inside ONE immediate SQLite transaction while keeping each photo
+            // as its own complete undo step (history row + `undo:{id}`).
+            let mut outcomes: Vec<(u64, u64, BatchOutcome)> = Vec::with_capacity(tx_batch.len());
+            let tx_res = self.catalog.immediate(|| {
+                for &(id, ref request, ev) in &tx_batch {
+                    let Some(row) = self.catalog.photo(id as i64)? else {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Deleted));
+                        continue;
+                    };
+                    let row_path = Path::new(row["path"].as_str().unwrap_or_default());
+                    let row_fp = origin::fingerprint_of(&row["info"]);
+                    if row_path != request.path || row_fp != request.fingerprint {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Cancelled));
+                        continue;
                     }
-                }
-                DeferredTarget::Partial { keys, panels } => {
-                    let base_full = crate::state::full_reset_settings(base.clone());
-                    if self.current_id() == id {
-                        self.edit.set_origin(base);
-                        self.edit.pending_exposure = None;
-                        let next = super::apply_reset_keys(self.edit.settings(), &base_full, &keys, &panels);
-                        if !crate::state::settings_eq(self.edit.settings(), &next) {
-                            self.edit.replace(next, &request.label);
-                            Ok(true)
-                        } else {
-                            Ok(false)
-                        }
-                    } else {
-                        let own = self.stored_settings(id)?;
-                        let next = super::apply_reset_keys(&own, &base_full, &keys, &panels);
-                        if !crate::state::settings_eq(&own, &next) {
-                            self.edit_photo(id, &next, &request.label)
-                        } else {
-                            Ok(false)
+                    if let (Some(expected_fp), Some(observed_fp)) = (
+                        request.fingerprint,
+                        request.start.pending.as_ref().and_then(origin::DngExposure::observed_fingerprint),
+                    ) {
+                        if observed_fp != expected_fp {
+                            outcomes.push((request.batch_id, id, BatchOutcome::Cancelled));
+                            continue;
                         }
                     }
+                    let token: Option<String> = {
+                        use rusqlite::OptionalExtension;
+                        self.catalog
+                            .connection()
+                            .query_row("SELECT token FROM preview_state WHERE photo_id=?", [id as i64], |r| r.get(0))
+                            .optional()?
+                    };
+                    if token != request.token {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Cancelled));
+                        continue;
+                    }
+                    let own = settings_value(&row["settings"]);
+                    if !crate::state::settings_eq(&own, &request.expected_settings) {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Cancelled));
+                        continue;
+                    }
+                    let mut base = request.start.settings.clone();
+                    base.set("exposure", ev);
+                    let Some(next) = Self::compute_deferred_target(&own, base, &request.target) else {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Unchanged));
+                        continue;
+                    };
+                    let previous = row["settings"].clone();
+                    let new = stored(&next);
+                    if grainy_catalog::json::equivalent(&previous, &new) {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Unchanged));
+                        continue;
+                    }
+                    let mut state =
+                        self.catalog.preference(&format!("undo:{id}"), json!({"undo": [], "redo": []}))?;
+                    let mut undo = state.get("undo").and_then(Value::as_array).cloned().unwrap_or_default();
+                    undo.push(previous);
+                    let skip = undo.len().saturating_sub(crate::state::UNDO_LIMIT);
+                    state["undo"] = Value::Array(undo.split_off(skip));
+                    state["redo"] = json!([]);
+                    self.catalog.edit(id as i64, &next, &request.label)?;
+                    self.catalog.save_preference(&format!("undo:{id}"), &state)?;
+                    outcomes.push((request.batch_id, id, BatchOutcome::Changed));
                 }
-                DeferredTarget::Slider { slider, allowed } => {
-                    if self.current_id() == id {
-                        self.edit.set_origin(base);
-                        self.edit.pending_exposure = None;
-                        slider.apply_allowed(&mut self.edit, allowed.as_ref());
-                        if self.edit.commit(&request.label) {
-                            self.edit.mark_last_commit_slider(slider);
-                            Ok(true)
-                        } else {
-                            Ok(false)
+                Ok(())
+            });
+            match tx_res {
+                Ok(()) => {
+                    for (batch_id, id, outcome) in outcomes {
+                        if matches!(outcome, BatchOutcome::Changed) {
+                            self.bump(id);
                         }
-                    } else {
-                        let mut edit = EditState::new(self.stored_settings(id)?);
-                        edit.set_origin(base);
-                        slider.apply_allowed(&mut edit, allowed.as_ref());
-                        if edit.dirty() {
-                            self.edit_photo(id, edit.settings(), &request.label)
-                        } else {
-                            Ok(false)
-                        }
+                        self.finish_batch_entry(batch_id, id, outcome);
                     }
                 }
-            })();
-            let outcome = match applied {
-                Ok(true) => BatchOutcome::Changed,
-                Ok(false) => BatchOutcome::Unchanged,
-                Err(error) if error == "photo not found" => BatchOutcome::Deleted,
-                Err(error) => BatchOutcome::Error(error),
-            };
-            self.finish_batch_entry(batch_id, id, outcome);
+                Err(error) => {
+                    let message = err(error);
+                    for (id, request, _) in tx_batch {
+                        self.finish_batch_entry(request.batch_id, id, BatchOutcome::Error(message.clone()));
+                    }
+                }
+            }
         }
     }
 
@@ -1461,7 +1664,15 @@ impl Document for CatalogDocument {
     }
 
     fn set_origin_waker(&mut self, waker: crate::render::Waker) {
-        self.origin_waker = Some(waker);
+        self.origin_waker = Some(waker.clone());
+        if let Some(pending) = &mut self.edit.pending_exposure {
+            pending.add_waker(waker.clone());
+        }
+        for req in self.deferred_resets.values_mut() {
+            if let Some(pending) = &mut req.start.pending {
+                pending.add_waker(waker.clone());
+            }
+        }
     }
 
     fn origin_ready_to_poll(&self) -> bool {
@@ -1474,7 +1685,7 @@ impl Document for CatalogDocument {
         let now = self.now();
         self.deferred_resets.iter().any(|(&id, req)| {
             self.is_deferred_cancelled(id, req)
-                || now >= req.deadline
+                || !matches!(self.deferred_timeout_state(req, now), TimeoutState::PendingUntil(_))
                 || req.start.pending.as_ref().is_none_or(|p| !p.is_pending())
         })
     }
@@ -1484,7 +1695,13 @@ impl Document for CatalogDocument {
             return None;
         }
         let now = self.now();
-        self.deferred_resets.values().map(|req| req.deadline.saturating_duration_since(now)).min()
+        self.deferred_resets
+            .values()
+            .map(|req| match self.deferred_timeout_state(req, now) {
+                TimeoutState::PendingUntil(limit) => limit.saturating_duration_since(now),
+                TimeoutState::ReadTimedOut | TimeoutState::NeverStartedStalled => Duration::ZERO,
+            })
+            .min()
     }
 
     fn track_reset_batch(&mut self, label: &str, changed: &[u64], waiting: &[u64], errors: &[String]) {
@@ -1518,6 +1735,7 @@ impl Document for CatalogDocument {
                 waiting: waiting_set,
                 finished: 0,
                 timed_out: 0,
+                not_started: 0,
                 missing: 0,
                 unreadable: 0,
                 errors: errors.to_vec(),
@@ -1557,7 +1775,11 @@ impl Document for CatalogDocument {
     }
 
     fn flush(&mut self) -> Result<(), String> {
-        self.poll_resets();
+        self.flush_budgeted(None)
+    }
+
+    fn flush_budgeted(&mut self, budget: Option<Duration>) -> Result<(), String> {
+        self.poll_resets(budget);
         let Some(id) = self.open.as_ref().map(|o| o.id) else { return Ok(()) };
         if !self.edit.has_journal() {
             return Ok(());
@@ -1637,7 +1859,7 @@ impl Document for CatalogDocument {
                 .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
         } else {
             let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
-            self.read_origin(&row)?
+            self.read_origin_with(&row, origin::ProbePriority::Normal)?
         };
         if let Some(mut start) = start {
             if let Some(probe) = start.pending.take() {
@@ -1650,7 +1872,9 @@ impl Document for CatalogDocument {
                     let probe = if probe.is_pending() {
                         probe
                     } else {
-                        let fresh = probe.reprobe();
+                        let priority =
+                            if current { origin::ProbePriority::High } else { origin::ProbePriority::Normal };
+                        let fresh = probe.reprobe(priority);
                         if current {
                             self.edit.pending_exposure = Some(fresh.clone());
                         }
@@ -1693,7 +1917,7 @@ impl Document for CatalogDocument {
                 .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
         } else {
             let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
-            self.read_origin(&row)?
+            self.read_origin_with(&row, origin::ProbePriority::Normal)?
         };
         let Some(mut start) = start else {
             self.cancel_deferred(id);
@@ -1743,7 +1967,9 @@ impl Document for CatalogDocument {
                     let probe = if probe.is_pending() {
                         probe
                     } else {
-                        let fresh = probe.reprobe();
+                        let priority =
+                            if current { origin::ProbePriority::High } else { origin::ProbePriority::Normal };
+                        let fresh = probe.reprobe(priority);
                         if current {
                             self.edit.pending_exposure = Some(fresh.clone());
                         }
@@ -1796,7 +2022,7 @@ impl Document for CatalogDocument {
                 .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
         } else {
             let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
-            self.read_origin(&row)?
+            self.read_origin_with(&row, origin::ProbePriority::Normal)?
         };
         if let Some(mut start) = start {
             if slider.key == "exposure" {
@@ -1810,7 +2036,9 @@ impl Document for CatalogDocument {
                         let probe = if probe.is_pending() {
                             probe
                         } else {
-                            let fresh = probe.reprobe();
+                            let priority =
+                                if current { origin::ProbePriority::High } else { origin::ProbePriority::Normal };
+                            let fresh = probe.reprobe(priority);
                             if current {
                                 self.edit.pending_exposure = Some(fresh.clone());
                             }

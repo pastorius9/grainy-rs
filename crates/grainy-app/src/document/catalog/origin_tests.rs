@@ -1370,7 +1370,7 @@ fn p4_hung_drive_does_not_delay_other_photos_and_pool_queue_stays_bounded() {
     assert_eq!(cx.doc.stored_settings_of(hung1_id).unwrap().f64("exposure"), -2.0);
 
     // 2) Hung drive 2 occupies worker 1 -> ALL workers are now stuck.
-    // Enqueue 8 more resets: queue size MUST stay bounded at capacity (3)!
+    // Enqueue 8 more resets: every wanted request stays queued without dropping, and none time out early.
     assert_eq!(cx.doc.reset_photo(hung2_id, "보정 초기화").unwrap(), crate::document::ResetOutcome::Waiting);
     {
         let (m, cv) = &*stuck_count;
@@ -1381,14 +1381,15 @@ fn p4_hung_drive_does_not_delay_other_photos_and_pool_queue_stays_bounded() {
     }
     for &id in &overflow_ids {
         assert_eq!(cx.doc.reset_photo(id, "보정 초기화").unwrap(), crate::document::ResetOutcome::Waiting);
-        assert!(pool.queue_len() <= 3, "bounded queue grew past capacity: {}", pool.queue_len());
     }
+    assert_eq!(pool.queue_len(), overflow_ids.len(), "every wanted request stays queued");
     cx.doc.track_reset_batch("보정 초기화", &[], &overflow_ids, &[]);
 
-    // Advance fake clock past 10s -> all remaining resets hit the time limit and show the timeout message!
+    // Advance fake clock past 10s with no reader finishing -> all 8 never-started resets fail with truthful message!
     *now.lock().unwrap() += Duration::from_secs(10);
     cx.flush();
-    assert_eq!(cx.status(), "8장의 원본 파일이 응답하지 않아 초기화하지 못했습니다.");
+    assert_eq!(cx.status(), "다른 원본 파일이 응답하지 않아 8장을 초기화하지 못했습니다.");
+    assert_eq!(pool.queue_len(), 0, "timed-out requests are removed from the pool queue");
     for &id in &overflow_ids {
         assert_eq!(cx.doc.stored_settings_of(id).unwrap().f64("exposure"), -2.0);
     }
