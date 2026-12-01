@@ -55,17 +55,9 @@ const CROP: [&str; 4] = ["crop", "rotation", "straighten", "flip"];
 /// switches in `panels_off`, because `panels_of` only carries panels owned by the selected keys.
 pub const DEFAULT_EXCLUDED_GROUPS: [&str; 3] = ["크롭·회전", "마스크", "복구"];
 
-/// The app's default copy/sync set: `grainy_service::edits::copy_keys(None)` without masks (`마스크`) and
-/// healing (`복구`), so default Sync and Paste do not erase a target photo's masks and healing.
-/// Kept separate from `grainy_service::edits::copy_keys(None)` so MCP `copy_from` without `groups` is unchanged.
+/// App and MCP share the same default; explicit group choices still copy empty lists.
 pub fn default_copy_keys() -> BTreeSet<String> {
-    let mut keys = grainy_service::edits::copy_keys(None).unwrap_or_default();
-    for title in DEFAULT_EXCLUDED_GROUPS {
-        for key in group(title) {
-            keys.remove(*key);
-        }
-    }
-    keys
+    grainy_service::edits::copy_keys(None).unwrap_or_default()
 }
 
 /// What the feature keeps between frames (`LibraryManager.copy_keys` / `auto_sync`, `MainWindow.copy_crop`,

@@ -1347,34 +1347,9 @@ fn previous_edits_and_undo_redo_history_preserve_exact_masks_and_healing() {
 }
 
 #[test]
-fn mcp_service_default_copy_keys_remain_unchanged() {
-    let service_default = grainy_service::edits::copy_keys(None).unwrap();
-    let app_default = sync::default_copy_keys();
-
-    assert!(service_default.contains("masks"), "MCP/service default keeps masks unchanged");
-    assert!(service_default.contains("retouch"), "MCP/service default keeps retouch unchanged");
-    assert!(!app_default.contains("masks"), "app default omits masks");
-    assert!(!app_default.contains("retouch"), "app default omits retouch");
-
-    let diff: Vec<&str> = service_default.difference(&app_default).map(String::as_str).collect();
-    assert_eq!(diff, ["masks", "retouch"]);
-    assert!(app_default.difference(&service_default).next().is_none());
-
-    // Confirm service copied_settings(None) still copies masks and retouch as before.
-    let mut source = grainy_core::defaults();
-    source.set("exposure", 0.5);
-    let mut target = grainy_core::defaults();
-    target.set("masks", sample_masks_one());
-    target.set("retouch", sample_retouch_one());
-    let pasted = grainy_service::edits::copied_settings(
-        &Value::Object(source.0),
-        &Value::Object(target.0),
-        &json!({}),
-        &service_default,
-        &grainy_service::Plain,
-    )
-    .unwrap();
-    assert_eq!(pasted["exposure"], json!(0.5));
-    assert_eq!(pasted["masks"], json!([]));
-    assert_eq!(pasted["retouch"], json!([]));
+fn app_and_mcp_share_the_default_copy_set() {
+    let keys = grainy_service::edits::copy_keys(None).unwrap();
+    assert_eq!(keys, sync::default_copy_keys());
+    assert!(!keys.contains("masks"));
+    assert!(!keys.contains("retouch"));
 }

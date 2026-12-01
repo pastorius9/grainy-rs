@@ -365,6 +365,11 @@ pub fn raw_retarget(settings: &Value, info: &Value, fitting: &dyn Fitting) -> Re
     Ok(Value::Object(result))
 }
 
+/// The inclusion flag in every version of the native catalog format is the list itself.
+pub fn preset_includes(preset: &Value, key: &str) -> bool {
+    preset.get(key).and_then(Value::as_array).is_some_and(|items| !items.is_empty())
+}
+
 /// Port of `photo_service.preset_settings`: settings after applying a preset as the Presets panel does. `record`
 /// needs `path` and `info`.
 pub fn preset_settings(preset: &Value, settings: &Value, record: &Value, fitting: &dyn Fitting) -> Result<Value> {
@@ -377,6 +382,26 @@ pub fn preset_settings(preset: &Value, settings: &Value, record: &Value, fitting
         .lens(&value, info)
         .map_err(|LensMismatch| service("the preset's lens profile does not fit this photo's lens"))?;
     let mut value = object(&raw_retarget(&value, info, fitting)?)?.clone();
+    // Built-ins have empty lists. Old and new saved presets opt in independently
+    // with a nonempty list. Adobe resolution already starts from the photo.
+    if preset.get("_adobe_preset").is_none() {
+        for (key, panel) in [("masks", "masks"), ("retouch", "healing")] {
+            if preset_includes(preset, key) {
+                continue;
+            }
+            if let Some(own) = settings.get(key) {
+                value.insert(key.into(), own.clone());
+            }
+            let disabled = settings["panels_off"].as_array().is_some_and(|off| off.iter().any(|p| p == panel));
+            if let Some(off) = value.get_mut("panels_off").and_then(Value::as_array_mut) {
+                if disabled && !off.iter().any(|p| p == panel) {
+                    off.push(panel.into());
+                } else if !disabled {
+                    off.retain(|p| p != panel);
+                }
+            }
+        }
+    }
     for key in GEOMETRY {
         let kept = settings.get(key).ok_or_else(|| Error::Key(format!("'{key}'")))?;
         value.insert(key.into(), kept.clone());
@@ -405,7 +430,7 @@ pub fn copy_keys(groups: Option<&[String]>) -> Result<BTreeSet<String>> {
             Ok(grainy_catalog::settings(&Value::Object(Map::new()))?
                 .0
                 .keys()
-                .filter(|k| !crop.contains(&k.as_str()) && *k != "panels_off")
+                .filter(|k| !crop.contains(&k.as_str()) && !matches!(k.as_str(), "panels_off" | "masks" | "retouch"))
                 .cloned()
                 .chain(std::iter::once("ai_denoise".to_owned()))
                 .collect())
