@@ -20,7 +20,7 @@ pub fn develop_column(ui: &mut Ui, cx: &mut AppContext, panels: &mut [Box<dyn Pa
     ui.spacing_mut().interact_size.y = if compact_h { 22.0 } else { 24.0 };
     ui.spacing_mut().button_padding = Vec2::new(7.0, 3.0);
     let footer = EguiPanel::bottom("develop_footer")
-        .frame(Frame::new().inner_margin(Margin { left: 12, right: 15, top: if compact_h { 5 } else { 7 }, bottom: 2 }))
+        .frame(Frame::new().inner_margin(Margin { left: 12, right: 15, top: if compact_h { 5 } else { 6 }, bottom: 2 }))
         .show_separator_line(false)
         .resizable(false)
         .show(ui, |ui| {
@@ -145,7 +145,7 @@ fn histogram_adjustments(ui: &mut Ui, cx: &mut AppContext, rect: Rect, hdr: bool
 /// The histogram of the picture on screen (`Histogram.paintEvent`) with the two clipping buttons.
 fn histogram(ui: &mut Ui, cx: &mut AppContext, compact_h: bool) {
     let width = ui.available_width().max(24.0);
-    let height = if compact_h { 54.0 } else { 74.0 };
+    let height = if compact_h { 54.0 } else { 70.0 };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(5), t::HISTOGRAM_BG);
@@ -407,8 +407,8 @@ fn panel(
             .inner_margin(Margin {
                 left: 12,
                 right: 8,
-                top: if compact_h { 2 } else { 4 },
-                bottom: if compact_h { 3 } else { 5 },
+                top: if compact_h { 2 } else { 3 },
+                bottom: if compact_h { 3 } else { 3 },
             })
             .show(ui, |ui| {
                 ui.set_width((width - 20.0).max(20.0));

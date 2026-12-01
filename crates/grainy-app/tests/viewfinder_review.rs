@@ -136,6 +136,18 @@ fn review_screens() {
             h.ctx.read_response(id("saturation")).unwrap().interact_rect,
             first.width()
         );
+        let row_pitch = second_val.top() - first_val.top();
+        if hgt >= 900. {
+            assert_eq!(row_pitch, 27.0, "{suffix} normal slider pitch");
+            assert_eq!(film.height(), 25.0, "{suffix} closed panel header height");
+            if w >= 1900. {
+                assert!(hidden_names.len() <= 1, "{suffix} hidden closed panels: {hidden_names:?}");
+            } else {
+                assert!(hidden_names.len() <= 4, "{suffix} hidden closed panels: {hidden_names:?}");
+            }
+        } else {
+            assert_eq!(row_pitch, 24.0, "{suffix} compact slider pitch");
+        }
         h.ctx.memory_mut(|m| m.request_focus(id("shadows")));
         shot(&mut h, &dir, &format!("develop-{suffix}"));
         if !full_suite {

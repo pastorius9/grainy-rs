@@ -427,9 +427,9 @@ pub fn section(ui: &mut Ui, text: &str) {
     let compact_h = t::compact_height(ui.ctx());
     let (above, below) = if t::in_develop_column(ui) {
         if compact_h {
-            (5.0, 2.0)
+            (4.0, 2.0)
         } else {
-            (8.0, 4.0)
+            (7.0, 5.0)
         }
     } else {
         (10.0, 4.0)
@@ -519,7 +519,7 @@ pub fn foldout(ui: &mut Ui, title: &str, open: &mut bool) -> Response {
         if compact_h {
             19.0
         } else {
-            22.0
+            21.0
         }
     } else {
         28.0
