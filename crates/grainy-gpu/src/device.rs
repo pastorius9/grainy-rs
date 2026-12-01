@@ -1217,7 +1217,8 @@ impl<'a> Batch<'a> {
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
-        if self.pending == 0 && !std::thread::panicking() {
+        let foreground = Arc::ptr_eq(&self.pools, &self.gpu.batch_buffers);
+        if !std::thread::panicking() && (self.pending == 0 || (foreground && self.gpu.check().is_ok())) {
             self.return_resources();
         }
     }
@@ -1551,5 +1552,40 @@ mod tests {
         let replacement = Gpu::with_adapter(AdapterKind::Hardware).unwrap().unwrap();
         assert_eq!(replacement.readback(&replacement.upload(&image).unwrap()).unwrap(), image);
         assert!(replacement.readback(&frame).is_err());
+    }
+
+    #[test]
+    fn foreground_fallback_with_pending_work_returns_buffers_to_pool() {
+        let Some(g) = Gpu::with_adapter(AdapterKind::Hardware).expect("GPU initialization") else {
+            eprintln!("SKIP foreground fallback pool test: no adapter");
+            return;
+        };
+        let image = grainy_testkit::input("colours");
+        let mut resident = Resident::new(&g, &image).unwrap();
+        // Film look dispatches FILM_BASE into the foreground Batch before params::tone returns Ok(None)
+        // on the 1-point tone curve (CPU fallback with pending > 0 and no device error).
+        let mut s = grainy_core::defaults();
+        s.set("film_look", "kodak-portra-400");
+        s.set("curve", serde_json::json!([[0.0, 0.0]]));
+
+        for _ in 0..6 {
+            let res = g.develop_resident_prefix(&mut resident, &s, 1.0, true).unwrap();
+            assert_eq!(res.fallback, Some(crate::CpuStage::Tone));
+            assert!(res.frame.is_none());
+        }
+        let outputs = g.batch_buffers.outputs.lock().unwrap();
+        let slabs = g.batch_buffers.slabs.lock().unwrap();
+        assert!(
+            outputs.reuses >= 5 && outputs.allocations <= 3,
+            "expected foreground fallback output buffers to be reused (allocations={}, reuses={})",
+            outputs.allocations,
+            outputs.reuses
+        );
+        assert!(
+            slabs.reuses >= 5 && slabs.allocations == 1,
+            "expected foreground fallback parameter slabs to be reused (allocations={}, reuses={})",
+            slabs.allocations,
+            slabs.reuses
+        );
     }
 }
