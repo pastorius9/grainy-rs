@@ -263,9 +263,12 @@ impl Drop for Worker {
 
 impl Renderer for Worker {
     fn set_library(&mut self, library: Option<PathBuf>) {
-        if self.shared.library == library {
-            return;
+        if self.shared.library != library {
+            self.replace_document(library);
         }
+    }
+
+    fn replace_document(&mut self, library: Option<PathBuf>) {
         self.shared.stop();
         let gpu = self.shared.gpu.as_ref().map(|c| crate::gpu_worker::Control::new(c.requested()));
         let next = Self::start(gpu, self.shared.shared_wgpu.clone(), library);
@@ -598,6 +601,15 @@ mod idle_tile_tests {
     }
 
     #[test]
+    fn reopening_the_same_document_retires_its_worker_and_pending_replies() {
+        let mut worker = Worker::new();
+        let old = worker.shared.clone();
+        worker.replace_document(None);
+        assert!(old.shutdown.load(Ordering::Acquire));
+        assert!(!Arc::ptr_eq(&old, &worker.shared));
+    }
+
+    #[test]
     fn repeated_views_arm_once_and_display_changes_cancel_in_flight_work() {
         let mut worker = Worker::with_gpu(true);
         worker.last_preview = Some(fit());
@@ -772,6 +784,9 @@ impl ZoomSource {
     }
 
     fn start(slot: &Arc<Self>, shared: &Arc<Shared>) -> bool {
+        if slot.started.load(Ordering::Acquire) {
+            return true;
+        }
         // A RAW unpack cannot be cancelled. Limit all open libraries to one speculative decode.
         static BUSY: AtomicBool = AtomicBool::new(false);
         static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();

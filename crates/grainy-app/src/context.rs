@@ -394,7 +394,7 @@ impl AppContext {
         }
         crate::folder_watch::shutdown(self);
         self.jobs.join_kind(crate::python_import::FILES_JOB);
-        self.renderer.set_library(doc.asset_folder());
+        self.renderer.replace_document(doc.asset_folder());
         self.doc = doc;
         self.document_generation += 1;
         self.requests += 1;
