@@ -639,21 +639,22 @@ fn border_crop(cx: &mut AppContext, _: &Invocation) {
                 .collect();
             commit_pending(cx);
             let count = found.len();
+            let mut changed = Vec::new();
             if !found.is_empty() {
                 let (rows, values): (Vec<Value>, Vec<Settings>) = found.into_iter().unzip();
                 match apply_edits(cx, &rows, values, "스캔 테두리 자동 자르기") {
-                    Ok(ids) if ids.iter().any(|id| *id != cx.doc.current_id() as i64) => return,
-                    Ok(_) => {}
+                    Ok(ids) => changed = ids.into_iter().map(|id| id as u64).collect(),
                     Err(error) => {
                         failed(cx, &error);
                         return;
                     }
                 }
             }
-            cx.status = tr_with(
+            let result = tr_with(
                 "스캔 테두리: {0}장 자름 · {1}장은 테두리를 찾지 못함",
                 &[&thousands(count), &thousands(records.len() - count)],
             );
+            super::edit::batch_result(cx, result, &changed);
         },
     );
 }

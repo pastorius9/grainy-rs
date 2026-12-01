@@ -60,21 +60,35 @@ pub(crate) fn keep_batch_notice(cx: &mut AppContext) {
 
 /// Report the actual writes. Loose files and read-only libraries keep per-photo Undo in memory.
 pub(crate) fn batch_status(cx: &mut AppContext, label: &str, changed: &[u64]) {
-    let recovery = if cx.doc.library_folder().is_some() {
+    let recovery = recovery(cx);
+    batch_status_with(cx, label, changed, recovery);
+}
+
+/// Report a command's own result, with the Undo advice when another photo changed.
+pub(crate) fn batch_result(cx: &mut AppContext, result: String, changed: &[u64]) {
+    let recovery = recovery(cx);
+    batch_message(cx, result, changed, recovery);
+}
+
+fn recovery(cx: &AppContext) -> &'static str {
+    if cx.doc.library_folder().is_some() {
         "다른 사진은 각 사진의 보정 기록에서 복원하세요."
     } else {
         "다른 사진은 한 장씩 열어 실행 취소하세요."
-    };
-    batch_status_with(cx, label, changed, recovery);
+    }
 }
 
 pub(crate) fn batch_status_with(cx: &mut AppContext, label: &str, changed: &[u64], recovery: &str) {
     let count = crate::dialogs::dust::thousands(changed.len());
-    let mut status = if changed.len() == 1 {
+    let status = if changed.len() == 1 {
         tr_with("{0} · 1장 변경", &[&tr(label)])
     } else {
         tr_with("{0} · {1}장 변경", &[&tr(label), &count])
     };
+    batch_message(cx, status, changed, recovery);
+}
+
+fn batch_message(cx: &mut AppContext, mut status: String, changed: &[u64], recovery: &str) {
     if changed.iter().any(|id| *id != cx.doc.current_id()) {
         status.push_str(" · ");
         status.push_str(&tr("실행 취소는 열린 사진에만 적용됩니다."));

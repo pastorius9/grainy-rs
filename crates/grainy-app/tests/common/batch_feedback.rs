@@ -20,6 +20,7 @@ impl Before {
         let count = changed.len();
         let selected = cx.doc.selected_indices().len();
         let other = changed.iter().any(|id| *id != cx.doc.current_id());
+        const ADVICE: &str = " · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 각 사진의 보정 기록에서 복원하세요.";
         let label = match action {
             "paste" => {
                 assert_eq!(legacy, format!("{selected}장에 보정값을 적용했습니다."));
@@ -48,7 +49,8 @@ impl Before {
                     legacy,
                     format!("스캔 테두리: {count}장 자름 · {}장은 테두리를 찾지 못함", selected - count)
                 );
-                "스캔 테두리 자동 자르기"
+                // The whole Python result stays, followed by the Undo advice.
+                return format!("{legacy}{ADVICE}");
             }
             "previous" | "camera" | "auto_tone" | "auto_color" | "auto_white" | "match_exposure"
             | "invert_negatives" | "invert_roll" | "update_process"
@@ -62,8 +64,7 @@ impl Before {
         };
         let mut message = format!("{label} · {count}장 변경");
         if other {
-            message
-                .push_str(" · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 각 사진의 보정 기록에서 복원하세요.");
+            message.push_str(ADVICE);
         }
         message
     }

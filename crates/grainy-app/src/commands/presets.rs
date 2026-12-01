@@ -709,8 +709,10 @@ fn sync_native_targets(
         values.push(value);
     }
     let mut changed = cx.doc.edit_photos_batch_own(&targets, &values, "Auto Sync")?;
+    // Remember what storage returns, so a value it adjusts never looks like an independent edit.
     for (id, value) in targets.into_iter().zip(values) {
-        applied.peers.get_mut(&id).unwrap().last = normalized(&value.0);
+        let last = cx.doc.stored_settings_of(id).unwrap_or_else(|_| normalized(&value.0));
+        applied.peers.get_mut(&id).unwrap().last = last;
     }
     if !changed.is_empty() {
         if open_changed {
