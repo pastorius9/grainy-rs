@@ -37,9 +37,14 @@ impl IdleWork {
     }
 }
 
+struct IdleTile {
+    work: Arc<IdleWork>,
+    pools: Arc<BatchBuffers>,
+}
+
 thread_local! {
     // Only the worker running the optional tile uses one dispatch per submission.
-    static IDLE_TILE: std::cell::RefCell<Option<Arc<IdleWork>>> = const { std::cell::RefCell::new(None) };
+    static IDLE_TILE: std::cell::RefCell<Option<IdleTile>> = const { std::cell::RefCell::new(None) };
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -98,12 +103,29 @@ pub struct Gpu {
     pub(crate) empty_stats: wgpu::Buffer,
     pub(crate) wavelet_taps: wgpu::Buffer,
     pub(crate) box2_taps: wgpu::Buffer,
-    outputs: Arc<Mutex<Pool>>,
     staging: Arc<Mutex<Pool>>,
+    batch_buffers: Arc<BatchBuffers>,
+    pub(crate) film_stocks: Mutex<HashMap<String, Arc<wgpu::Buffer>>>,
+}
+
+// A preparation owns its pools until it finishes. Resident frame leases use weak
+// parent references, so retired tiles cannot refill the foreground device pools.
+struct BatchBuffers {
+    outputs: Arc<Mutex<Pool>>,
     slabs: Arc<Mutex<Pool>>,
     reduce_scratch: Arc<Mutex<Pool>>,
     reduce_profiles: Arc<Mutex<Pool>>,
-    pub(crate) film_stocks: Mutex<HashMap<String, Arc<wgpu::Buffer>>>,
+}
+
+impl BatchBuffers {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            outputs: Pool::new(1024 * 1024 * 1024, 16),
+            slabs: Pool::new(4 * 1024 * 1024, 8),
+            reduce_scratch: Pool::new(4 * 1024 * 1024, 4),
+            reduce_profiles: Pool::new(64 * 1024, 8),
+        })
+    }
 }
 
 impl Gpu {
@@ -462,7 +484,9 @@ impl Gpu {
         )?;
         let box2_taps = init_static("box(2) kernel", &[[0.2, 0.0]; 5])?;
         let gpu = Self {
-            time_batches: device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+            time_batches: device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
                 && std::env::var("GRAINY_BENCH_GPU_TIME").as_deref() == Ok("1"),
             empty_storage,
             empty_lut,
@@ -484,11 +508,8 @@ impl Gpu {
             present_layout,
             laplacian_pipelines,
             laplacian_layout,
-            outputs: Pool::new(1024 * 1024 * 1024, 16),
             staging: Pool::new(512 * 1024 * 1024, 2),
-            slabs: Pool::new(4 * 1024 * 1024, 8),
-            reduce_scratch: Pool::new(4 * 1024 * 1024, 4),
-            reduce_profiles: Pool::new(64 * 1024, 8),
+            batch_buffers: BatchBuffers::new(),
             film_stocks: Mutex::new(HashMap::new()),
         };
         if own_callbacks {
@@ -525,7 +546,7 @@ impl Gpu {
 
     /// Fence each dispatch of an interruptible background tile. Keep the ordinary
     /// batch and its resources intact so table offsets and arithmetic stay identical.
-    pub fn while_idle<T>(&self, work_state: Arc<IdleWork>, work: impl FnOnce() -> T) -> T {
+    pub fn while_idle<T>(&self, work_state: Arc<IdleWork>, work: impl FnOnce() -> Option<T>) -> Option<T> {
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -533,8 +554,19 @@ impl Gpu {
             }
         }
         let _reset = Reset;
-        IDLE_TILE.with(|slot| slot.replace(Some(work_state)));
-        work()
+        IDLE_TILE.with(|slot| slot.replace(Some(IdleTile { work: work_state, pools: BatchBuffers::new() })));
+        // Native wgpu scopes are thread-local. A failed optional allocation and any
+        // dependent invalid commands must never reach the shared window's error handler.
+        let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = work();
+        let errors = [validation, internal, oom].map(|scope| pollster::block_on(scope.pop()));
+        if errors.iter().any(Option::is_some) {
+            grainy_core::timing::preview_event("idle_tile_device_error", 0);
+            return None;
+        }
+        result
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -716,6 +748,7 @@ pub(crate) struct Batch<'a> {
     pub(crate) gpu: &'a Gpu,
     encoder: wgpu::CommandEncoder,
     outputs: Arc<BatchPool>,
+    pools: Arc<BatchBuffers>,
     slab: Option<wgpu::Buffer>,
     slab_cap: usize,
     slab_bytes: Vec<u8>,
@@ -727,10 +760,12 @@ pub(crate) struct Batch<'a> {
 
 impl<'a> Batch<'a> {
     pub(crate) fn new(gpu: &'a Gpu) -> Self {
+        let pools = IDLE_TILE.with_borrow(|slot| slot.as_ref().map_or(&gpu.batch_buffers, |s| &s.pools).clone());
         Self {
             gpu,
             encoder: gpu.device.create_command_encoder(&Default::default()),
-            outputs: BatchPool::new(&gpu.outputs),
+            outputs: BatchPool::new(&pools.outputs),
+            pools,
             slab: None,
             slab_cap: 0,
             slab_bytes: Vec::new(),
@@ -761,7 +796,7 @@ impl<'a> Batch<'a> {
                 mapped_at_creation: false,
             };
             let buf = if cap == SLAB_BYTES {
-                self.gpu.slabs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(&self.gpu.device, &desc)
+                self.pools.slabs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(&self.gpu.device, &desc)
             } else {
                 self.gpu.device.create_buffer(&desc)
             };
@@ -801,7 +836,7 @@ impl<'a> Batch<'a> {
     }
 
     pub(crate) fn alloc_profile(&mut self) -> wgpu::Buffer {
-        let buf = self.gpu.reduce_profiles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(
+        let buf = self.pools.reduce_profiles.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(
             &self.gpu.device,
             &wgpu::BufferDescriptor {
                 label: Some("Grainy wavelet profile"),
@@ -817,7 +852,7 @@ impl<'a> Batch<'a> {
     fn ensure_scratch(&mut self) -> wgpu::Buffer {
         self.scratch
             .get_or_insert_with(|| {
-                self.gpu.reduce_scratch.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(
+                self.pools.reduce_scratch.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take(
                     &self.gpu.device,
                     &wgpu::BufferDescriptor {
                         label: Some("Grainy reduction scratch"),
@@ -1091,19 +1126,19 @@ impl<'a> Batch<'a> {
         self.outputs.commit();
         if let Some(slab) = self.slab.take() {
             if slab.size() == SLAB_BYTES {
-                self.gpu.slabs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(slab);
+                self.pools.slabs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(slab);
             }
         }
         for (slab, _) in self.retired_slabs.drain(..) {
             if slab.size() == SLAB_BYTES {
-                self.gpu.slabs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(slab);
+                self.pools.slabs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(slab);
             }
         }
         if let Some(scratch) = self.scratch.take() {
-            self.gpu.reduce_scratch.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(scratch);
+            self.pools.reduce_scratch.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(scratch);
         }
         if !self.profiles.is_empty() {
-            let mut pool = self.gpu.reduce_profiles.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut pool = self.pools.reduce_profiles.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             for buf in self.profiles.drain(..) {
                 pool.put(buf);
             }
@@ -1136,7 +1171,8 @@ impl<'a> Batch<'a> {
 
     fn yield_idle_dispatch(&mut self) -> Result<()> {
         IDLE_TILE.with_borrow(|slot| {
-            if let Some(work) = slot {
+            if let Some(idle) = slot {
+                let work = &idle.work;
                 if work.cancelled() {
                     return Err(Error::Input("idle tile superseded".into()));
                 }
@@ -1166,7 +1202,7 @@ impl<'a> Batch<'a> {
         self.gpu.check()?;
         self.submit_pending();
         self.return_resources();
-        self.outputs = BatchPool::new(&self.gpu.outputs);
+        self.outputs = BatchPool::new(&self.pools.outputs);
         let _ = self.gpu.device.poll(wgpu::PollType::Poll);
         self.gpu.check()
     }
@@ -1179,7 +1215,9 @@ impl<'a> Batch<'a> {
 
 impl Drop for Batch<'_> {
     fn drop(&mut self) {
-        self.return_resources();
+        if self.pending == 0 && !std::thread::panicking() {
+            self.return_resources();
+        }
     }
 }
 
@@ -1369,6 +1407,31 @@ mod tests {
     }
 
     #[test]
+    fn speculative_buffers_and_errors_are_private_to_the_preparation() {
+        let Some(g) = Gpu::with_adapter(AdapterKind::Hardware).unwrap() else { return };
+        let image = grainy_testkit::input("colours");
+        let make = || {
+            let mut resident = Resident::new(&g, &image).unwrap();
+            g.develop_resident(&mut resident, &grainy_core::defaults(), 1.0).unwrap()
+        };
+        let ready = g.while_idle(Arc::default(), make).unwrap();
+        drop(ready);
+        assert_eq!(g.batch_buffers.outputs.lock().unwrap().allocations, 0);
+        // Safely force a device error on the optional lane without exhausting a shared GPU.
+        let failed = g.while_idle(Arc::default(), || {
+            let _invalid = g.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 16,
+                usage: wgpu::BufferUsages::empty(),
+                mapped_at_creation: false,
+            });
+            Some(())
+        });
+        assert!(failed.is_none());
+        assert!(make().is_some());
+    }
+
+    #[test]
     fn pooled_frames_preserve_clones_queue_order_and_readbacks() {
         let Some(g) = Gpu::with_adapter(AdapterKind::Hardware).expect("GPU initialization") else {
             eprintln!("SKIP pool test: no adapter");
@@ -1401,7 +1464,7 @@ mod tests {
             s.set("exposure", -1.0 - 0.05 * i as f64);
             g.develop_resident(&mut resident, &s, 1.0).unwrap();
         }
-        let outputs = g.outputs.lock().unwrap();
+        let outputs = g.batch_buffers.outputs.lock().unwrap();
         let allocated = outputs.allocations;
         assert!(outputs.reuses > 20);
         drop(outputs);
@@ -1415,7 +1478,7 @@ mod tests {
             s.set("exposure", -0.05 * i as f64);
             g.develop_resident(&mut resident, &s, 1.0).unwrap();
         }
-        assert_eq!(g.outputs.lock().unwrap().allocations, allocated);
+        assert_eq!(g.batch_buffers.outputs.lock().unwrap().allocations, allocated);
         std::thread::scope(|scope| {
             let first = scope.spawn(|| g.readback(&clone).unwrap());
             let second = scope.spawn(|| g.readback(&last).unwrap());
