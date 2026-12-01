@@ -125,6 +125,17 @@ pub(crate) struct PreviewGpu {
     hits: u64,
 }
 
+/// Capture a value usable on the worker without retaining an AppKit object.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub(crate) fn idle_window_number(view: isize) -> u64 {
+    unsafe extern "C" {
+        fn grainy_idle_window_number(view: isize) -> u64;
+    }
+    // The display watcher calls this on the UI thread with eframe's current NSView.
+    unsafe { grainy_idle_window_number(view) }
+}
+
 impl PreviewGpu {
     #[cfg(test)]
     pub(crate) fn new(control: Arc<Control>) -> Self {
@@ -142,6 +153,32 @@ impl PreviewGpu {
             attempted: false,
             hits: 0,
         }
+    }
+
+    #[allow(unsafe_code)] // Native query takes integer identities and retains no Rust references.
+    pub(crate) fn idle_device(&self, window: Option<u64>) -> Option<&Gpu> {
+        let gpu = self.gpu.as_deref().filter(|_| self.shared_device && self.control.enabled())?;
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            unsafe extern "C" {
+                fn grainy_idle_tile_budget(vendor: u32, device: u32, window: u64) -> bool;
+            }
+            let info = gpu.adapter_info();
+            // A window can be minimized after the last UI frame. Recheck it at the deadline.
+            if window != Some(0) && unsafe { grainy_idle_tile_budget(info.vendor, info.device, window.unwrap_or(0)) } {
+                return Some(gpu);
+            }
+        }
+        let _ = (gpu, window);
+        None
+    }
+
+    pub(crate) fn accept_full_cache(&mut self, cache: GpuCache) -> bool {
+        if !self.shared_device || self.gpu.is_none() || !self.control.enabled() {
+            return false;
+        }
+        self.cache[1] = cache;
+        true
     }
 
     pub(crate) fn has_shared_device(&self) -> bool {
@@ -558,6 +595,8 @@ mod tests {
         state.attempted = true;
         state.fail("device lost (test)");
         control.set_enabled(true);
+        assert!(!state.accept_full_cache(GpuCache::default()));
+        assert!(state.idle_device(None).is_none());
         if !control.environment_off {
             assert_eq!(control.status().text, "unavailable (device lost (test))");
         }
