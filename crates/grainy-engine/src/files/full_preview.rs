@@ -4,7 +4,7 @@ use grainy_core::Settings;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -21,13 +21,21 @@ struct Entry {
 // Dropping the preview releases the frame even if the last filename stays here.
 static LAST: Mutex<Option<Entry>> = Mutex::new(None);
 
-fn content_digest(path: &Path) -> Option<[u8; 32]> {
+fn content_digest(path: &Path, cancelled: impl Fn() -> bool) -> Option<[u8; 32]> {
     let mut hash = Sha256::new();
     // Hash sequentially in large blocks. First use validates the entire original on the
     // foreground worker, including replacements that preserve the file's stamp.
     let mut reader = BufReader::with_capacity(256 * 1024, File::open(path).ok()?);
-    std::io::copy(&mut reader, &mut hash).ok()?;
-    Some(hash.finalize().into())
+    while !cancelled() {
+        let block = reader.fill_buf().ok()?;
+        if block.is_empty() {
+            return Some(hash.finalize().into());
+        }
+        hash.update(block);
+        let count = block.len();
+        reader.consume(count);
+    }
+    None
 }
 
 /// Load an online, uncropped, original-resolution preview. The export path may borrow
@@ -60,8 +68,10 @@ impl PreparedFull {
     /// Use the foreground loader and record the file identity alongside the immutable pixels.
     pub fn load(path: &Path, settings: &Settings) -> Result<Self> {
         let is_raw = RAW_EXTENSIONS.contains(&extension(path).as_str());
-        let (digest, loaded) =
-            rayon::join(|| is_raw.then(|| content_digest(path)).flatten(), || load_photo(path, None, settings));
+        let (digest, loaded) = rayon::join(
+            || is_raw.then(|| content_digest(path, || false)).flatten(),
+            || load_photo(path, None, settings),
+        );
         let loaded = loaded?;
         let photo = Arc::new(loaded.photo);
         let entry = digest.zip(loaded.metadata.get("file_fingerprint")).map(|(digest, stamp)| Entry {
@@ -84,8 +94,22 @@ impl PreparedFull {
 
     /// Promote read-ahead only if the current original still matches, including its content.
     pub fn take_matching(&self, path: &Path, settings: &Settings) -> Option<(Arc<Photo>, Metadata)> {
+        self.take_matching_while(path, settings, || false)
+    }
+
+    /// Abandon verification between blocks when the foreground selects another preview.
+    pub fn take_matching_while(
+        &self,
+        path: &Path,
+        settings: &Settings,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<(Arc<Photo>, Metadata)> {
         let entry = self.entry.as_ref()?;
-        (entry.matches(path, settings) && unchanged(path, &entry.stamp, entry.digest)?).then(|| self.clone().publish())
+        (entry.matches(path, settings)
+            && !cancelled()
+            && unchanged(path, &entry.stamp, entry.digest, &cancelled)?
+            && !cancelled())
+        .then(|| self.clone().publish())
     }
 }
 
@@ -106,10 +130,10 @@ pub(super) fn for_export(path: &Path, settings: &Settings) -> Option<Arc<Photo>>
         }
         (entry.photo.upgrade()?, entry.stamp.clone(), entry.digest)
     };
-    unchanged(path, &stamp, expected_digest)?.then_some(photo)
+    unchanged(path, &stamp, expected_digest, || false)?.then_some(photo)
 }
 
-fn unchanged(path: &Path, stamp: &Value, digest: [u8; 32]) -> Option<bool> {
+fn unchanged(path: &Path, stamp: &Value, digest: [u8; 32], cancelled: impl Fn() -> bool) -> Option<bool> {
     let current = {
         let _span = grainy_core::timing::Span::new("preview.validate_stamp");
         let info = std::fs::metadata(path).ok()?;
@@ -119,7 +143,7 @@ fn unchanged(path: &Path, stamp: &Value, digest: [u8; 32]) -> Option<bool> {
         return Some(false);
     }
     let _span = grainy_core::timing::Span::new("preview.validate_content");
-    Some(content_digest(path)? == digest)
+    Some(content_digest(path, cancelled)? == digest)
 }
 
 #[cfg(test)]
@@ -127,6 +151,23 @@ mod tests {
     use super::*;
     use crate::files::{export_photo, ExportRequest};
     use serde_json::json;
+
+    #[test]
+    fn validation_can_stop_before_the_next_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocks");
+        let bytes = vec![0x27; 3 * 256 * 1024];
+        std::fs::write(&path, &bytes).unwrap();
+        let checks = std::cell::Cell::new(0);
+        assert!(content_digest(&path, || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        })
+        .is_none());
+        assert_eq!(checks.get(), 2);
+        let expected: [u8; 32] = Sha256::digest(bytes).into();
+        assert_eq!(content_digest(&path, || false), Some(expected));
+    }
 
     #[test]
     fn speculative_zoom_rejects_a_replaced_raw_with_the_same_timestamp() {

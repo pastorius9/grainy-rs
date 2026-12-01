@@ -550,6 +550,20 @@ mod idle_tile_tests {
     }
 
     #[test]
+    fn shutdown_releases_a_preview_waiting_on_an_unanswered_file_read() {
+        let worker = Worker::new();
+        let shared = worker.shared.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cancelled = AtomicBool::new(false);
+            let answer = wait_for_validation(&shared, &OnceLock::new(), &cancelled);
+            tx.send(answer.is_err() && cancelled.load(Ordering::Acquire)).unwrap();
+        });
+        drop(worker);
+        assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+    }
+
+    #[test]
     fn stopping_cancels_a_tile_already_transferred_to_the_foreground_queue() {
         let plan = Arc::new(IdleTile {
             hint: hint(),
@@ -788,6 +802,65 @@ impl ZoomSource {
     }
 }
 
+type ValidatedSource = (Arc<Photo>, grainy_codecs::Metadata);
+
+/// A filesystem read may block inside the OS even after cancellation. At most one
+/// validation can outlive its request, across all libraries. The preview lane wakes
+/// immediately on a new request or shutdown and never joins a stalled file read.
+fn validate_original(
+    shared: &Arc<Shared>,
+    slot: Arc<ZoomSource>,
+    job: &PreviewJob,
+) -> Result<Option<ValidatedSource>, String> {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return Ok(None);
+    }
+    let result = Arc::new(OnceLock::new());
+    let output = result.clone();
+    let worker = Arc::downgrade(shared);
+    let path = job.path.clone();
+    let settings = job.settings.clone();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = Arc::clone(&cancelled);
+    let spawned = std::thread::Builder::new().name("grainy-verify-original".into()).spawn(move || {
+        let decoded = caught(|| {
+            Ok(slot.decode().and_then(|d| d.take_matching_while(&path, &settings, || stop.load(Ordering::Acquire))))
+        })
+        .ok()
+        .flatten();
+        BUSY.store(false, Ordering::Release);
+        if let Some(worker) = worker.upgrade() {
+            let _guard = lock(&worker.queues);
+            let _ = output.set(decoded);
+            worker.preview_ready.notify_one();
+        }
+    });
+    if spawned.is_err() {
+        BUSY.store(false, Ordering::Release);
+        return Ok(None);
+    }
+    wait_for_validation(shared, &result, &cancelled)
+}
+
+fn wait_for_validation(
+    shared: &Shared,
+    result: &OnceLock<Option<ValidatedSource>>,
+    cancelled: &AtomicBool,
+) -> Result<Option<ValidatedSource>, String> {
+    let mut q = lock(&shared.queues);
+    loop {
+        if shared.shutdown.load(Ordering::Acquire) || q.preview.is_some() {
+            cancelled.store(true, Ordering::Release);
+            return Err("preview superseded".into());
+        }
+        if let Some(source) = result.get() {
+            return Ok(source.clone());
+        }
+        q = shared.preview_ready.wait(q).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 impl WholeStats {
     fn new(job: &PreviewJob, bins: crate::histogram::Bins, channels: crate::histogram::Channels) -> Self {
         Self { photo: job.photo, settings: job.settings.clone(), crop: job.crop, bins, channels }
@@ -800,6 +873,7 @@ impl WholeStats {
 /// The preview thread's state: the development cache and the loaded sources.
 struct PreviewState {
     library: Option<PathBuf>,
+    worker: std::sync::Weak<Shared>,
     analysis_seed: Option<(PathBuf, LoadSettings, AnalysisSeed)>,
     cache: [DevelopmentCache; 2],
     monitor: crate::monitor_preview::MonitorPreview,
@@ -822,6 +896,7 @@ impl PreviewState {
         // Grows to a few copies of the source (a full-size frame), at most 1.5 GB.
         Self {
             library: None,
+            worker: Default::default(),
             analysis_seed: None,
             cache: std::array::from_fn(|_| DevelopmentCache::growing(256 << 20, 4.0, Some(1536 << 20))),
             monitor: Default::default(),
@@ -914,12 +989,13 @@ impl PreviewState {
                 loaded.metadata,
             )
         } else if job.resolution == Resolution::Full && offline.is_none() {
-            let slot = self.zoom_source.take();
-            let prepared = slot
-                .as_ref()
-                .filter(|slot| slot.started.load(Ordering::Acquire))
-                .and_then(|slot| slot.decode())
-                .and_then(|decoded| decoded.take_matching(&job.path, &job.settings));
+            let prepared = match self.zoom_source.take().filter(|s| s.started.load(Ordering::Acquire)) {
+                Some(slot) => match self.worker.upgrade() {
+                    Some(shared) => validate_original(&shared, slot, job)?,
+                    None => slot.decode().and_then(|d| d.take_matching(&job.path, &job.settings)),
+                },
+                None => None,
+            };
             match prepared {
                 Some((photo, metadata)) => {
                     grainy_core::timing::preview_event("prepared_hit", job.id);
@@ -1357,6 +1433,7 @@ fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
 fn preview_loop(shared: &Arc<Shared>) {
     let mut state = PreviewState::new(shared.gpu.clone(), shared.shared_wgpu.clone());
     state.library.clone_from(&shared.library);
+    state.worker = Arc::downgrade(shared);
     if let Some(waker) = lock(&shared.waker).clone() {
         waker();
     }
@@ -1378,6 +1455,7 @@ fn preview_loop(shared: &Arc<Shared>) {
                 if prepared.as_ref().is_some_and(|(p, _)| p.work.cancelled()) {
                     drop(queues);
                     prepared = None;
+                    grainy_core::timing::preview_event("idle_tile_released", 0);
                     queues = lock(&shared.queues);
                     continue;
                 }
