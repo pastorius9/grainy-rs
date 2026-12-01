@@ -188,6 +188,11 @@ fn step(doc: &mut CatalogDocument, dir: &Path, exported_to: &Path, step: &Value)
             let accept = a.get(2).and_then(Value::as_bool).unwrap_or(true);
             match presets::import_file(&mut store, &files_folder().join(a[1].as_str().unwrap())) {
                 Ok(Outcome::Saved(_)) => {}
+                Ok(Outcome::Replace { name, settings, .. }) => {
+                    if accept {
+                        store.save(&name, &settings).unwrap();
+                    }
+                }
                 Ok(Outcome::Review(review)) => {
                     if accept {
                         presets::add_reviewed(&mut store, &review).unwrap();
@@ -597,6 +602,10 @@ fn the_file_dialogs_answers_run_import_and_export() {
     let (wait, answer) = grainy_app::dialogs::preset_review::FileWait::answered(presets::export_to);
     harness.state_mut().open_dialog(Box::new(wait));
     answer.send(Some(target.clone())).unwrap();
+    settle(&mut harness);
+    assert!(harness.state().dialog_open("preset_name"));
+    use egui_kittest::kittest::Queryable;
+    harness.get_by_label("확인").click();
     settle(&mut harness);
     let written: Value = serde_json::from_slice(&std::fs::read(&target).expect("the file was written")).unwrap();
     assert_eq!(written["name"], "out.luma");

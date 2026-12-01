@@ -28,7 +28,7 @@ use crate::document::Document;
 use crate::text::tr;
 
 pub const COMMANDS: &[Command] = &[
-    Command { id: "presets.save", label: "현재 보정을 프리셋으로 저장", enabled: photo_open, run: save },
+    Command { id: "presets.save", label: "현재 보정을 프리셋으로 저장", enabled: can_save, run: save },
     Command { id: "presets.import", label: "프리셋 파일 가져오기", enabled: idle, run: import },
     Command { id: "presets.export", label: "프리셋 파일 내보내기", enabled: always, run: export },
     Command { id: "presets.delete", label: "사용자 프리셋 삭제", enabled: idle, run: delete },
@@ -50,6 +50,10 @@ fn truthy(value: &Value) -> bool {
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
     }
+}
+
+fn can_save(cx: &AppContext) -> bool {
+    photo_open(cx) && idle(cx)
 }
 
 fn idle(cx: &AppContext) -> bool {
@@ -184,6 +188,41 @@ impl Store {
         }
     }
 
+    /// Check the row and write in the same transaction. A collision returns the
+    /// current row for the replacement dialog, including if a second writer changed it.
+    fn save_checked(
+        &mut self,
+        name: &str,
+        settings: &Settings,
+        expected: Option<&Value>,
+    ) -> Result<Option<Value>, String> {
+        match self {
+            Self::Catalog(catalog) => catalog
+                .immediate(|| {
+                    let presets = catalog.presets()?;
+                    if expected.is_some() && presets.get(name).is_none() {
+                        return Err(grainy_catalog::Error::Invalid(tr("교체할 프리셋이 삭제되었습니다.")));
+                    }
+                    if let Some(previous) = presets.get(name).filter(|v| Some(*v) != expected) {
+                        return Ok(Some(previous.clone()));
+                    }
+                    catalog.save_preset(name, settings)?;
+                    Ok(None)
+                })
+                .map_err(text),
+            Self::Memory(list) => {
+                if expected.is_some() && !list.iter().any(|(n, _)| n == name) {
+                    return Err(tr("교체할 프리셋이 삭제되었습니다."));
+                }
+                if let Some((_, previous)) = list.iter().find(|(n, v)| n == name && Some(v) != expected) {
+                    return Ok(Some(previous.clone()));
+                }
+                self.save(name, settings)?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Port of `Catalog.delete_preset`.
     pub fn delete(&mut self, name: &str) -> Result<(), String> {
         match self {
@@ -308,10 +347,12 @@ pub struct Review {
 /// What importing a file did.
 #[derive(Clone, Debug)]
 pub enum Outcome {
-    /// A Grainy preset was added (or replaced) under this name.
+    /// A Grainy preset was added under this name.
     Saved(String),
     /// An Adobe preset to review before it is added.
     Review(Review),
+    /// A native import collided with a saved preset. Wait for the explicit replacement.
+    Replace { name: String, settings: Settings, previous: Value },
 }
 
 /// The test develop of `import_preset`: `develop(np.full((32, 32, 3), .2), normalized(preset))`.
@@ -388,7 +429,9 @@ pub fn import_file(store: &mut Store, path: &Path) -> Result<Outcome, String> {
     // Exercise the processing pipeline before accepting a foreign preset.
     let settings = normalized(&settings);
     test_develop(&settings)?;
-    store.save(&name, &settings)?;
+    if let Some(previous) = store.save_checked(&name, &settings, None)? {
+        return Ok(Outcome::Replace { name, settings, previous });
+    }
     Ok(Outcome::Saved(name))
 }
 
@@ -593,6 +636,7 @@ fn store_job<T: Send + 'static>(
     let folder = cx.doc.library_folder();
     let memory = cx.state::<PresetState>().user.clone();
     let owner = folder.clone();
+    let generation = cx.document_generation;
     cx.state::<PresetState>().loaded_for = Some(folder.clone());
     cx.jobs.spawn(
         "preset",
@@ -604,10 +648,16 @@ fn store_job<T: Send + 'static>(
         },
         move |cx: &mut AppContext, result| match result {
             Ok((value, list)) => {
-                if cx.doc.library_folder() == owner {
-                    cx.state::<PresetState>().user = list;
+                if cx.document_generation == generation && cx.doc.library_folder() == owner {
+                    let state = cx.state::<PresetState>();
+                    if state.user != list {
+                        state.hover = None;
+                        state.hover_settings = None;
+                        state.hover_revision += 1;
+                    }
+                    state.user = list;
+                    done(cx, value);
                 }
-                done(cx, value);
             }
             Err(message) => {
                 preset_review::show_error(cx, &message);
@@ -687,19 +737,49 @@ fn save(cx: &mut AppContext, _: &Invocation) {
     cx.open_dialog(Box::new(NamePrompt::new()));
 }
 
-/// Port of `save_preset` after the name box: the live settings under `name.strip()`; the other-presets folder
-/// opens, where the preset went.
+/// Save the current edit using the default local-item choices.
 pub fn save_named(cx: &mut AppContext, name: &str) {
-    let name = name.trim().to_owned();
-    if name.is_empty() || cx.doc.current().is_none() {
+    if cx.doc.current().is_some() {
+        save_choice(cx, name, cx.settings().clone(), [false; 2], None);
+    }
+}
+
+pub(crate) fn with_items(mut settings: Settings, include: [bool; 2]) -> Settings {
+    for ((key, panel), keep) in [("masks","masks"), ("retouch","healing")].into_iter().zip(include) {
+        if !keep {
+            settings.set(key, json!([]));
+            if let Some(off) = settings.0.get_mut("panels_off").and_then(Value::as_array_mut) {
+                off.retain(|name| name != panel);
+            }
+        }
+    }
+    settings
+}
+
+pub(crate) fn save_choice(
+    cx: &mut AppContext,
+    name: &str,
+    source: Settings,
+    include: [bool; 2],
+    previous: Option<Value>,
+) {
+    let name = if previous.is_some() { name } else { name.trim() }.to_owned();
+    if name.is_empty() {
         return;
     }
-    let settings = cx.settings().clone();
+    let settings = with_items(source.clone(), include);
     store_job(
         cx,
-        move |store| store.save(&name, &settings),
-        |cx, ()| {
-            cx.state::<PresetState>().open.insert("others".to_owned());
+        move |store| {
+            let collision = store.save_checked(&name, &settings, previous.as_ref())?;
+            Ok((name, collision))
+        },
+        move |cx, (name, collision)| {
+            if let Some(existing) = collision {
+                cx.open_dialog(Box::new(NamePrompt::replace(name, source, include, existing)));
+            } else {
+                cx.state::<PresetState>().open.insert("others".to_owned());
+            }
         },
     );
 }
@@ -716,10 +796,13 @@ pub fn import_path(cx: &mut AppContext, path: PathBuf) {
     store_job(
         cx,
         move |store| import_file(store, &path),
-        |cx, outcome| {
-            if let Outcome::Review(review) = outcome {
-                cx.open_dialog(Box::new(PresetReview::new(review)));
+        |cx, outcome| match outcome {
+            Outcome::Review(review) => cx.open_dialog(Box::new(PresetReview::new(review))),
+            Outcome::Replace { name, settings, previous } => {
+                let include = ["masks", "retouch"].map(|k| settings.value(k).as_array().is_some_and(|v| !v.is_empty()));
+                cx.open_dialog(Box::new(NamePrompt::replace(name, settings, include, previous)));
             }
+            Outcome::Saved(_) => {}
         },
     );
 }
@@ -742,9 +825,12 @@ fn export(cx: &mut AppContext, _: &Invocation) {
     )));
 }
 
-/// `export_preset` for the chosen `path`: written on a job.
+/// Confirm the included items after choosing the export path.
 pub fn export_to(cx: &mut AppContext, path: PathBuf) {
-    let settings = cx.settings().clone();
+    cx.open_dialog(Box::new(NamePrompt::export(path, cx.settings().clone())));
+}
+
+pub(crate) fn write_export(cx: &mut AppContext, path: PathBuf, settings: Settings) {
     cx.jobs.spawn(
         "preset",
         tr("프리셋"),
@@ -802,3 +888,6 @@ fn preset_amount_uses_the_original_edit_for_each_adjustment() {
     assert_eq!(at_amount(&base, &target, 50.0).f64("contrast"), 5.0);
     assert_eq!(at_amount(&base, &target, 200.0).f64("contrast"), 50.0);
 }
+
+#[cfg(test)]
+mod local_tests;

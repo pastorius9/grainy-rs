@@ -6,6 +6,13 @@ use grainy_i18n::Language;
 
 /// Korean source → English, for the strings this crate adds.
 pub const ENGLISH: &[(&str, &str)] = &[
+    ("마스크 포함", "Include masks"),
+    ("복구 포함", "Include healing"),
+    ("포함할 마스크가 없습니다.", "No masks to include."),
+    ("포함할 복구 작업이 없습니다.", "No healing edits to include."),
+    ("‘{0}’ 프리셋을 교체할까요? 선택하지 않은 항목은 기존 프리셋에서도 빠집니다.", "Replace ‘{0}’? Unchecked items will be removed from the saved preset."),
+    ("교체", "Replace"),
+    ("교체할 프리셋이 삭제되었습니다.", "The preset to replace was deleted."),
     ("커브 점의 수가 올바르지 않습니다.", "Invalid number of curve points."),
     ("XMP 문서의 중첩이 지원 범위를 넘었습니다.", "The XMP document is nested too deeply."),
     ("XMP 파일이 지원 크기를 넘었습니다.", "The XMP file exceeds the size limit."),
