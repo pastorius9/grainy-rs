@@ -416,6 +416,8 @@ pub fn line_edit(ui: &mut Ui, id: &str, text: &mut String, hint: &str) -> Respon
 /// What a slider row did this frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RowEvent {
+    /// The track received a double-click (needed for a camera white balance mode).
+    pub reset: bool,
     /// A new value to set (live, without committing).
     pub set: Option<f64>,
     /// The interaction ended: commit one undo step (`committed` of the oracle's `Adjustment`).
@@ -443,9 +445,30 @@ pub fn adjustment_row(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f6
     meter(ui, id, label, spec, value, spec.reset_value(), enabled)
 }
 
+#[derive(Clone, Copy)]
+pub struct MeterOrigin {
+    pub start: f64,
+    pub reset: f64,
+}
+
+impl From<f64> for MeterOrigin {
+    fn from(start: f64) -> Self {
+        Self { start, reset: start }
+    }
+}
+
 /// The origin is a displayed value, in the same units as the needle. It may come from
 /// a RAW import rule, the camera's as-shot white, or a selected entry of a compound setting.
-pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin: f64, enabled: bool) -> RowEvent {
+pub fn meter(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    spec: &Spec,
+    value: f64,
+    origin: impl Into<MeterOrigin>,
+    enabled: bool,
+) -> RowEvent {
+    let origin = origin.into();
     let mut event = RowEvent::default();
     let width = ui.available_width();
     let compact = t::in_develop_column(ui);
@@ -507,7 +530,8 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
             None => d.remove::<Grab>(slider_id),
         });
         if response.double_clicked() {
-            event.set = Some(spec.value_at(spec.position(origin)));
+            event.set = Some(origin.reset);
+            event.reset = true;
             event.commit = true;
         }
     }
@@ -520,8 +544,8 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     }
     let painter = ui.painter();
     let shown = event.set.map_or(position, |v| spec.position(v));
-    let zero = spec.position(origin);
-    let changed = shown != zero;
+    let zero = spec.position(origin.start);
+    let changed = !crate::state::same_number(event.set.unwrap_or(value), origin.start);
     let dragging = response.is_pointer_button_down_on();
     let hover = response.hovered() && illuminated;
     let color = if !illuminated {

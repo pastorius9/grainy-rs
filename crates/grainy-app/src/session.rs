@@ -111,7 +111,11 @@ impl Session {
             }
             self.next_id += 1;
             self.photos.push(PhotoEntry::new(self.next_id, path));
-            self.edits.push(EditState::default());
+            let mut edit = EditState::default();
+            if self.photos.last().is_some_and(PhotoEntry::is_raw) {
+                edit.set_origin(edit.settings().clone());
+            }
+            self.edits.push(edit);
             added += 1;
         }
         if self.current.is_none() && !self.photos.is_empty() {

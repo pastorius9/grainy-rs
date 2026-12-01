@@ -21,10 +21,19 @@ pub const UNDO_LIMIT: usize = 80;
 
 /// Python's `==` on JSON values: numbers compare by value (`0 == 0.0`), booleans equal 0 and 1.
 pub fn py_eq(a: &Value, b: &Value) -> bool {
-    py_eq_depth(a, b, 0)
+    py_eq_depth(a, b, 0, false)
 }
 
-fn py_eq_depth(a: &Value, b: &Value, depth: usize) -> bool {
+/// Equality for lights and summaries. History and serialization retain exact values.
+pub(crate) fn display_eq(a: &Value, b: &Value) -> bool {
+    py_eq_depth(a, b, 0, true)
+}
+
+pub(crate) fn same_number(x: f64, y: f64) -> bool {
+    (x - y).abs() <= 8.0 * f64::EPSILON * x.abs().max(y.abs()).max(1.0)
+}
+
+fn py_eq_depth(a: &Value, b: &Value, depth: usize, display: bool) -> bool {
     const MAX_EQ_DEPTH: usize = 128;
     if depth >= MAX_EQ_DEPTH {
         return false;
@@ -38,12 +47,13 @@ fn py_eq_depth(a: &Value, b: &Value, depth: usize) -> bool {
     }
     match (a, b) {
         (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| py_eq_depth(p, q, depth + 1))
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| py_eq_depth(p, q, depth + 1, display))
         }
         (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| py_eq_depth(v, w, depth + 1)))
+            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| py_eq_depth(v, w, depth + 1, display)))
         }
         _ => match (number(a), number(b)) {
+            (Some(x), Some(y)) if display => same_number(x, y),
             (Some(x), Some(y)) => x == y,
             _ => a == b,
         },
@@ -99,6 +109,7 @@ pub struct EditState {
     history: Vec<String>,
     version: u64,
     origin: Option<Arc<Settings>>,
+    pub(crate) pending_exposure: Option<crate::document::catalog::origin::DngExposure>,
     changed: OnceLock<Map<String, Value>>,
     journal: Vec<Change>,
     commits: Vec<Commit>,
@@ -126,6 +137,7 @@ impl EditState {
             history: Vec::new(),
             version: 0,
             origin: None,
+            pending_exposure: None,
             changed: OnceLock::new(),
             journal: Vec::new(),
             commits: Vec::new(),
@@ -293,7 +305,7 @@ impl EditState {
     /// oracle commits it with the default label).
     pub fn reset(&mut self) {
         self.commit("보정 변경");
-        self.settings = normalized(&Map::new());
+        self.settings = self.origin.as_deref().cloned().unwrap_or_else(|| normalized(&Map::new()));
         self.invalidate();
         self.commit("보정 변경");
     }
@@ -308,9 +320,32 @@ impl EditState {
         self.invalidate();
     }
 
+    pub(crate) fn poll_exposure(&mut self) {
+        if let Some(value) = self.pending_exposure.as_ref().and_then(|p| p.ready()) {
+            self.pending_exposure = None;
+            if let Some(base) = self.origin.as_mut() {
+                Arc::make_mut(base).set("exposure", value);
+            }
+            self.invalidate();
+        }
+    }
+
     pub fn origin(&self) -> &Settings {
         static DEFAULTS: OnceLock<Settings> = OnceLock::new();
         self.origin.as_deref().unwrap_or_else(|| DEFAULTS.get_or_init(grainy_core::defaults))
+    }
+
+    pub(crate) fn raw_origin(&self) -> Option<&Settings> {
+        self.origin.as_deref()
+    }
+
+    /// A non-RAW slider keeps its historical double-click target, even where its scale starts elsewhere.
+    pub(crate) fn meter_origin(&self, spec: &crate::adjustments::Spec, start: f64) -> crate::widgets::MeterOrigin {
+        crate::widgets::MeterOrigin { start, reset: if self.origin.is_some() { start } else { spec.reset_value() } }
+    }
+
+    pub(crate) fn scalar_origin(&self, spec: &crate::adjustments::Spec) -> crate::widgets::MeterOrigin {
+        self.meter_origin(spec, self.origin().f64(spec.key))
     }
 
     /// A snapshot of the values changed from the photo's defaults.
@@ -327,8 +362,16 @@ impl EditState {
                 .keys()
                 .chain(base.0.keys().filter(|k| !self.settings.0.contains_key(*k)))
                 .filter_map(|key| {
+                    if key == "exposure" && self.pending_exposure.is_some() {
+                        return None;
+                    }
                     let value = self.settings.value(key);
-                    (!py_eq(value, base.value(key))).then(|| (key.clone(), value.clone()))
+                    let differs = if key == "ai_denoise" {
+                        !same_number(self.settings.f64(key), base.f64(key))
+                    } else {
+                        !display_eq(value, base.value(key))
+                    };
+                    differs.then(|| (key.clone(), value.clone()))
                 })
                 .collect()
         })

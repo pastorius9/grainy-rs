@@ -368,6 +368,17 @@ pub trait Document {
     /// The stored settings of photo `id` (`catalog.photo(id)['settings']`): the live ones for the open photo.
     fn stored_settings_of(&self, id: u64) -> Result<Settings, String>;
 
+    fn reset_open(&mut self) -> Result<(), String> {
+        self.edit_mut().reset();
+        Ok(())
+    }
+
+    /// One per-photo undo step, using the document's import policy for this photo.
+    fn reset_photo(&mut self, id: u64, label: &str) -> Result<(), String> {
+        self.edit_photos(&[id], &[grainy_core::defaults()], label)?;
+        Ok(())
+    }
+
     /// The stored `info` of photo `id` (`catalog.photo(id)['info']`); a photo without one has its file format.
     fn photo_info(&self, id: u64) -> Value {
         let format = self

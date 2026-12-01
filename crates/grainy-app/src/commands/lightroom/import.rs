@@ -808,6 +808,24 @@ fn lua_of(value: &Value) -> Option<grainy_adobe::Lua> {
     })
 }
 
+/// The immutable archived develop row used by this import, including the orientation used for translation.
+pub(crate) fn raw_start(catalog: &grainy_catalog::Catalog, reference: &Value) -> Result<grainy_core::Settings, String> {
+    let defaults = grainy_core::defaults;
+    if reference.is_null() {
+        return Ok(defaults());
+    }
+    let payload: String = catalog.connection().query_row(
+        "SELECT payload FROM lightroom_archive WHERE source_key=? AND kind='Adobe_imageDevelopSettings' AND source_id=? AND digest=?",
+        params![reference["source"].as_str(), reference["id"].as_str(), reference["digest"].as_str()],
+        |r| r.get(0),
+    ).map_err(|e| e.to_string())?;
+    let data = serde_json::from_str(&payload).map_err(|e| e.to_string())?;
+    let orientation = lua_of(&reference["orientation"]);
+    let translated = history::decode_row(&data, true, orientation.as_ref(), &mut Warnings::default())
+        .map_err(|e| format!("{e:?}"))?;
+    Ok(translated.map_or_else(defaults, |t| t.settings))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn photos(
     source: &Source,
@@ -912,6 +930,7 @@ fn photos(
             let is_raw = grainy_library::library::RAW_EXTENSIONS.contains(&suffix(&path).as_str());
             let orientation = lua_of(get(&row, "orientation"));
             let mut translated = None;
+            let mut archived_start = Value::Null;
             let mut photo_payload = payload.clone();
             if convert_edits {
                 let current_rows = rows(db, "Adobe_imageDevelopSettings", Some(&ident))?;
@@ -922,6 +941,14 @@ fn photos(
                             warnings.add(&format!("adobe_process:{version}"), 1);
                         }
                         photo_payload = py_json(&Value::Object(t.settings.0.clone()));
+                        if is_raw {
+                            let (id, digest): (String, String) = db.query_row(
+                                "SELECT id,digest FROM lr_stage WHERE kind='Adobe_imageDevelopSettings' AND image=?",
+                                [&ident],
+                                |r| Ok((r.get(0)?, r.get(1)?)),
+                            )?;
+                            archived_start = serde_json::json!({"source": source.key, "id": id, "digest": digest, "orientation": row["orientation"]});
+                        }
                         converted_photos += 1;
                     }
                 } else if !current_rows.is_empty() {
@@ -982,6 +1009,13 @@ fn photos(
                 ],
             )?;
             photo_id = db.last_insert_rowid();
+            if is_raw {
+                crate::document::catalog::origin::store(
+                    db,
+                    photo_id,
+                    &serde_json::json!({"lightroom":archived_start}),
+                )?;
+            }
             db.execute(
                 "INSERT OR REPLACE INTO lightroom_import_items VALUES(?,?,?,?)",
                 params![source.key, ident, digest, photo_id],

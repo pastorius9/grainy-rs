@@ -118,14 +118,18 @@ pub fn builtin_iso_detail(iso: Option<f64>) -> Value {
 }
 /// Port of raw_defaults.linear_raw; unreadable files return false, as in the oracle.
 pub fn linear_raw(path: impl AsRef<Path>) -> bool {
-    let path = path.as_ref();
+    dng_linear_kind(path.as_ref()).unwrap_or(false)
+}
+
+/// Distinguishes an unreadable original from an identified mosaic DNG.
+pub fn dng_linear_kind(path: &Path) -> Option<bool> {
     if !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("dng")) {
-        return false;
+        return Some(false);
     }
-    let Ok((pages, _)) = tiff::dng(path, &[262], true) else { return false };
+    let (pages, _) = tiff::dng(path, &[262], true).ok()?;
     let kinds: Vec<f64> =
         pages.iter().filter_map(|p| p.get(&262)).filter_map(|t| t.numbers().ok()).flatten().copied().collect();
-    kinds.contains(&34892.) && !kinds.contains(&32803.)
+    (!kinds.is_empty()).then(|| kinds.contains(&34892.) && !kinds.contains(&32803.))
 }
 /// Port of raw_defaults.key: NFKC, full Unicode casefold, alphanumeric filtering.
 pub fn key(value: &str) -> String {

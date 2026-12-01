@@ -528,17 +528,8 @@ fn previous(cx: &mut AppContext, _: &Invocation) {
 pub fn reset_photos(cx: &mut AppContext) -> Result<usize, String> {
     commit_pending(cx);
     let ids = selected_ids(cx);
-    let defaults = grainy_core::defaults();
     for id in &ids {
-        let mut value = cx.doc.stored_settings_of(*id)?;
-        value.0.remove("ai_denoise");
-        for key in grainy_core::settings::OPTIONAL_KEYS {
-            value.0.remove(*key);
-        }
-        for (key, v) in &defaults.0 {
-            value.0.insert(key.clone(), v.clone());
-        }
-        cx.doc.edit_photos(&[*id], &[value], "보정 초기화")?;
+        cx.doc.reset_photo(*id, "보정 초기화")?;
     }
     cx.before = false;
     cx.status =

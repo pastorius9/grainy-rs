@@ -37,5 +37,7 @@ fn paste(cx: &mut AppContext, _: &Invocation) {
 
 /// Port of `reset_edits` (without its confirmation).
 fn reset(cx: &mut AppContext, _: &Invocation) {
-    cx.doc.edit_mut().reset();
+    if let Err(message) = cx.doc.reset_open() {
+        cx.set_status(message);
+    }
 }
