@@ -93,7 +93,7 @@ pub fn body(cx: &mut AppContext, ui: &mut Ui, width: f32) {
     {
         let state = cx.state::<PresetState>();
         let rows = rows(state);
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 260.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 246.0), Sense::hover());
         ui.painter().rect(
             rect,
             CornerRadius::same(5),

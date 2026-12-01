@@ -576,11 +576,11 @@ impl AppContext {
             }
         };
         if current {
-            widgets::brackets(painter, photo_rect.expand(4.0), 9.0);
+            widgets::brackets(painter, photo_rect.expand(2.5), 9.0);
         } else if selected {
             painter.rect_stroke(
-                photo_rect.expand(3.0),
-                CornerRadius::same(5),
+                photo_rect.expand(1.5),
+                CornerRadius::same(4),
                 Stroke::new(2.0, t::LIST_SELECTED_BORDER),
                 StrokeKind::Outside,
             );
@@ -603,14 +603,14 @@ impl AppContext {
         };
         let (name, stars) = photo.caption();
         let label = Rect::from_min_size(
-            Pos2::new(rect.left() + 5.0, rect.bottom() - 33.0),
-            Vec2::new(rect.width() - 10.0, 17.0),
+            Pos2::new(rect.left() + 5.0, rect.bottom() - 32.0),
+            Vec2::new(rect.width() - 10.0, 16.0),
         );
         let name_font = if current { t::bold(12.5) } else { t::font(12.5) };
         let galley = widgets::elided_middle(ui, &name, name_font, color, label.width());
         painter.galley(label.center() - galley.size() / 2.0, galley, color);
         if !stars.is_empty() {
-            let line = label.translate(Vec2::new(0.0, 16.0));
+            let line = label.translate(Vec2::new(0.0, 15.0));
             let size = (line.width() / stars.chars().count() as f32).min(t::FONT_SIZE);
             let galley = widgets::galley(ui, stars, t::font(size), color);
             painter.galley(line.center() - galley.size() / 2.0, galley, color);

@@ -165,7 +165,7 @@ impl GrainyApp {
         let compact = t::compact_height(&ctx);
         if lights.is_none() {
             let menu_panel = Panel::top("menu_bar")
-                .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin { left: 12, right: 12, top: 2, bottom: 2 }))
+                .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin { left: 6, right: 12, top: 2, bottom: 2 }))
                 .show_separator_line(false)
                 .resizable(false)
                 .show(ui, |ui| cx.menu_bar(ui));
@@ -176,8 +176,8 @@ impl GrainyApp {
             let vertical = if compact { 3 } else { 6 };
             let head_panel = Panel::top("header")
                 .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin {
-                    left: 20,
-                    right: 16,
+                    left: 14,
+                    right: 15,
                     top: vertical,
                     bottom: vertical,
                 }))
@@ -190,8 +190,8 @@ impl GrainyApp {
         if lights.is_none() {
             let status_panel = Panel::bottom("status_bar")
                 .frame(EguiFrame::new().fill(t::STATUS_BG).inner_margin(Margin {
-                    left: 16,
-                    right: 16,
+                    left: 14,
+                    right: 15,
                     top: 2,
                     bottom: 2,
                 }))
@@ -205,7 +205,7 @@ impl GrainyApp {
             let (library_width, develop_width) =
                 (crate::window_state::library_width(cx), crate::window_state::develop_width(cx));
             let library = Panel::left("library_column")
-                .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin { left: 12, right: 12, top: 10, bottom: 12 }))
+                .frame(EguiFrame::new().fill(t::BG).inner_margin(Margin { left: 14, right: 12, top: 10, bottom: 12 }))
                 .show_separator_line(false)
                 .resizable(true)
                 .default_size(library_width)

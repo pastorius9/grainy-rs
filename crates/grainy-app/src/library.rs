@@ -272,7 +272,9 @@ impl AppContext {
         if Button::new(&tr("사용법 / 구현 범위")).width(width).show(ui).clicked() {
             self.run("settings.help");
         }
+        ui.add_space(3.0);
         widgets::muted(ui, &tr("LOCAL FIRST\n원본 보존 · 보정값 자동 저장"));
+        ui.add_space(3.0);
         let mut open = self.foldouts.contains("collections");
         widgets::foldout(ui, &tr("컬렉션"), &mut open);
         self.set_foldout("collections", open);
