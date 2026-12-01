@@ -222,12 +222,12 @@ pub fn apply_edits(
             // A session or a read-only library keeps the edits in the window, one step per photo.
             let ids: Vec<i64> = records.iter().map(id_of).collect();
             let wide: Vec<u64> = ids.iter().filter_map(|i| u64::try_from(*i).ok()).collect();
-            cx.doc.edit_photos(&wide, &values, label)?;
-            ids
+            cx.doc.edit_photos_changed(&wide, &values, label)?.into_iter().map(|id| id as i64).collect()
         }
     };
     cx.before = false;
-    cx.status = tr_with("{0} · {1}장 변경", &[&tr(label), &thousands(ids.len())]);
+    let changed: Vec<_> = ids.iter().map(|id| *id as u64).collect();
+    super::edit::batch_status(cx, label, &changed);
     Ok(ids)
 }
 
@@ -641,7 +641,14 @@ fn border_crop(cx: &mut AppContext, _: &Invocation) {
             let count = found.len();
             if !found.is_empty() {
                 let (rows, values): (Vec<Value>, Vec<Settings>) = found.into_iter().unzip();
-                apply_or_fail(cx, &rows, values, "스캔 테두리 자동 자르기");
+                match apply_edits(cx, &rows, values, "스캔 테두리 자동 자르기") {
+                    Ok(ids) if ids.iter().any(|id| *id != cx.doc.current_id() as i64) => return,
+                    Ok(_) => {}
+                    Err(error) => {
+                        failed(cx, &error);
+                        return;
+                    }
+                }
             }
             cx.status = tr_with(
                 "스캔 테두리: {0}장 자름 · {1}장은 테두리를 찾지 못함",

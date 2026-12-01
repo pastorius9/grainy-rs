@@ -1016,7 +1016,7 @@ impl AppContext {
                         continue;
                     }
                     self.doc.set_original(frame.photo, frame.original);
-                    if !preserve_status {
+                    if !preserve_status && !crate::commands::edit::reading_batch_notice(self) {
                         self.status = if self.before {
                             tr("원본 비교 중")
                         } else {

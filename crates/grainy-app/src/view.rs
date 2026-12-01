@@ -388,10 +388,12 @@ impl AppContext {
             widgets::label(ui, &zoom, t::MUTED, t::FONT_SIZE);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                if widgets::button(ui, &tr("다시 실행")).clicked() {
+                if widgets::button(ui, &tr("다시 실행")).on_hover_text(tr("열린 사진에서 다시 실행")).clicked()
+                {
                     self.run("develop.redo");
                 }
-                if widgets::button(ui, &tr("실행 취소")).clicked() {
+                if widgets::button(ui, &tr("실행 취소")).on_hover_text(tr("열린 사진에서 실행 취소")).clicked()
+                {
                     self.run("develop.undo");
                 }
                 let before =

@@ -1502,7 +1502,7 @@ pub fn apply(shared: &Shared, cx: &mut AppContext) {
     b.refresh_saved(cx);
     let ids: Vec<u64> = ids.iter().map(|i| *i as u64).collect();
     let _ = cx.doc.refresh_command_edits(&ids);
-    cx.set_status(tr_with("먼지 일괄 제거 · {0}장 적용", &[&thousands(ids.len())]));
+    crate::commands::edit::batch_status(cx, "먼지 일괄 제거", &ids);
     b.status =
         tr_with("{0}장에 적용했습니다. 최근 먼지 일괄 적용 취소로 함께 되돌릴 수 있습니다.", &[&thousands(ids.len())]);
     b.update_controls();
@@ -1550,7 +1550,16 @@ pub fn restore_batch(shared: &Shared, cx: &mut AppContext, redo: bool) {
     b.revision = revision;
     let ids: Vec<u64> = ids.iter().map(|i| *i as u64).collect();
     let _ = cx.doc.refresh_command_edits(&ids);
-    cx.set_status(tr("먼지 일괄 적용을 복원했습니다."));
+    if redo {
+        crate::commands::edit::batch_status(cx, "다시 적용", &ids);
+    } else {
+        crate::commands::edit::batch_status_with(
+            cx,
+            "최근 먼지 일괄 적용 취소",
+            &ids,
+            "먼지 일괄 제거 창에서 ‘다시 적용’을 누르면 이번 취소를 되돌립니다.",
+        );
+    }
     for (i, entry) in updated {
         b.entries[i] = entry;
     }

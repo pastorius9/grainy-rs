@@ -6,6 +6,8 @@
 //! is `commands::sync::after_flush`); the window tests render the real application headless and write
 //! `tests/snapshots/sync-*`. Every test works on copies and generated photos in temporary folders.
 
+#[path = "common/batch_feedback.rs"]
+mod batch_feedback;
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -275,11 +277,16 @@ fn run_session(name: &str) {
         }
         let expected = steps.next().expect("one record per step");
         assert_eq!(&expected["step"], step);
+        let photos_before = batch_feedback::Before::capture(&cx);
         cx.set_status("");
         run_step(&mut cx, step);
         let at = format!("{name} {step}");
         if let Some(message) = expected["messages"].as_array().and_then(|m| m.last()).and_then(Value::as_str) {
-            assert_eq!(cx.status(), message, "{at}: the status line");
+            assert_eq!(
+                cx.status(),
+                photos_before.rs_batch_feedback(&cx, a[0].as_str().unwrap(), message),
+                "{at}: the status line"
+            );
         }
         if let Some(error) = expected["error"].as_str() {
             assert_eq!(cx.status(), format!("처리하지 못했습니다: {error}"), "{at}: the error");
@@ -394,7 +401,10 @@ fn a_session_pastes_syncs_follows_and_resets() {
     frame(&mut cx);
     assert_eq!(setting(&cx, 1, "exposure"), 0.7);
     assert_eq!(setting(&cx, 2, "contrast"), 18.0);
-    assert_eq!(cx.status(), "2장에 선택한 보정 항목을 동기화했습니다.");
+    assert_eq!(
+        cx.status(),
+        "보정 동기화 · 2장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 한 장씩 열어 실행 취소하세요."
+    );
     // Two groups only.
     choose(&mut cx, &["빛"]);
     cx.doc.edit_mut().set("exposure", -0.4);
@@ -428,7 +438,10 @@ fn a_session_pastes_syncs_follows_and_resets() {
     frame(&mut cx);
     assert_eq!(setting(&cx, 1, "exposure"), 0.0);
     assert_eq!(setting(&cx, 2, "exposure"), 0.0);
-    assert_eq!(cx.status(), "2장의 사진에 적용했습니다. 사진별 실행 취소로 되돌릴 수 있습니다.");
+    assert_eq!(
+        cx.status(),
+        "보정 초기화 · 2장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 한 장씩 열어 실행 취소하세요."
+    );
 }
 
 #[test]
@@ -450,6 +463,8 @@ fn a_read_only_library_syncs_in_memory_only() {
     assert!(cx.run("sync.reset_selected"));
     frame(&mut cx);
     assert_eq!(cx.doc.settings_of(2).f64("exposure"), 0.0, "reset in memory");
+    assert!(cx.status().contains("다른 사진은 한 장씩 열어 실행 취소하세요."));
+    assert!(!cx.status().contains("보정 기록"));
     drop(cx);
     assert!(std::fs::read(library.join("catalog.sqlite")).unwrap() == original, "the catalogue file is unchanged");
 }
@@ -547,10 +562,9 @@ fn synced_snapshot(language: Language, name: &str, scene: &str) {
         assert!(app.run("sync.selected"));
     }
     settle(&mut harness);
-    // The thumbnails are developed; the message is on the status line again (a second sync writes nothing).
-    assert!(harness.state_mut().run("sync.selected"));
-    harness.run_steps(2);
-    assert_eq!(harness.state().status(), grainy_i18n::tr_with("{0}장에 선택한 보정 항목을 동기화했습니다.", &["3"]));
+    let status = harness.state().status();
+    assert!(status.contains(&grainy_app::text::tr("다른 사진은 각 사진의 보정 기록에서 복원하세요.")), "{status}");
+    assert!(status.contains('3'));
     common::snapshot::open_folders(harness.state_mut(), &[]);
     harness.run_steps(3);
     save(&mut harness, name);
@@ -1352,4 +1366,124 @@ fn app_and_mcp_share_the_default_copy_set() {
     assert_eq!(keys, sync::default_copy_keys());
     assert!(!keys.contains("masks"));
     assert!(!keys.contains("retouch"));
+}
+
+#[test]
+fn batch_status_reports_exact_counts_and_advice_in_library_and_session() {
+    let _turn = common::language_lock();
+    for language in [Language::Korean, Language::English] {
+        grainy_i18n::set_language(language);
+        let undo_scope = grainy_app::text::tr("실행 취소는 열린 사진에만 적용됩니다.");
+        let lib_advice = grainy_app::text::tr("다른 사진은 각 사진의 보정 기록에서 복원하세요.");
+        let mem_advice = grainy_app::text::tr("다른 사진은 한 장씩 열어 실행 취소하세요.");
+        let one_photo = |label: &str| grainy_app::text::tr_with("{0} · 1장 변경", &[&grainy_app::text::tr(label)]);
+        let n_photos = |label: &str, n: usize| {
+            grainy_app::text::tr_with("{0} · {1}장 변경", &[&grainy_app::text::tr(label), &n.to_string()])
+        };
+
+        // 1. Writable library.
+        let (_lib, mut cx) = three_photo_catalog(&format!("batch-status-lib-{language:?}"));
+        open(&mut cx, 1);
+        cx.doc.edit_mut().set("exposure", 0.6);
+        cx.doc.edit_mut().commit("보정 변경");
+        frame(&mut cx);
+        assert!(cx.run("develop.copy_edits"));
+        frame(&mut cx);
+
+        // Open photo only (already identical): 0 changed, no Undo notice.
+        select_ids(&mut cx, &[1]);
+        assert!(cx.run("develop.paste_edits"));
+        frame(&mut cx);
+        assert_eq!(cx.status(), n_photos("보정 붙여넣기", 0));
+        assert!(!cx.status().contains(&undo_scope));
+
+        // Open photo only changed (photo 2 already matches? no, photo 2 has exposure 0.0, select only photo 2 first):
+        open(&mut cx, 2);
+        select_ids(&mut cx, &[2]);
+        assert!(cx.run("develop.paste_edits"));
+        frame(&mut cx);
+        assert_eq!(cx.status(), one_photo("보정 붙여넣기"));
+        assert!(!cx.status().contains(&undo_scope), "only the open photo changed: {}", cx.status());
+
+        // Multiple selected, only open photo changed (photo 1 & 2 already have 0.6; change photo 2 to 0.2 and paste to [2, 1]):
+        cx.doc.edit_mut().set("exposure", 0.2);
+        cx.doc.edit_mut().commit("보정 변경");
+        frame(&mut cx);
+        select_ids(&mut cx, &[2, 1]);
+        assert!(cx.run("develop.paste_edits"));
+        frame(&mut cx);
+        assert_eq!(cx.status(), one_photo("보정 붙여넣기"));
+        assert!(!cx.status().contains(&undo_scope), "peer 1 was already identical: {}", cx.status());
+
+        // Sync to 2 peers where only photo 3 differs (photo 2 already has 0.6): count is 1 AND Undo notice IS shown.
+        open(&mut cx, 1);
+        select_ids(&mut cx, &[1, 2, 3]);
+        assert!(cx.run("sync.selected"));
+        frame(&mut cx);
+        assert!(cx.status().starts_with(&one_photo("보정 동기화")), "{}", cx.status());
+        assert!(cx.status().contains(&undo_scope), "{}", cx.status());
+        assert!(cx.status().contains(&lib_advice), "{}", cx.status());
+        assert!(!cx.status().contains(&mem_advice), "{}", cx.status());
+
+        // Second Sync changes 0 photos: count is 0, no Undo notice.
+        assert!(cx.run("sync.selected"));
+        frame(&mut cx);
+        assert_eq!(cx.status(), n_photos("보정 동기화", 0));
+        assert!(!cx.status().contains(&undo_scope));
+
+        // Reset Selected on all 3 photos: 3 changed, mentions library edit history.
+        assert!(cx.run("sync.reset_selected"));
+        frame(&mut cx);
+        assert!(cx.status().starts_with(&n_photos("보정 초기화", 3)), "{}", cx.status());
+        assert!(cx.status().contains(&undo_scope), "{}", cx.status());
+        assert!(cx.status().contains(&lib_advice), "{}", cx.status());
+
+        // Previous Edits on 2 photos (open=2, previous=1 after switching):
+        open(&mut cx, 1);
+        cx.doc.edit_mut().set("contrast", 22.0);
+        cx.doc.edit_mut().commit("보정 변경");
+        frame(&mut cx);
+        open(&mut cx, 2);
+        select_ids(&mut cx, &[2, 3]);
+        assert!(cx.run("develop.paste_previous"));
+        frame(&mut cx);
+        assert!(cx.status().starts_with(&n_photos("이전 사진 보정", 2)), "{}", cx.status());
+        assert!(cx.status().contains(&undo_scope), "{}", cx.status());
+        assert!(cx.status().contains(&lib_advice), "{}", cx.status());
+
+        // 2. Loose-file Session (no library): must NOT mention edit history; per-photo Undo works.
+        let sdir = common::temp_dir(&format!("batch-status-session-{language:?}"));
+        let photos = common::eight_photos(&sdir)[..3].to_vec();
+        let mut session = Session::default();
+        session.add(photos);
+        let mut scx = context(session);
+        open(&mut scx, 1);
+        scx.doc.edit_mut().set("exposure", 0.5);
+        scx.doc.edit_mut().commit("보정 변경");
+        frame(&mut scx);
+        select_ids(&mut scx, &[1, 2, 3]);
+        assert!(scx.run("sync.selected"));
+        frame(&mut scx);
+        assert!(scx.status().starts_with(&n_photos("보정 동기화", 2)), "{}", scx.status());
+        assert!(scx.status().contains(&undo_scope), "{}", scx.status());
+        assert!(scx.status().contains(&mem_advice), "{}", scx.status());
+        assert!(!scx.status().contains(&lib_advice), "session must not mention edit history: {}", scx.status());
+        assert!(!scx.status().contains("보정 기록") && !scx.status().contains("edit history"), "{}", scx.status());
+
+        // Following the session advice actually restores photo 2.
+        open(&mut scx, 2);
+        assert_eq!(scx.doc.edit().settings().f64("exposure"), 0.5);
+        assert!(scx.run("develop.undo"));
+        frame(&mut scx);
+        assert_eq!(scx.doc.edit().settings().f64("exposure"), 0.0);
+
+        // Single-photo Reset Selected in Session: 1 changed (open only), no Undo notice.
+        open(&mut scx, 1);
+        select_ids(&mut scx, &[1]);
+        assert!(scx.run("sync.reset_selected"));
+        frame(&mut scx);
+        assert_eq!(scx.status(), one_photo("보정 초기화"));
+        assert!(!scx.status().contains(&undo_scope));
+    }
+    grainy_i18n::set_language(Language::Korean);
 }

@@ -202,8 +202,16 @@ impl Host for AppHost<'_> {
         if self.cx.doc.edit().version() != had {
             self.cx.set_before(false);
         }
-        let count = super::ask::thousands(ids.len() as i64);
-        self.cx.set_status(crate::text::tr_with("{0} · {1}장 변경", &[&tr(label), &count]));
+        if label == "AI 실행 취소" {
+            crate::commands::edit::batch_status_with(
+                self.cx,
+                label,
+                &ids,
+                "이 보정을 다시 적용하려면 AI에게 최근 일괄 작업을 다시 실행해 달라고 하세요.",
+            );
+        } else {
+            crate::commands::edit::batch_status(self.cx, label, &ids);
+        }
     }
     fn refresh_lists(&mut self) {
         let ensure = self.cx.doc.current().is_none();

@@ -144,7 +144,13 @@ fn entry(ui: &mut Ui, title: &str, key: &str, enabled: bool, checked: Option<boo
     if !shortcut.is_empty() {
         button = button.shortcut_text(shortcut);
     }
-    let clicked = ui.add_enabled(enabled, button).clicked();
+    let response = ui.add_enabled(enabled, button);
+    let response = match title {
+        "실행 취소" => response.on_hover_text(tr("열린 사진에서 실행 취소")),
+        "다시 실행" => response.on_hover_text(tr("열린 사진에서 다시 실행")),
+        _ => response,
+    };
+    let clicked = response.clicked();
     if clicked {
         ui.close();
     }
