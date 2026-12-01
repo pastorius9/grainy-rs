@@ -169,11 +169,7 @@ impl Env {
             while let Some(row) = rows.next().unwrap() {
                 let mut map = Map::new();
                 for (i, column) in columns.iter().enumerate() {
-                    if name == "photos" && column == "rs_import_start" {
-                        check_rs_lightroom_import_reference(db, row);
-                    } else {
-                        map.insert(column.clone(), self.cell(row.get_ref(i).unwrap()));
-                    }
+                    map.insert(column.clone(), self.cell(row.get_ref(i).unwrap()));
                 }
                 if name == "preview_state" {
                     // A trigger writes random tokens (randomblob): only their presence counts.
@@ -187,33 +183,6 @@ impl Env {
         }
         out
     }
-}
-
-/// Named Python-oracle exception: the one additional, photo-owned RS import reference.
-/// Check its type, owner and archive target before comparing every Python column unchanged.
-fn check_rs_lightroom_import_reference(db: &Connection, row: &rusqlite::Row<'_>) {
-    let path: String = row.get("path").unwrap();
-    let marker: Option<String> = row.get("rs_import_start").unwrap();
-    let id: i64 = row.get("id").unwrap();
-    let raw = grainy_app::commands::raw::is_raw_path(Path::new(&path));
-    let from_lightroom: bool = db
-        .query_row("SELECT EXISTS(SELECT 1 FROM lightroom_import_items WHERE photo_id=?)", [id], |r| r.get(0))
-        .unwrap();
-    if !raw || !from_lightroom {
-        assert!(marker.is_none());
-        return;
-    }
-    let marker: Value = serde_json::from_str(&marker.expect("RAW Lightroom import reference")).unwrap();
-    assert_eq!(marker.as_object().unwrap().len(), 1);
-    let reference = marker.get("lightroom").unwrap();
-    if reference.is_null() {
-        return;
-    }
-    assert_eq!(reference.as_object().unwrap().len(), 4);
-    assert!(reference.get("orientation").is_some());
-    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM lightroom_archive WHERE source_key=? AND kind='Adobe_imageDevelopSettings' AND source_id=? AND digest=?)",
-        rusqlite::params![reference["source"].as_str().unwrap(),reference["id"].as_str().unwrap(),reference["digest"].as_str().unwrap()], |r| r.get(0)).unwrap();
-    assert!(exists);
 }
 
 /// Compares the tables a golden step lists (the ones that changed) and the set of table names.

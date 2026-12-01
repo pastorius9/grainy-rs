@@ -645,10 +645,6 @@ impl CatalogDocument {
 
     /// Port of `activate`'s reads: the stored settings and the `undo:{id}` stacks.
     fn load(&mut self, id: u64) -> Result<EditState, String> {
-        self.load_with_history(id, None)
-    }
-
-    fn load_with_history(&mut self, id: u64, history: Option<&[HistoryEntry]>) -> Result<EditState, String> {
         if let Some(edit) = self.memory.remove(&id) {
             return Ok(edit);
         }
@@ -659,8 +655,7 @@ impl CatalogDocument {
             state.get(key).and_then(Value::as_array).map(|a| a.iter().map(settings_value).collect()).unwrap_or_default()
         };
         let mut edit = EditState::with_stacks(settings, stack("undo"), stack("redo"));
-        if let Some(base) = origin::read_loaded(&self.catalog, &row, Some(origin::Records { history, stacks: &state }))?
-        {
+        if let Some(base) = origin::read(&self.catalog, &row)? {
             edit.set_origin(base.settings);
             edit.pending_exposure = base.pending;
             edit.poll_exposure();
@@ -679,27 +674,35 @@ impl CatalogDocument {
 
     fn poll_resets(&mut self) -> Result<(), String> {
         self.edit.poll_exposure();
-        let ready: Vec<_> =
-            self.deferred_resets.iter().filter_map(|(&id, r)| Some((id, r.start.pending.as_ref()?.ready()?))).collect();
-        for (id, ev) in ready {
-            let request = &self.deferred_resets[&id];
+        let finished: Vec<_> = self
+            .deferred_resets
+            .iter()
+            .filter_map(|(&id, r)| {
+                let pending = r.start.pending.as_ref()?;
+                let state = pending.state();
+                (state != origin::DngKind::Pending).then_some((id, state, pending.exposure()))
+            })
+            .collect();
+        for (id, state, exposure) in finished {
+            let Some(request) = self.deferred_resets.remove(&id) else { continue };
             if self.reset_token(id)?.as_ref() != Some(&request.token)
                 || self.versions.get(&id).copied().unwrap_or(0) != request.version
             {
-                self.deferred_resets.remove(&id);
                 continue;
             }
-            let label = request.label.clone();
-            let mut base = request.start.settings.clone();
+            let Some(ev) = exposure else {
+                let _ = state;
+                continue;
+            };
+            let mut base = request.start.settings;
             base.set("exposure", ev);
             if self.current_id() == id {
                 if !self.edit.dirty() && !self.edit.has_journal() {
-                    self.edit.reset_to(base, &label);
+                    self.edit.reset_to(base, &request.label);
                 }
             } else {
-                self.edit_photo(id, &crate::state::full_reset_settings(base), &label)?;
+                self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)?;
             }
-            self.deferred_resets.remove(&id);
         }
         Ok(())
     }
@@ -801,19 +804,7 @@ impl CatalogDocument {
         Document::flush(self)?;
         let ids = self.selected_ids();
         for id in &ids {
-            let row = self.catalog.photo(*id as i64).map_err(err)?.ok_or("photo not found")?;
-            let start = if row["rs_import_start"].is_null() { origin::read(&self.catalog, &row)? } else { None };
-            self.catalog
-                .transaction(|| {
-                    let copy = self.catalog.virtual_copy(*id as i64)?;
-                    if let Some(start) = start.as_ref().filter(|s| s.pending.is_none()) {
-                        origin::preserve(&self.catalog, copy, &start.settings)?;
-                    } else if let Some(recipe) = row["rs_import_start"].as_str() {
-                        origin::store(self.catalog.connection(), copy, &serde_json::from_str(recipe)?)?;
-                    }
-                    Ok(())
-                })
-                .map_err(err)?;
+            self.catalog.virtual_copy(*id as i64).map_err(err)?;
         }
         self.request_refresh(false);
         Ok(ids.len())
@@ -854,12 +845,11 @@ impl Document for CatalogDocument {
         }
         self.selection = BTreeSet::from([entry.id]);
         self.selection_anchor = Some(entry.id);
-        let history = self.history_for(entry.id);
-        match self.load_with_history(entry.id, Some(&history)) {
+        match self.load(entry.id) {
             Ok(edit) => {
                 self.edit = edit;
                 self.open = Some(entry);
-                self.history = history;
+                self.refresh_history();
                 true
             }
             Err(message) => {
@@ -1009,7 +999,8 @@ impl Document for CatalogDocument {
     }
 
     fn pending_origin(&self) -> bool {
-        self.edit.pending_exposure.is_some() || !self.deferred_resets.is_empty()
+        self.edit.pending_exposure.as_ref().is_some_and(origin::DngExposure::is_pending)
+            || !self.deferred_resets.is_empty()
     }
 
     fn flush(&mut self) -> Result<(), String> {
@@ -1048,17 +1039,7 @@ impl Document for CatalogDocument {
         }
         self.flush()?;
         if let Some(open) = &self.open {
-            let id = open.id as i64;
-            self.catalog
-                .transaction(|| {
-                    if let Some(base) = self.edit.raw_origin().filter(|_| self.edit.pending_exposure.is_none()) {
-                        if self.catalog.photo(id)?.is_some_and(|p| p["rs_import_start"].is_null()) {
-                            origin::preserve(&self.catalog, id, base)?;
-                        }
-                    }
-                    self.catalog.clear_history(id)
-                })
-                .map_err(err)?;
+            self.catalog.clear_history(open.id as i64).map_err(err)?;
             self.history.clear();
         }
         Ok(())
@@ -1094,7 +1075,7 @@ impl Document for CatalogDocument {
         };
         if let Some(mut start) = start {
             if let Some(probe) = &start.pending {
-                if let Some(ev) = probe.ready() {
+                if let Some(ev) = probe.exposure() {
                     start.settings.set("exposure", ev);
                 } else if let Some(token) = self.reset_token(id)? {
                     self.deferred_resets.insert(
@@ -1135,7 +1116,7 @@ impl Document for CatalogDocument {
         if let Some(mut start) = start {
             if slider.key == "exposure" {
                 if let Some(probe) = &start.pending {
-                    if let Some(ev) = probe.ready() {
+                    if let Some(ev) = probe.exposure() {
                         start.settings.set("exposure", ev);
                     }
                 }
@@ -1436,9 +1417,40 @@ impl Document for CatalogDocument {
         if self.read_only {
             return Ok(());
         }
+        let mut merged = match metadata {
+            Value::Object(map) => map.clone(),
+            _ => Map::new(),
+        };
+        if let Ok(Some(row)) = self.catalog.photo(id as i64) {
+            if let Some(existing) = row["info"].as_object() {
+                for key in ["raw_default_applied", "preview_color_space", "linear_raw"] {
+                    if !merged.contains_key(key) {
+                        if let Some(value) = existing.get(key) {
+                            merged.insert(key.to_owned(), value.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let merged = Value::Object(merged);
         let mut fields = Map::new();
-        fields.insert("metadata".into(), Value::String(grainy_catalog::json::dumps(metadata, true, false, false)));
-        self.catalog.update(id as i64, &fields).map_err(err)
+        fields.insert("metadata".into(), Value::String(grainy_catalog::json::dumps(&merged, true, false, false)));
+        self.catalog.update(id as i64, &fields).map_err(err)?;
+        if self.open.as_ref().is_some_and(|o| o.id == id) {
+            if let Ok(Some(row)) = self.catalog.photo(id as i64) {
+                if let Ok(Some(base)) = origin::read(&self.catalog, &row) {
+                    let same_origin =
+                        self.edit.raw_origin().is_some_and(|cur| crate::state::settings_eq(cur, &base.settings));
+                    let same_pending = self.edit.pending_exposure.is_some() == base.pending.is_some();
+                    if !same_origin || !same_pending {
+                        self.edit.set_origin(base.settings);
+                        self.edit.pending_exposure = base.pending;
+                        self.edit.poll_exposure();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn metadata_catalog(&self) -> Option<&Catalog> {
@@ -1555,14 +1567,6 @@ pub mod import {
     /// files; `raw_defaults.import_preview(path, rules)` for RAW files (the built-in RAW development and the
     /// import rules, with the settings).
     pub fn preview(path: &Path, rules: &[Value]) -> Result<(ndarray::Array3<u8>, Value, Option<Settings>), String> {
-        preview_with_recipe(path, rules, &mut Value::Null)
-    }
-
-    fn preview_with_recipe(
-        path: &Path,
-        rules: &[Value],
-        recipe: &mut Value,
-    ) -> Result<(ndarray::Array3<u8>, Value, Option<Settings>), String> {
         let _timing = grainy_core::timing::Span::new("library.import.preview");
         if super::super::has_extension(path, &grainy_service::RAW_EXTENSIONS) {
             let mut info = match grainy_raw::metadata::read_metadata(path) {
@@ -1570,13 +1574,16 @@ pub mod import {
                 _ => Map::new(),
             };
             let format = path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+            let linear_raw = grainy_raw::raw_defaults::linear_raw(path);
             info.insert("format".into(), Value::String(format));
-            info.insert("linear_raw".into(), Value::Bool(grainy_raw::raw_defaults::linear_raw(path)));
+            info.insert("linear_raw".into(), Value::Bool(linear_raw));
             let info = Value::Object(info);
             let (settings, notes) = grainy_raw::raw_defaults::resolve(&info, rules, Some(path), None).map_err(err)?;
-            *recipe = origin::recipe(&info, path, &settings)?;
             let loaded = grainy_engine::files::library::import_source(path, &settings).map_err(err)?;
             let mut metadata = loaded.metadata;
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) {
+                metadata.insert("linear_raw".into(), Value::Bool(linear_raw));
+            }
             if !notes.is_empty() {
                 metadata.insert("raw_default_applied".into(), json!(notes));
             }
@@ -1617,31 +1624,25 @@ pub mod import {
         path: &'a Path,
         settings: Option<Settings>,
         info: Value,
-        recipe: Value,
         jpeg: Result<Vec<u8>, String>,
     }
 
     impl<'a> ImportPhoto<'a> {
         fn prepare(path: &'a Path, rules: &[Value], srgb: &Option<Vec<u8>>) -> Result<Self, String> {
-            let mut recipe = json!({});
-            let (pixels, info, settings) = preview_with_recipe(path, rules, &mut recipe)?;
+            let (pixels, info, settings) = preview(path, rules)?;
             let space = info["preview_color_space"].as_str().unwrap_or("sRGB");
             let jpeg = crate::thumbjpeg::encode(&pixels, if space == "sRGB" { srgb.clone() } else { None });
-            Ok(Self { path, settings, info, recipe, jpeg })
+            Ok(Self { path, settings, info, jpeg })
         }
 
         fn add(&self, catalog: &Catalog) -> grainy_catalog::Result<Option<i64>> {
             let path = self.path.to_string_lossy();
             catalog.immediate(|| {
-                // Catalog::add performs no writes for a duplicate. Both operations run on
-                // this connection under the same writer lock, including across app versions.
+                // Catalog::add performs no writes for a duplicate.
                 let previous = catalog.connection().total_changes();
                 let id = catalog.add(&path, self.settings.as_ref(), Some(&self.info), false)?;
                 if catalog.connection().total_changes() == previous {
                     return Ok(None);
-                }
-                if self.settings.is_some() {
-                    origin::store(catalog.connection(), id, &self.recipe)?;
                 }
                 Ok(Some(id))
             })

@@ -414,7 +414,7 @@ impl EditState {
     }
 
     pub(crate) fn poll_exposure(&mut self) {
-        if let Some(value) = self.pending_exposure.as_ref().and_then(|p| p.ready()) {
+        if let Some(value) = self.pending_exposure.as_ref().and_then(|p| p.exposure()) {
             self.pending_exposure = None;
             if let Some(base) = self.origin.as_mut() {
                 Arc::make_mut(base).set("exposure", value);
@@ -459,12 +459,6 @@ impl EditState {
                         return None;
                     }
                     let value = self.settings.value(key);
-                    if self.raw_origin().is_some()
-                        && matches!(key.as_str(), "masks" | "retouch")
-                        && value.as_array().is_some_and(Vec::is_empty)
-                    {
-                        return None;
-                    }
                     let differs = if key == "ai_denoise" {
                         !same_number(self.settings.f64(key), base.f64(key))
                     } else {
