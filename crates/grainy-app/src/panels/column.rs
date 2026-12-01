@@ -373,6 +373,18 @@ fn panel(
                 color,
             );
         }
+    } else if switch && edited {
+        // The changed values of an open panel can be on another tab or in a closed section.
+        widgets::paint_dot(ui, Pos2::new(summary_right - 3.0, rect.center().y), false);
+    }
+    if edited && room > 0.0 {
+        let left = if on && expanded { summary_right - 8.0 } else { summary_left };
+        let area = Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(summary_right, rect.bottom()));
+        ui.interact(area, egui::Id::unique(("panel_dot", key)), Sense::hover()).on_hover_text(format!(
+            "{}\n{}",
+            tr("기본값과 다른 보정이 있습니다"),
+            summary.join(" · ")
+        ));
     }
     if switch {
         widgets::paint_switch(ui, switch_rect, on, switch_hover);

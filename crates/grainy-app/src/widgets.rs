@@ -712,7 +712,12 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     // slider_rect expands 4 px horizontally into the panel side margin so calibrated drag endpoints
     // remain reachable without shifting the visible edges.
     let track = Rect::from_min_max(Pos2::new(rect.left(), split_y), rect.max);
-    let slider_rect = track.expand2(Vec2::new(4.0, 0.0));
+    // It also reaches up to the bottom of the label text, so the thin track is easy to grab.
+    let reach = if compact_h { 2.0 } else { 2.5 };
+    let slider_rect = Rect::from_min_max(
+        Pos2::new(track.left() - 4.0, track.top() - reach),
+        Pos2::new(track.right() + 4.0, track.bottom()),
+    );
     let track_w = track.width().max(1.0);
     let field_left = (track.right() - VALUE_WIDTH).max(rect.left());
     let field_rect = Rect::from_min_max(Pos2::new(field_left, rect.top()), Pos2::new(track.right() + 4.0, split_y));
@@ -733,7 +738,7 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     let slider_id = base.with("slider");
     let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
     let response = ui.interact(slider_rect, slider_id, sense);
-    let label_hovered = ui.rect_contains_pointer(label_rect) && !egui::Popup::is_any_open(ui.ctx());
+    let label_hovered = ui.is_enabled() && ui.rect_contains_pointer(label_rect) && !egui::Popup::is_any_open(ui.ctx());
     let label_double_clicked =
         label_hovered && ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
     let handle_rect = Rect::from_center_size(Pos2::new(x_of(position), rail_y), handle_size);
@@ -947,6 +952,7 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     let mut label_galley = galley(ui, label, row_font.clone(), label_color);
     if label_galley.size().x > max_label_w {
         label_galley = elided(ui, label, row_font, label_color, max_label_w);
+        ui.interact(label_rect, base.with("label"), Sense::hover()).on_hover_text(label);
     }
     let label_y = output.galley_pos.y + (output.galley.size().y - label_galley.size().y) * 0.5;
     painter.galley(Pos2::new(track.left(), label_y), label_galley, label_color);
