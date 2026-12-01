@@ -4,7 +4,7 @@
 //! A slider runs over the integers `low*scale ..= high*scale` and the value is `position / scale`, as the
 //! oracle's `QSlider` does (`Adjustment` in luma/widgets.py).
 
-/// What a double-click on the slider resets to (`Adjustment.default_value`).
+/// The built-in reference for standalone controls. Photo-bound meters receive their import default.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reset {
     /// `add_adjustment` in luma/app.py leaves `default_value = 0`. Oracle quirk kept: for `negative_range`

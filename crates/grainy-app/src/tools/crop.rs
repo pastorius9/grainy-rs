@@ -1266,13 +1266,7 @@ fn draw_crop(painter: &Painter, frame: &CropFrame) {
     painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.5, accent), StrokeKind::Middle);
     for (_, p) in CropFrame::handle_points(&r) {
         let square = Rect::from_center_size(Pos2::new(p[0] as f32, p[1] as f32), egui::vec2(8.0, 8.0));
-        painter.rect(
-            square,
-            CornerRadius::ZERO,
-            accent,
-            Stroke::new(1.0, crate::theme::BUTTON),
-            StrokeKind::Middle,
-        );
+        painter.rect(square, CornerRadius::ZERO, accent, Stroke::new(1.0, crate::theme::BUTTON), StrokeKind::Middle);
     }
     let hint = tr("안쪽 이동 · 모서리 조절 · 바깥 끌어 회전   |   Enter 적용 · Esc 취소");
     let font = egui::FontId::proportional(12.0);

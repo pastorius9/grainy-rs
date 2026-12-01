@@ -96,9 +96,9 @@ pub fn apply(ctx: &egui::Context) {
         .into();
         style.spacing.item_spacing = Vec2::new(5.0, 5.0);
         style.spacing.button_padding = Vec2::new(11.0, 7.0);
-        style.spacing.menu_margin = Margin::symmetric(0, 4);
+        style.spacing.menu_margin = Margin::symmetric(6, 4);
         style.spacing.interact_size.y = 22.0;
-        // `QScrollBar`: 7 px, a flat #48515b handle, always shown when there is something to scroll.
+        // Reserve a fixed-width scroll bar when there is content to scroll.
         style.spacing.scroll = egui::style::ScrollStyle::solid();
         style.spacing.scroll.bar_width = 7.0;
         style.spacing.scroll.handle_min_length = 24.0;
@@ -109,7 +109,8 @@ pub fn apply(ctx: &egui::Context) {
 
         let v = &mut style.visuals;
         v.dark_mode = true;
-        v.disabled_alpha = 0.65;
+        // Keep field outlines readable when egui composites a disabled child over its panel.
+        v.disabled_alpha = 0.90;
         v.window_highlight_topmost = false;
         v.override_text_color = None;
         v.panel_fill = BG;

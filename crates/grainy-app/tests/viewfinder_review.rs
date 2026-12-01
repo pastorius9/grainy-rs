@@ -196,3 +196,60 @@ fn review_timings() {
     }
     println!("preset_enter_leave_ms {:.4}", start.elapsed().as_secs_f64() * 10.);
 }
+
+#[test]
+#[ignore = "requires review photo copies and an output directory"]
+fn six_meter_states() {
+    let _lock = common::language_lock();
+    grainy_i18n::set_language(Language::Korean);
+    let dir = PathBuf::from(std::env::var_os("GRAINY_REVIEW_OUTPUT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut h = build([1600., 1000.]);
+    common::snapshot::settle_frame(&mut h);
+    h.state_mut().set_expanded_panels(&["basic"]);
+    h.step();
+    let id = egui::Id::unique(("adjustment", "exposure")).with("slider");
+    let rect = h.ctx.read_response(id).unwrap().rect;
+    let outside = egui::pos2(160., 420.);
+    let save_row = |h: &mut Harness<'_, GrainyApp>, name: &str, warm: bool| {
+        let screen = h.render().unwrap();
+        let row = image::imageops::crop_imm(
+            &screen,
+            rect.left() as u32 - 2,
+            rect.top() as u32,
+            rect.width() as u32 + 64,
+            rect.height() as u32,
+        )
+        .to_image();
+        let has_light = row.pixels().any(|p| p.0[..3] == [255, 215, 156]);
+        assert_eq!(has_light, warm, "{name}");
+        row.save(dir.join(format!("{name}.png"))).unwrap();
+    };
+    h.hover_at(outside);
+    h.step();
+    save_row(&mut h, "1-default", false);
+    h.hover_at(rect.center());
+    h.step();
+    save_row(&mut h, "2-hover", false);
+    h.run_steps(6);
+    h.render().unwrap().save(dir.join("tooltip.png")).unwrap();
+    h.hover_at(outside);
+    h.state_mut().edit_state_mut().set("exposure", 0.75);
+    h.step();
+    save_row(&mut h, "3-changed", true);
+    h.drag_at(rect.center() + egui::vec2(32., 0.));
+    h.step();
+    h.hover_at(rect.center() + egui::vec2(48., 0.));
+    h.step();
+    save_row(&mut h, "4-dragging", true);
+    h.drop_at(rect.center() + egui::vec2(48., 0.));
+    h.step();
+    h.hover_at(outside);
+    h.ctx.memory_mut(|m| m.request_focus(id));
+    h.step();
+    save_row(&mut h, "5-focus", true);
+    h.ctx.memory_mut(|m| m.surrender_focus(id));
+    h.state_mut().edit_state_mut().switch_panel("basic", false);
+    h.run_steps(2);
+    save_row(&mut h, "6-off", false);
+}

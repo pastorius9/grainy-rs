@@ -34,8 +34,13 @@ pub fn brackets(painter: &egui::Painter, rect: Rect, arm: f32) {
 pub fn paint_focus(ctx: &egui::Context) {
     if let Some(response) = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)) {
         if response.interact_rect.is_positive() && !response.is_pointer_button_down_on() {
-            let painter = ctx.layer_painter(response.layer_id).with_clip_rect(response.interact_rect);
-            brackets(&painter, response.rect.shrink(1.5), 7.0);
+            let pass = ctx.cumulative_pass_nr();
+            let row = ctx.data(|d| d.get_temp::<(u64, Id, Rect, Rect)>(Id::unique("focused_meter_bounds")));
+            let (bounds, clip) = row
+                .filter(|(stamp, id, _, _)| *stamp == pass && *id == response.id)
+                .map_or((response.rect, response.interact_rect), |(_, _, bounds, clip)| (bounds, clip));
+            let painter = ctx.layer_painter(response.layer_id).with_clip_rect(clip.intersect(bounds));
+            brackets(&painter, bounds.shrink(1.5), 7.0);
         }
     }
 }
@@ -156,6 +161,7 @@ impl<'a> Button<'a> {
         let hover = self.enabled && response.hovered();
         let pressed = self.enabled && response.is_pointer_button_down_on();
         let (fill, border, text) = match self.kind {
+            _ if !ui.is_enabled() => (t::BUTTON, Some(t::BUTTON_BORDER), t::VALUE),
             _ if !self.enabled => (t::BUTTON, Some(t::BUTTON_BORDER), t::BUTTON_DISABLED_TEXT),
             Kind::Primary => (if hover { t::PRIMARY_HOVER } else { t::PRIMARY }, None, t::PRIMARY_TEXT),
             Kind::Feedback if pressed => {
@@ -215,29 +221,51 @@ pub fn elided_middle(ui: &Ui, text: &str, font: FontId, color: Color32, width: f
     if full.size().x <= width {
         return full;
     }
+    // A ten-photo strip can otherwise shape hundreds of progressively shorter filenames per frame.
+    // Cache only the chosen text. egui owns the galley and can rebuild it when its atlas changes.
+    type Captions = egui::cache::FramePublisher<Id, Arc<str>>;
+    let key = Id::unique((
+        "fitted_caption",
+        text,
+        &font.family,
+        font.size.to_bits(),
+        width.to_bits(),
+        ui.ctx().pixels_per_point().to_bits(),
+    ));
+    let previous = ui.memory_mut(|m| {
+        let entries = m.caches.cache::<Captions>();
+        let value = entries.get(&key)?.clone();
+        entries.set(key, value.clone());
+        Some(value)
+    });
+    if let Some(previous) = previous {
+        return galley(ui, previous.as_ref(), font, color);
+    }
     let chars: Vec<char> = text.chars().collect();
     let candidate = |keep: usize| {
         let head = keep.div_ceil(2);
         let tail = keep / 2;
-        let value =
-            chars[..head].iter().collect::<String>() + "…" + &chars[chars.len() - tail..].iter().collect::<String>();
-        galley(ui, value, font.clone(), color)
+        chars[..head].iter().collect::<String>() + "…" + &chars[chars.len() - tail..].iter().collect::<String>()
     };
-    // Preserve the original fitting order for normal labels. Bound shaping work for long metadata names.
-    if chars.len() <= 64 {
-        return (1..chars.len()).rev().map(candidate).find(|g| g.size().x <= width).unwrap_or_else(|| candidate(0));
-    }
-    let mut low = 0;
-    let mut high = chars.len();
-    while high - low > 1 {
-        let mid = low + (high - low) / 2;
-        if candidate(mid).size().x <= width {
-            low = mid;
-        } else {
-            high = mid;
+    let fits = |n| galley(ui, candidate(n), font.clone(), color).size().x <= width;
+    let keep = if chars.len() <= 64 {
+        (1..chars.len()).rev().find(|&n| fits(n)).unwrap_or_default()
+    } else {
+        let mut low = 0;
+        let mut high = chars.len();
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if fits(mid) {
+                low = mid;
+            } else {
+                high = mid;
+            }
         }
-    }
-    candidate(low)
+        low
+    };
+    let fitted: Arc<str> = candidate(keep).into();
+    ui.memory_mut(|m| m.caches.cache::<Captions>().set(key, fitted.clone()));
+    galley(ui, fitted.as_ref(), font, color)
 }
 
 /// Buttons side by side with no gap, filling `width` in equal parts (a row of QPushButtons in a QHBoxLayout
@@ -339,7 +367,7 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, text: &str) -> Response {
     response
 }
 
-/// `PanelSwitch`: a flat track with a square knob, right when on.
+/// A thumb at the right end means the panel is on.
 pub fn paint_switch(ui: &Ui, rect: Rect, on: bool, hover: bool) {
     let (mut track, mut knob) =
         if on { (t::SWITCH_TRACK_ON, t::SWITCH_KNOB_ON) } else { (t::SWITCH_TRACK_OFF, t::SWITCH_KNOB_OFF) };
@@ -403,7 +431,7 @@ struct Grab {
 /// Width of the number field in a compact row.
 pub const VALUE_WIDTH: f32 = 55.0;
 
-/// The compact slider row of the oracle's `Adjustment`: label (88 px, wraps), slider, signed number field (55 px).
+/// A label above its track, with a fixed-width numeric field at the right.
 /// Dragging sets values live and commits on release; a double-click resets; typing a number and pressing Enter or
 /// leaving the field sets and commits.
 pub fn adjustment(ui: &mut Ui, spec: &Spec, value: f64, enabled: bool) -> RowEvent {
@@ -438,7 +466,8 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     let position = spec.position(value);
     let span = (high - low).max(1) as f32;
     let handle_size = Vec2::new(3.0, 8.0);
-    let track = slider_rect.shrink2(Vec2::new(handle_size.x / 2.0, 0.0));
+    // Preserve the pointer's calibrated endpoints while drawing a narrower needle.
+    let track = slider_rect.shrink2(Vec2::new(4.0, 0.0));
     let x_of = |p: i64| track.left() + (p - low) as f32 / span * track.width();
     let p_of = |x: f32| low + (((x - track.left()) / track.width()).clamp(0.0, 1.0) * span).round() as i64;
     let slider_id = base.with("slider");
@@ -485,6 +514,10 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     if enabled && ui.is_enabled() {
         basic_keys::on_row(&response, spec, value, &mut event, compact);
     }
+    if response.has_focus() {
+        let bounds = (ui.ctx().cumulative_pass_nr(), response.id, rect, ui.clip_rect());
+        ui.data_mut(|d| d.insert_temp(Id::unique("focused_meter_bounds"), bounds));
+    }
     let painter = ui.painter();
     let shown = event.set.map_or(position, |v| spec.position(v));
     let zero = spec.position(origin);
@@ -502,7 +535,7 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
         painter.rect_filled(rect, 3, t::BUTTON);
     }
     let label_font = if changed && illuminated { t::bold(12.0) } else { t::font(12.0) };
-    painter.text(inner.left_top() + Vec2::new(3.0, 0.0), Align2::LEFT_TOP, label, label_font, color);
+    painter.text(inner.left_top() + Vec2::new(8.0, 0.0), Align2::LEFT_TOP, label, label_font, color);
     let rail = Rect::from_min_max(Pos2::new(track.left(), rail_y - 0.5), Pos2::new(track.right(), rail_y + 0.5));
     paint_rail(painter, rail, spec.key, illuminated);
     for x in [track.left(), track.right()] {
@@ -528,6 +561,10 @@ pub fn meter(ui: &mut Ui, id: &str, label: &str, spec: &Spec, value: f64, origin
     }
     let needle =
         Rect::from_center_size(center, Vec2::new(if dragging { 4.0 } else { 3.0 }, if changed { 8.0 } else { 6.0 }));
+    if changed && illuminated {
+        let glow = Color32::from_rgba_unmultiplied(t::LIT.r(), t::LIT.g(), t::LIT.b(), 102);
+        painter.add(egui::epaint::RectShape::filled(needle.expand(1.0), 2, glow).with_blur_width(6.0));
+    }
     painter.rect_filled(needle, 1, ink);
     let slider_value = spec.value_at(shown);
     let slider_label = label.to_owned();
