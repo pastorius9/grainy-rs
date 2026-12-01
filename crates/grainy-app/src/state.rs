@@ -113,6 +113,8 @@ pub struct EditState {
     redo: Vec<Settings>,
     history: Vec<String>,
     version: u64,
+    /// Counts real setting/undo/redo mutations (excludes origin/exposure resolution).
+    mutations: u64,
     origin: Option<Arc<Settings>>,
     pub(crate) pending_exposure: Option<crate::document::catalog::origin::DngExposure>,
     changed: OnceLock<Map<String, Value>>,
@@ -156,6 +158,7 @@ impl EditState {
             redo: redo.iter().map(|s| normalized(&s.0)).collect(),
             history: Vec::new(),
             version: 0,
+            mutations: 0,
             origin: None,
             pending_exposure: None,
             changed: OnceLock::new(),
@@ -179,6 +182,11 @@ impl EditState {
         self.version
     }
 
+    /// Counts real edits, undos, redos, resets and replacements (excludes background origin resolution).
+    pub(crate) fn mutations(&self) -> u64 {
+        self.mutations
+    }
+
     /// Port of `set_setting`: sets a value without committing, switches on the panel that owns it, and moves a
     /// roll-off photo to the current process when Highlights or Shadows move.
     pub fn set(&mut self, key: &str, value: impl Into<Value>) {
@@ -187,6 +195,7 @@ impl EditState {
             self.settings.set("tone_version", 3);
         }
         panels::switch_on(&mut self.settings, &[key]);
+        self.mutations += 1;
         self.invalidate();
     }
 
@@ -244,6 +253,7 @@ impl EditState {
             if upgraded && tones_match(self.settings(), self.origin()) {
                 self.settings.set("tone_version", 2);
             }
+            self.mutations += 1;
             self.invalidate();
         } else {
             self.set(key, value);
@@ -258,6 +268,7 @@ impl EditState {
     /// already switched its panels on). The caller commits.
     pub fn set_all(&mut self, settings: Settings) {
         self.settings = settings;
+        self.mutations += 1;
         self.invalidate();
     }
 
@@ -316,6 +327,7 @@ impl EditState {
     fn restore(&mut self, settings: Settings) {
         self.settings = normalized(&settings.0);
         self.last_saved = self.settings.clone();
+        self.mutations += 1;
         self.invalidate();
         self.journal.push(Change::Restored { settings: self.settings.clone() });
     }
@@ -373,6 +385,7 @@ impl EditState {
                 self.settings.set("panels_off", list);
             }
         }
+        self.mutations += 1;
         self.invalidate();
         let title = grainy_i18n::tr(panels::title(panel));
         let label = if on { tr_with!("{0} 켜기", title) } else { tr_with!("{0} 끄기", title) };
@@ -383,6 +396,7 @@ impl EditState {
     pub fn replace(&mut self, settings: Settings, label: &str) {
         self.commit("보정 변경");
         self.settings = normalized(&settings.0);
+        self.mutations += 1;
         self.invalidate();
         self.commit(label);
     }
@@ -401,6 +415,7 @@ impl EditState {
             return false;
         }
         self.settings = target;
+        self.mutations += 1;
         self.invalidate();
         if self.commit(label) {
             self.commits.last_mut().expect("reset commit").whole_reset = true;

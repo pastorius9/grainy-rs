@@ -164,6 +164,7 @@ fn restore(doc: &mut CatalogDocument, path: &Path) -> Result<FileReply, String> 
     crate::paths::writable(&doc.catalog.directory().join("backups")).map_err(err)?;
     grainy_library::library::restore_backup(&doc.catalog, path).map_err(err)?;
     doc.clear_active_photo();
+    doc.cancel_all_deferred();
     doc.query.collection = None;
     doc.query.rules = json!({});
     doc.query.folder = None;

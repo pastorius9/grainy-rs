@@ -2,11 +2,29 @@
 //! recorded rule names and current RAW default rules. Never store a duplicate copy in the library,
 //! and never read a RAW file on the interface thread.
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::*;
 use grainy_raw::raw_defaults;
+
+/// Maximum time a reset waits for an unresponsive original file before cancelling.
+pub(crate) const RESET_TIMEOUT: Duration = Duration::from_secs(10);
+/// Small fixed worker count so one hung drive never delays other photos and stuck threads never pile up.
+pub(crate) const POOL_THREADS: usize = 4;
+/// Upper bound on queued background DNG probes so stuck readers never grow the queue without limit.
+pub(crate) const QUEUE_CAPACITY: usize = 64;
+
+pub(crate) type OriginWaker = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type MonoClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+#[cfg(test)]
+pub(crate) type DngProber = Arc<dyn Fn(&Path) -> DngKind + Send + Sync>;
+
+pub(crate) fn system_clock() -> MonoClock {
+    Arc::new(Instant::now)
+}
 
 /// Whether a DNG file is linear or mosaic, when not stored in `photos.metadata`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,10 +39,17 @@ pub(crate) enum DngKind {
     Unreadable,
 }
 
-type Fingerprint = (u64, u64);
+pub(crate) type Fingerprint = (u64, u64);
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProbeResult {
+    pub(crate) kind: DngKind,
+    pub(crate) finished_at: Instant,
+    pub(crate) observed_fingerprint: Option<Fingerprint>,
+}
 
 fn dng_cache() -> &'static Mutex<HashMap<(PathBuf, Fingerprint), bool>> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<(PathBuf, Fingerprint), bool>>> = std::sync::OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Fingerprint), bool>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -35,6 +60,13 @@ pub(crate) fn fingerprint_of_map(info: &Map<String, Value>) -> Option<Fingerprin
 
 pub(crate) fn fingerprint_of(info: &Value) -> Option<Fingerprint> {
     fingerprint_of_map(info.as_object()?)
+}
+
+/// Reads the current on-disk `(size, mtime_ns)` fingerprint. Must ONLY be called on background threads.
+pub(crate) fn file_fingerprint(path: &Path) -> Option<Fingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos() as u64;
+    Some((meta.len(), mtime_ns))
 }
 
 pub(crate) fn remember_dng_linear(path: &Path, fingerprint: Option<Fingerprint>, linear: bool) {
@@ -52,6 +84,13 @@ pub(crate) fn cached_dng_linear(path: &Path, fingerprint: Option<Fingerprint>) -
     cache.get(&(path.to_path_buf(), fingerprint)).copied()
 }
 
+/// Drops any cached linear/mosaic entries recorded for `path` (e.g. after file replacement or relink).
+#[allow(dead_code)]
+pub(crate) fn forget_dng_path(path: &Path) {
+    let mut cache = dng_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.retain(|(p, _), _| p != path);
+}
+
 fn probe_dng_file(path: &Path) -> DngKind {
     match raw_defaults::dng_linear_kind(path) {
         Some(linear) => DngKind::Known(linear),
@@ -63,58 +102,222 @@ fn probe_dng_file(path: &Path) -> DngKind {
     }
 }
 
-/// Asynchronous DNG kind lookup for legacy rows that lack `linear_raw` in their stored camera info.
-/// A single worker keeps slow drives off both the UI thread and the image-processing pool.
-/// Dropped requests skip queued disk reads.
-#[derive(Clone, Debug)]
-pub(crate) struct DngExposure {
+struct ProbeJob {
     path: PathBuf,
     fingerprint: Option<Fingerprint>,
-    kind: Arc<std::sync::OnceLock<DngKind>>,
-    linear: f64,
-    mosaic: f64,
+    slot: Weak<OnceLock<ProbeResult>>,
+    waker: Option<OriginWaker>,
 }
 
-impl DngExposure {
-    pub(crate) fn probe(path: &Path, fingerprint: Option<Fingerprint>, linear: f64, mosaic: f64) -> Self {
-        type Request = (PathBuf, Option<Fingerprint>, std::sync::Weak<std::sync::OnceLock<DngKind>>);
-        static QUEUE: std::sync::OnceLock<std::sync::mpsc::Sender<Request>> = std::sync::OnceLock::new();
-        let queue = QUEUE.get_or_init(|| {
-            let (send, recv) = std::sync::mpsc::channel::<Request>();
-            let _ = std::thread::Builder::new().name("raw-import-kind".into()).spawn(move || {
-                for (path, fingerprint, request) in recv {
-                    if let Some(result) = request.upgrade() {
-                        if result.get().is_some() {
-                            continue;
+struct PoolState {
+    queue: Mutex<VecDeque<ProbeJob>>,
+    available: Condvar,
+    closed: AtomicBool,
+    capacity: usize,
+}
+
+/// Fixed-size worker pool with a bounded queue for background DNG header reads.
+pub(crate) struct DngProbePool {
+    state: Arc<PoolState>,
+}
+
+impl std::fmt::Debug for DngProbePool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DngProbePool").field("capacity", &self.state.capacity).finish()
+    }
+}
+
+impl Drop for DngProbePool {
+    fn drop(&mut self) {
+        self.state.closed.store(true, Ordering::Release);
+        self.state.available.notify_all();
+    }
+}
+
+impl DngProbePool {
+    fn spawn(
+        threads: usize,
+        capacity: usize,
+        clock: MonoClock,
+        prober: Arc<dyn Fn(&Path) -> DngKind + Send + Sync>,
+    ) -> Arc<Self> {
+        let state = Arc::new(PoolState {
+            queue: Mutex::new(VecDeque::with_capacity(capacity.min(64))),
+            available: Condvar::new(),
+            closed: AtomicBool::new(false),
+            capacity: capacity.max(1),
+        });
+        for index in 0..threads.max(1) {
+            let worker_state = Arc::clone(&state);
+            let worker_prober = Arc::clone(&prober);
+            let worker_clock = Arc::clone(&clock);
+            let _ = std::thread::Builder::new().name(format!("raw-import-kind-{index}")).spawn(move || {
+                loop {
+                    let job = {
+                        let mut queue = worker_state.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        loop {
+                            if let Some(job) = queue.pop_front() {
+                                break job;
+                            }
+                            if worker_state.closed.load(Ordering::Acquire) {
+                                return;
+                            }
+                            queue = worker_state
+                                .available
+                                .wait(queue)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
-                        let kind = probe_dng_file(&path);
-                        if let DngKind::Known(is_linear) = kind {
-                            remember_dng_linear(&path, fingerprint, is_linear);
+                    };
+                    let Some(result) = job.slot.upgrade() else { continue };
+                    if result.get().is_some() {
+                        continue;
+                    }
+                    let kind = (worker_prober)(&job.path);
+                    let observed_fingerprint =
+                        if matches!(kind, DngKind::Known(_)) { file_fingerprint(&job.path) } else { None };
+                    if let DngKind::Known(is_linear) = kind {
+                        // Cache under the actual observed fingerprint when available so a replaced file
+                        // never poisons the old fingerprint's entry.
+                        remember_dng_linear(&job.path, observed_fingerprint.or(job.fingerprint), is_linear);
+                    }
+                    let finished_at = (worker_clock)();
+                    if result.set(ProbeResult { kind, finished_at, observed_fingerprint }).is_ok() {
+                        if let Some(waker) = &job.waker {
+                            waker();
                         }
-                        let _ = result.set(kind);
                     }
                 }
             });
-            send
-        });
-        let kind = Arc::new(std::sync::OnceLock::new());
-        if queue.send((path.to_owned(), fingerprint, Arc::downgrade(&kind))).is_err() {
-            let _ = kind.set(DngKind::Unreadable);
         }
-        Self { path: path.to_owned(), fingerprint, kind, linear, mosaic }
+        Arc::new(Self { state })
+    }
+
+    pub(crate) fn global() -> Arc<Self> {
+        static GLOBAL: OnceLock<Arc<DngProbePool>> = OnceLock::new();
+        Arc::clone(GLOBAL.get_or_init(|| {
+            Self::spawn(POOL_THREADS, QUEUE_CAPACITY, system_clock(), Arc::new(probe_dng_file))
+        }))
     }
 
     #[cfg(test)]
-    pub(crate) fn with_slot(path: PathBuf, kind: Arc<std::sync::OnceLock<DngKind>>, linear: f64, mosaic: f64) -> Self {
-        Self { path, fingerprint: None, kind, linear, mosaic }
+    pub(crate) fn with_prober(threads: usize, capacity: usize, clock: MonoClock, prober: DngProber) -> Arc<Self> {
+        Self::spawn(threads, capacity, clock, prober)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_len(&self) -> usize {
+        self.state.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len()
+    }
+
+    fn enqueue(&self, path: PathBuf, fingerprint: Option<Fingerprint>, waker: Option<OriginWaker>) -> Arc<OnceLock<ProbeResult>> {
+        let slot = Arc::new(OnceLock::new());
+        let mut queue = self.state.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Prune dropped or already-resolved jobs so cancelled requests never occupy bounded queue space.
+        queue.retain(|job| job.slot.upgrade().is_some_and(|s| s.get().is_none()));
+        if queue.len() < self.state.capacity {
+            queue.push_back(ProbeJob { path, fingerprint, slot: Arc::downgrade(&slot), waker });
+            self.state.available.notify_one();
+        }
+        slot
+    }
+}
+
+/// Asynchronous DNG kind lookup for legacy rows that lack `linear_raw` in their stored camera info.
+/// A small fixed worker pool keeps slow drives off both the UI thread and the image-processing pool.
+/// Dropped requests skip queued disk reads.
+#[derive(Clone)]
+pub(crate) struct DngExposure {
+    path: PathBuf,
+    fingerprint: Option<Fingerprint>,
+    kind: Arc<OnceLock<ProbeResult>>,
+    #[cfg(test)]
+    legacy_slot: Option<Arc<OnceLock<DngKind>>>,
+    linear: f64,
+    mosaic: f64,
+    pool: Arc<DngProbePool>,
+    waker: Option<OriginWaker>,
+    clock: MonoClock,
+}
+
+impl std::fmt::Debug for DngExposure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DngExposure")
+            .field("path", &self.path)
+            .field("fingerprint", &self.fingerprint)
+            .field("state", &self.state())
+            .field("linear", &self.linear)
+            .field("mosaic", &self.mosaic)
+            .finish()
+    }
+}
+
+impl DngExposure {
+    pub(crate) fn probe_on(
+        pool: Arc<DngProbePool>,
+        clock: MonoClock,
+        waker: Option<OriginWaker>,
+        path: &Path,
+        fingerprint: Option<Fingerprint>,
+        linear: f64,
+        mosaic: f64,
+    ) -> Self {
+        let kind = pool.enqueue(path.to_owned(), fingerprint, waker.clone());
+        Self {
+            path: path.to_owned(),
+            fingerprint,
+            kind,
+            #[cfg(test)]
+            legacy_slot: None,
+            linear,
+            mosaic,
+            pool,
+            waker,
+            clock,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_slot(path: PathBuf, kind: Arc<OnceLock<DngKind>>, linear: f64, mosaic: f64) -> Self {
+        Self {
+            path,
+            fingerprint: None,
+            kind: Arc::new(OnceLock::new()),
+            legacy_slot: Some(kind),
+            linear,
+            mosaic,
+            pool: DngProbePool::global(),
+            waker: None,
+            clock: system_clock(),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     pub(crate) fn state(&self) -> DngKind {
-        self.kind.get().copied().unwrap_or(DngKind::Pending)
+        if let Some(res) = self.kind.get() {
+            return res.kind;
+        }
+        #[cfg(test)]
+        if let Some(slot) = &self.legacy_slot {
+            if let Some(kind) = slot.get().copied() {
+                return kind;
+            }
+        }
+        DngKind::Pending
     }
 
     pub(crate) fn is_pending(&self) -> bool {
-        self.kind.get().is_none()
+        self.state() == DngKind::Pending
+    }
+
+    pub(crate) fn finished_at(&self) -> Option<Instant> {
+        self.kind.get().map(|r| r.finished_at)
+    }
+
+    pub(crate) fn observed_fingerprint(&self) -> Option<Fingerprint> {
+        self.kind.get().and_then(|r| r.observed_fingerprint)
     }
 
     pub(crate) fn exposure(&self) -> Option<f64> {
@@ -127,11 +330,25 @@ impl DngExposure {
 
     pub(crate) fn resolve_known(&self, linear: bool) {
         remember_dng_linear(&self.path, self.fingerprint, linear);
-        let _ = self.kind.set(DngKind::Known(linear));
+        let finished_at = (self.clock)();
+        let res = ProbeResult { kind: DngKind::Known(linear), finished_at, observed_fingerprint: self.fingerprint };
+        if self.kind.set(res).is_ok() {
+            if let Some(waker) = &self.waker {
+                waker();
+            }
+        }
     }
 
     pub(crate) fn reprobe(&self) -> Self {
-        Self::probe(&self.path, self.fingerprint, self.linear, self.mosaic)
+        Self::probe_on(
+            Arc::clone(&self.pool),
+            Arc::clone(&self.clock),
+            self.waker.clone(),
+            &self.path,
+            self.fingerprint,
+            self.linear,
+            self.mosaic,
+        )
     }
 }
 
@@ -168,7 +385,18 @@ fn resolve_for_info(info: &Value, path: &Path, rules: &[Value], force_enabled: b
     run(&forced).or_else(|_| run(&[])).map(|(settings, _)| settings)
 }
 
+#[cfg(test)]
 pub(super) fn read(catalog: &Catalog, row: &Value) -> Result<Option<Start>, String> {
+    read_with(catalog, row, &DngProbePool::global(), &system_clock(), None)
+}
+
+pub(super) fn read_with(
+    catalog: &Catalog,
+    row: &Value,
+    pool: &Arc<DngProbePool>,
+    clock: &MonoClock,
+    waker: Option<OriginWaker>,
+) -> Result<Option<Start>, String> {
     let path = Path::new(row["path"].as_str().unwrap_or_default());
     if !crate::commands::raw::is_raw_path(path) {
         return Ok(None);
@@ -221,7 +449,15 @@ pub(super) fn read(catalog: &Catalog, row: &Value) -> Result<Option<Start>, Stri
     if let Some(is_linear) = cached_dng_linear(path, fingerprint) {
         return Ok(Some(Start { settings: if is_linear { linear } else { mosaic }, pending: None }));
     }
-    let probe = DngExposure::probe(path, fingerprint, linear.f64("exposure"), mosaic.f64("exposure"));
+    let probe = DngExposure::probe_on(
+        Arc::clone(pool),
+        Arc::clone(clock),
+        waker,
+        path,
+        fingerprint,
+        linear.f64("exposure"),
+        mosaic.f64("exposure"),
+    );
     Ok(Some(Start { settings: mosaic, pending: Some(probe) }))
 }
 

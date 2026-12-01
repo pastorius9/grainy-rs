@@ -1047,3 +1047,591 @@ fn auto_sync_whole_reset_applies_non_exposure_immediately_on_pending_dng_and_res
         crate::state::changed_keys(&expected_nef, &actual_nef),
     );
 }
+
+fn run_egui_frame(ctx: &eframe::egui::Context, mut f: impl FnMut()) -> std::time::Duration {
+    let mut output = ctx.run_ui(eframe::egui::RawInput::default(), |_ui| f());
+    output.textures_delta.clear();
+    output.viewport_output[&eframe::egui::ViewportId::ROOT].repaint_delay
+}
+
+fn settle_egui(ctx: &eframe::egui::Context) {
+    for _ in 0..3 {
+        let _ = run_egui_frame(ctx, || {});
+    }
+}
+
+#[test]
+fn p4_repro_waiting_reset_must_show_waiting_and_final_status_and_not_poll_at_200ms() {
+    use crate::{context::AppContext, render::TestCard};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dng = temp.path().join("slow-waiting.dng");
+    std::fs::copy(linear_fixture(), &dng).unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -1.5);
+    edited.set("contrast", 18);
+    let info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let id = catalog.add(dng.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let slot = Arc::new(std::sync::OnceLock::new());
+    doc.edit_mut().pending_exposure = Some(origin::DngExposure::with_slot(dng, slot, 0.75, 1.5));
+
+    let egui_ctx = eframe::egui::Context::default();
+    settle_egui(&egui_ctx);
+    let mut cx = AppContext::new(&egui_ctx, Box::new(TestCard::default()), Box::new(doc));
+    cx.set_status("");
+    cx.run("develop.reset");
+    cx.flush();
+    assert!(
+        !cx.status().is_empty(),
+        "waiting reset was silent! expected waiting status message, got empty string"
+    );
+
+    // Check repaint behavior while waiting: must NOT continuously request repaint every 200ms!
+    let delay = run_egui_frame(&egui_ctx, || cx.flush_when_ready());
+    assert!(
+        delay >= std::time::Duration::from_secs(5),
+        "flush_when_ready is polling continuously while waiting (repaint_delay={delay:?})"
+    );
+    let _ = id;
+}
+
+#[test]
+fn p4_repro_deleted_photo_in_deferred_reset_must_not_fail_flush_or_block_other_photos() {
+    use crate::{context::AppContext, render::TestCard};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dng_a = temp.path().join("deleted-a.dng");
+    let dng_b = temp.path().join("surviving-b.dng");
+    std::fs::copy(linear_fixture(), &dng_a).unwrap();
+    std::fs::copy(linear_fixture(), &dng_b).unwrap();
+    let nef_c = temp.path().join("open-c.nef");
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -1.5);
+    edited.set("contrast", 20);
+    let dng_info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let nef_info = json!({"format":"NEF","iso":400,"raw_default_applied":["RAW 기본 현상"]});
+    let (nef_start, _) = grainy_raw::raw_defaults::resolve(&nef_info, &[], Some(&nef_c), None).unwrap();
+
+    let a_id = catalog.add(dng_a.to_str().unwrap(), Some(&edited), Some(&dng_info), false).unwrap() as u64;
+    let b_id = catalog.add(dng_b.to_str().unwrap(), Some(&edited), Some(&dng_info), false).unwrap() as u64;
+    let c_id = catalog.add(nef_c.to_str().unwrap(), Some(&nef_start), Some(&nef_info), false).unwrap() as u64;
+    // Older/unrendered rows may lack a `preview_state` row, so `reset_token` is `None`.
+    catalog.connection().execute("DELETE FROM preview_state WHERE photo_id IN (?, ?)", [a_id as i64, b_id as i64]).unwrap();
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    // Hold controlled pending slots by inserting deferred resets via open -> switch or direct pending exposure.
+    doc.select(doc.index_of(a_id).unwrap());
+    let slot_a = Arc::new(std::sync::OnceLock::new());
+    doc.edit_mut().pending_exposure = Some(origin::DngExposure::with_slot(dng_a.clone(), slot_a, 0.75, 1.5));
+    doc.reset_photo(a_id, "보정 초기화").unwrap();
+
+    doc.select(doc.index_of(b_id).unwrap());
+    let slot_b = Arc::new(std::sync::OnceLock::new());
+    doc.edit_mut().pending_exposure = Some(origin::DngExposure::with_slot(dng_b.clone(), slot_b, 0.75, 1.5));
+    doc.reset_photo(b_id, "보정 초기화").unwrap();
+
+    doc.select(doc.index_of(c_id).unwrap());
+    // Delete photo A from the catalog while both A and B are waiting.
+    doc.catalog().remove_photos(&[a_id as i64]).unwrap();
+
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.doc.set_linear_raw(a_id, true);
+    cx.doc.set_linear_raw(b_id, true);
+
+    // flush() and commit_document() MUST succeed, photo A skipped silently, photo B still reset!
+    cx.doc.flush().expect("deleted photo in deferred_resets must not make flush fail");
+    cx.commit_document().expect("deleted photo must not block commit_document / closing app");
+    assert_eq!(
+        cx.doc.stored_settings_of(b_id).unwrap().f64("exposure"),
+        0.75,
+        "surviving photo B was not reset after photo A was deleted"
+    );
+}
+
+fn fake_clock() -> (Arc<std::sync::Mutex<std::time::Instant>>, origin::MonoClock) {
+    let now = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+    let clock_now = Arc::clone(&now);
+    let clock: origin::MonoClock = Arc::new(move || *clock_now.lock().unwrap());
+    (now, clock)
+}
+
+#[test]
+fn p4_waiting_timeout_late_reply_and_repaint_schedule_ko_and_en() {
+    use crate::{context::AppContext, render::TestCard};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    let (now, clock) = fake_clock();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_w = Arc::clone(&gate);
+    let entered_w = Arc::clone(&entered);
+    let pool = origin::DngProbePool::with_prober(
+        1,
+        8,
+        Arc::clone(&clock),
+        Arc::new(move |_path| {
+            {
+                let (m, cv) = &*entered_w;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (m, cv) = &*gate_w;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+            origin::DngKind::Known(true)
+        }),
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let dng = temp.path().join("hung-drive.dng");
+    std::fs::copy(linear_fixture(), &dng).unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -1.5);
+    edited.set("contrast", 18);
+    let info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let _id = catalog.add(dng.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.set_probe_pool(Arc::clone(&pool));
+    doc.set_mono_clock(Arc::clone(&clock));
+    doc.refresh_now().unwrap();
+
+    // Wait until the test-controlled reader enters the probe (deterministic sync, no sleeps).
+    {
+        let (m, cv) = &*entered;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait(g).unwrap();
+        }
+    }
+
+    let egui_ctx = eframe::egui::Context::default();
+    settle_egui(&egui_ctx);
+    let mut cx = AppContext::new(&egui_ctx, Box::new(TestCard::default()), Box::new(doc));
+
+    // Idle open photo with stuck probe: MUST NOT schedule continuous repaints!
+    assert_eq!(run_egui_frame(&egui_ctx, || cx.flush_when_ready()), Duration::MAX);
+
+    // Start waiting reset -> shows waiting message immediately and schedules ONE ~10s timer (NOT 200ms).
+    cx.run("develop.reset");
+    assert_eq!(cx.status(), crate::text::tr("원본 파일을 확인한 뒤 초기화합니다."));
+    assert_eq!(cx.settings().f64("exposure"), -1.5);
+    let delay_t0 = run_egui_frame(&egui_ctx, || cx.flush_when_ready());
+    assert!(delay_t0 >= Duration::from_secs(9) && delay_t0 <= Duration::from_secs(10), "delay_t0={delay_t0:?}");
+
+    // Advance fake clock to 4s: still waiting, photo unchanged, repaint delay is ~6s.
+    *now.lock().unwrap() += Duration::from_secs(4);
+    let delay_t4 = run_egui_frame(&egui_ctx, || cx.flush_when_ready());
+    assert!(delay_t4 >= Duration::from_secs(5) && delay_t4 <= Duration::from_secs(6), "delay_t4={delay_t4:?}");
+    assert_eq!(cx.settings().f64("exposure"), -1.5);
+
+    // Advance fake clock to 10s: timeout cancels reset, leaves photo unchanged, shows timeout message!
+    *now.lock().unwrap() += Duration::from_secs(6);
+    let delay_t10 = run_egui_frame(&egui_ctx, || cx.flush_when_ready());
+    assert_eq!(delay_t10, Duration::ZERO, "timeout frame repaints to show the timeout status");
+    assert_eq!(cx.status(), crate::text::tr("원본 파일이 응답하지 않아 초기화하지 못했습니다."));
+    assert_eq!(cx.settings().f64("exposure"), -1.5);
+    assert_eq!(cx.settings().i64("contrast"), 18);
+
+    // After egui completes its repaint pass for the timeout status, MUST NOT keep repainting!
+    let _ = run_egui_frame(&egui_ctx, || cx.flush_when_ready());
+    for _ in 0..3 {
+        assert_eq!(run_egui_frame(&egui_ctx, || cx.flush_when_ready()), Duration::MAX);
+    }
+
+    // Late answer arrives at t = 11s: MUST NEVER reset the photo, MAY update cached file type and lights!
+    *now.lock().unwrap() += Duration::from_secs(1);
+    {
+        let (m, cv) = &*gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    while cx.doc.edit().pending_exposure.as_ref().is_some_and(origin::DngExposure::is_pending) {
+        std::thread::yield_now();
+    }
+    cx.flush();
+    assert_eq!(cx.settings().f64("exposure"), -1.5, "late answer must NEVER reset the photo after timeout");
+    assert_eq!(cx.settings().i64("contrast"), 18);
+    assert_eq!(cx.doc.edit().origin().f64("exposure"), 0.75, "late answer updates open photo's origin/lights");
+    assert!(cx.doc.edit().changed().contains_key("exposure"));
+
+    // Verify English entries exist in text::ENGLISH without mutating global language during parallel tests.
+    let lookup_en = |ko: &str| crate::text::ENGLISH.iter().find(|(k, _)| *k == ko).map(|(_, en)| *en);
+    assert_eq!(
+        lookup_en("원본 파일을 확인한 뒤 초기화합니다."),
+        Some("This photo will be reset after its original file is checked.")
+    );
+    assert_eq!(
+        lookup_en("원본 파일이 응답하지 않아 초기화하지 못했습니다."),
+        Some("Could not reset because the original file did not respond.")
+    );
+}
+
+#[test]
+fn p4_hung_drive_does_not_delay_other_photos_and_pool_queue_stays_bounded() {
+    use crate::{context::AppContext, render::TestCard};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    let (now, clock) = fake_clock();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let stuck_count = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let release_w = Arc::clone(&release);
+    let stuck_w = Arc::clone(&stuck_count);
+
+    // Small fixed pool: 2 worker threads, bounded queue capacity 3.
+    let pool = origin::DngProbePool::with_prober(
+        2,
+        3,
+        Arc::clone(&clock),
+        Arc::new(move |path| {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name.starts_with("hung") {
+                {
+                    let (m, cv) = &*stuck_w;
+                    *m.lock().unwrap() += 1;
+                    cv.notify_all();
+                }
+                let (m, cv) = &*release_w;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            origin::DngKind::Known(true)
+        }),
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -2.0);
+    let info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+
+    let hung1 = temp.path().join("hung-1.dng");
+    let fast = temp.path().join("fast.dng");
+    let hung2 = temp.path().join("hung-2.dng");
+    for p in [&hung1, &fast, &hung2] {
+        std::fs::copy(linear_fixture(), p).unwrap();
+    }
+    let hung1_id = catalog.add(hung1.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+    let fast_id = catalog.add(fast.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+    let hung2_id = catalog.add(hung2.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+
+    let mut overflow_ids = Vec::new();
+    for i in 0..8 {
+        let p = temp.path().join(format!("extra-{i}.dng"));
+        std::fs::copy(linear_fixture(), &p).unwrap();
+        overflow_ids.push(catalog.add(p.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64);
+    }
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.set_probe_pool(Arc::clone(&pool));
+    doc.set_mono_clock(Arc::clone(&clock));
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+
+    // 1) Hung drive 1 occupies worker 0; fast drive MUST finish immediately on worker 1!
+    assert_eq!(cx.doc.reset_photo(hung1_id, "보정 초기화").unwrap(), crate::document::ResetOutcome::Waiting);
+    {
+        let (m, cv) = &*stuck_count;
+        let mut g = m.lock().unwrap();
+        while *g < 1 {
+            g = cv.wait(g).unwrap();
+        }
+    }
+    let _ = cx.doc.reset_photo(fast_id, "보정 초기화").unwrap();
+    while cx.doc.stored_settings_of(fast_id).unwrap().f64("exposure") != 0.75 {
+        cx.flush();
+        std::thread::yield_now();
+    }
+    assert_eq!(cx.doc.stored_settings_of(fast_id).unwrap().f64("exposure"), 0.75);
+    assert_eq!(cx.doc.stored_settings_of(hung1_id).unwrap().f64("exposure"), -2.0);
+
+    // 2) Hung drive 2 occupies worker 1 -> ALL workers are now stuck.
+    // Enqueue 8 more resets: queue size MUST stay bounded at capacity (3)!
+    assert_eq!(cx.doc.reset_photo(hung2_id, "보정 초기화").unwrap(), crate::document::ResetOutcome::Waiting);
+    {
+        let (m, cv) = &*stuck_count;
+        let mut g = m.lock().unwrap();
+        while *g < 2 {
+            g = cv.wait(g).unwrap();
+        }
+    }
+    for &id in &overflow_ids {
+        assert_eq!(cx.doc.reset_photo(id, "보정 초기화").unwrap(), crate::document::ResetOutcome::Waiting);
+        assert!(pool.queue_len() <= 3, "bounded queue grew past capacity: {}", pool.queue_len());
+    }
+    cx.doc.track_reset_batch("보정 초기화", &[], &overflow_ids, &[]);
+
+    // Advance fake clock past 10s -> all remaining resets hit the time limit and show the timeout message!
+    *now.lock().unwrap() += Duration::from_secs(10);
+    cx.flush();
+    assert_eq!(cx.status(), "8장의 원본 파일이 응답하지 않아 초기화하지 못했습니다.");
+    for &id in &overflow_ids {
+        assert_eq!(cx.doc.stored_settings_of(id).unwrap().f64("exposure"), -2.0);
+    }
+
+    // Release blocked test workers so threads exit cleanly when pool drops.
+    {
+        let (m, cv) = &*release;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+}
+
+#[test]
+fn p4_cancellation_matrix_selected_auto_sync_and_slider_double_click() {
+    use crate::commands::sync::SyncState;
+    use crate::document::catalog::files::FileOp;
+    use crate::{adjustments, context::AppContext, render::TestCard, state::SliderReset};
+    use std::sync::{Condvar, Mutex};
+
+    let make_gate = || Arc::new((Mutex::new(false), Condvar::new()));
+    let release_gate = |gate: &Arc<(Mutex<bool>, Condvar)>| {
+        let (m, cv) = &**gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    };
+
+    // Helper: create a catalog with 1 open pending DNG + 1 peer pending DNG + 1 open NEF using a gated prober.
+    let setup = |gate: Arc<(Mutex<bool>, Condvar)>| {
+        let (_now, clock) = fake_clock();
+        let pool = origin::DngProbePool::with_prober(
+            4,
+            16,
+            Arc::clone(&clock),
+            Arc::new(move |_path| {
+                let (m, cv) = &*gate;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+                origin::DngKind::Known(true)
+            }),
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let dng1 = temp.path().join("open.dng");
+        let dng2 = temp.path().join("peer.dng");
+        let relink_target = temp.path().join("relink.jpg");
+        std::fs::copy(linear_fixture(), &dng1).unwrap();
+        std::fs::copy(linear_fixture(), &dng2).unwrap();
+        image::RgbImage::from_pixel(8, 8, image::Rgb([50, 60, 70])).save(&relink_target).unwrap();
+
+        let catalog = Catalog::new(temp.path().join("library")).unwrap();
+        let mut edited = grainy_core::defaults();
+        edited.set("exposure", -1.5);
+        edited.set("contrast", 25);
+        let info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+        let id1 = catalog.add(dng1.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+        let id2 = catalog.add(dng2.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+        // Give id1 a real undo step so undo/redo tests work without needing an extra edit.
+        let mut second = edited.clone();
+        second.set("contrast", 35);
+        let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+        doc.set_probe_pool(Arc::clone(&pool));
+        doc.set_mono_clock(Arc::clone(&clock));
+        doc.refresh_now().unwrap();
+        let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+        cx.doc.select(cx.doc.index_of(id1).unwrap());
+        cx.doc.edit_mut().set("contrast", 35);
+        cx.doc.edit_mut().commit("Prep");
+        cx.flush();
+        (temp, cx, id1, id2, dng1, dng2, relink_target)
+    };
+
+    // 1) Undo cancels waiting open reset (and slider double-click reset) even before flush.
+    {
+        let gate = make_gate();
+        let (_temp, mut cx, _id1, _id2, ..) = setup(Arc::clone(&gate));
+        cx.run("develop.reset");
+        assert_eq!(cx.status(), "원본 파일을 확인한 뒤 초기화합니다.");
+        assert!(cx.doc.edit_mut().undo());
+        release_gate(&gate);
+        while cx.doc.edit().pending_exposure.as_ref().is_some_and(origin::DngExposure::is_pending) {
+            std::thread::yield_now();
+        }
+        cx.flush();
+        assert_eq!(cx.settings().f64("exposure"), -1.5, "undo must cancel waiting reset");
+        assert_eq!(cx.settings().i64("contrast"), 25);
+    }
+
+    // 2) Redo cancels waiting slider double-click reset.
+    {
+        let gate = make_gate();
+        let (_temp, mut cx, _id1, _id2, ..) = setup(Arc::clone(&gate));
+        assert!(cx.doc.edit_mut().undo());
+        cx.flush();
+        let spec = adjustments::spec("exposure").unwrap();
+        assert_eq!(
+            cx.doc.reset_open_slider(SliderReset::scalar(spec), "보정 변경").unwrap(),
+            crate::document::ResetOutcome::Waiting
+        );
+        assert!(cx.doc.edit_mut().redo());
+        release_gate(&gate);
+        while cx.doc.edit().pending_exposure.as_ref().is_some_and(origin::DngExposure::is_pending) {
+            std::thread::yield_now();
+        }
+        cx.flush();
+        assert_eq!(cx.settings().f64("exposure"), -1.5, "redo must cancel waiting slider reset");
+        assert_eq!(cx.settings().i64("contrast"), 35);
+    }
+
+    // 3) Re-resetting (e.g. second reset replacing first) & settings replacement cancel prior waiting reset.
+    {
+        let gate = make_gate();
+        let (_temp, mut cx, _id1, id2, ..) = setup(Arc::clone(&gate));
+        // Auto Sync whole reset puts peer id2 into waiting (contrast applied immediately, exposure waiting).
+        cx.doc.toggle_selected(cx.doc.index_of(id2).unwrap());
+        cx.state::<SyncState>().auto = true;
+        cx.doc.edit_mut().set("exposure", -2.5);
+        cx.doc.edit_mut().commit("Ed");
+        cx.flush();
+        let mut peer_before_replace = cx.doc.stored_settings_of(id2).unwrap();
+        // Trigger slider double-click on peer via Auto Sync (open is already pending, resolve open first?
+        // Easier: directly enqueue peer waiting reset via sync.reset_selected, then replace peer's settings!).
+        cx.run("sync.reset_selected");
+        assert!(cx.status().contains("원본 파일을 확인한 뒤 초기화합니다."));
+        peer_before_replace.set("exposure", -3.0);
+        peer_before_replace.set("saturation", 44);
+        cx.doc.edit_photos(&[id2], &[peer_before_replace.clone()], "ReplacePeer").unwrap();
+        release_gate(&gate);
+        while cx.doc.pending_origin() {
+            cx.flush();
+            std::thread::yield_now();
+        }
+        let actual = cx.doc.stored_settings_of(id2).unwrap();
+        assert_eq!(actual.f64("exposure"), -3.0, "settings replacement must cancel peer waiting reset");
+        assert_eq!(actual.i64("saturation"), 44);
+    }
+
+    // 4) Relinking a file cancels waiting reset on that photo.
+    {
+        let gate = make_gate();
+        let (_temp, mut cx, id1, _id2, _dng1, _dng2, relink_target) = setup(Arc::clone(&gate));
+        cx.run("develop.reset");
+        cx.doc.file_op(FileOp::Relink { id: id1, path: relink_target.to_string_lossy().into_owned() }).unwrap();
+        cx.doc.refresh().unwrap();
+        release_gate(&gate);
+        cx.flush();
+        assert_eq!(cx.doc.stored_settings_of(id1).unwrap().f64("exposure"), -1.5, "relink must cancel waiting reset");
+    }
+
+    // 5) Replacing/switching the library cancels waiting resets and never writes to old or new library.
+    {
+        let gate = make_gate();
+        let (temp1, mut cx, id1, _id2, ..) = setup(Arc::clone(&gate));
+        cx.run("develop.reset");
+        let temp2 = tempfile::tempdir().unwrap();
+        let cat2 = Catalog::new(temp2.path().join("library2")).unwrap();
+        let mut doc2 = CatalogDocument::with_catalog(cat2).unwrap();
+        doc2.refresh_now().unwrap();
+        assert!(cx.set_document(Box::new(doc2)));
+        release_gate(&gate);
+        cx.flush();
+        // Reopen library 1 from disk and confirm id1 was NOT reset after library switch!
+        let check = Catalog::new(temp1.path().join("library")).unwrap();
+        let row = check.photo(id1 as i64).unwrap().unwrap();
+        assert_eq!(row["settings"]["exposure"].as_f64().unwrap(), -1.5);
+    }
+}
+
+#[test]
+fn p4_auto_sync_waiting_counts_exact_and_deduplicates_changed_and_waiting() {
+    use crate::commands::sync::SyncState;
+    use crate::{context::AppContext, render::TestCard};
+    use std::sync::{Condvar, Mutex};
+
+    let (_now, clock) = fake_clock();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_w = Arc::clone(&gate);
+    let pool = origin::DngProbePool::with_prober(
+        2,
+        8,
+        Arc::clone(&clock),
+        Arc::new(move |_path| {
+            let (m, cv) = &*gate_w;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+            origin::DngKind::Known(true)
+        }),
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+
+    // Open photo 0: NEF (known origin, no waiting) with exposure AND contrast edited.
+    let nef = temp.path().join("open.nef");
+    let nef_info = json!({"format":"NEF","iso":400,"raw_default_applied":["RAW 기본 현상"]});
+    let (mut nef_edited, _) = grainy_raw::raw_defaults::resolve(&nef_info, &[], Some(&nef), None).unwrap();
+    nef_edited.set("exposure", -1.0);
+    nef_edited.set("contrast", 30);
+    let _nef_id = catalog.add(nef.to_str().unwrap(), Some(&nef_edited), Some(&nef_info), false).unwrap() as u64;
+
+    // Peer photo 1: pending legacy DNG with exposure=-1.2 AND contrast=25 -> contrast applies IMMEDIATELY (ChangedAndWaiting).
+    let dng1 = temp.path().join("peer1.dng");
+    std::fs::copy(linear_fixture(), &dng1).unwrap();
+    let mut dng1_edited = grainy_core::defaults();
+    dng1_edited.set("exposure", -1.2);
+    dng1_edited.set("contrast", 25);
+    dng1_edited.set("masks", json!([{"name": "keep-me"}]));
+    let dng_info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
+    let dng1_id = catalog.add(dng1.to_str().unwrap(), Some(&dng1_edited), Some(&dng_info), false).unwrap() as u64;
+
+    // Peer photo 2: pending legacy DNG with exposure=+0.75 (already at linear start!) and contrast=0 -> Waiting only, finishes Unchanged!
+    let dng2 = temp.path().join("peer2.dng");
+    std::fs::copy(linear_fixture(), &dng2).unwrap();
+    let mut dng2_edited = grainy_core::defaults();
+    dng2_edited.set("exposure", 0.75);
+    dng2_edited.set("contrast", 0);
+    let dng2_id = catalog.add(dng2.to_str().unwrap(), Some(&dng2_edited), Some(&dng_info), false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.set_probe_pool(Arc::clone(&pool));
+    doc.set_mono_clock(Arc::clone(&clock));
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&eframe::egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.doc.select(0);
+    cx.doc.select_range(2, false);
+    cx.flush();
+    cx.state::<SyncState>().auto = true;
+
+    // Reset open NEF -> open NEF (changed) + peer1 (contrast changed immediately, exposure waiting) + peer2 (waiting only).
+    cx.run("develop.reset");
+    cx.flush();
+    assert_eq!(cx.doc.stored_settings_of(dng1_id).unwrap().i64("contrast"), 0, "non-exposure applied immediately");
+    assert_eq!(cx.doc.stored_settings_of(dng1_id).unwrap().f64("exposure"), -1.2, "exposure still waiting");
+    assert_eq!(cx.doc.stored_settings_of(dng1_id).unwrap().value("masks"), &json!([{"name": "keep-me"}]));
+    // Exact waiting message: 2 photos changed so far (NEF + peer1), 2 photos waiting (peer1 + peer2)!
+    assert_eq!(cx.status(), "Auto Sync · 2장 변경 · 2장 원본 확인 대기 중");
+
+    // Release gate: peer1 exposure changes to 0.75 (deduplicated -> STILL 2 changed total!), peer2 stays Unchanged!
+    {
+        let (m, cv) = &*gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    while cx.doc.pending_origin() {
+        cx.flush();
+        std::thread::yield_now();
+    }
+    assert_eq!(cx.doc.stored_settings_of(dng1_id).unwrap().f64("exposure"), 0.75);
+    assert_eq!(cx.doc.stored_settings_of(dng2_id).unwrap().f64("exposure"), 0.75);
+    assert_eq!(
+        cx.status(),
+        "Auto Sync · 2장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 각 사진의 보정 기록에서 복원하세요."
+    );
+}

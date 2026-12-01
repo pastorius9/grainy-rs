@@ -252,6 +252,8 @@ impl AppContext {
             renderer.set_library(Some(folder));
         }
         renderer.set_waker(waker.clone());
+        let mut doc = doc;
+        doc.set_origin_waker(waker.clone());
         let mut jobs = Jobs::default();
         jobs.set_waker(Some(waker.clone()));
         let (chosen_tx, chosen_rx) = channel();
@@ -395,6 +397,10 @@ impl AppContext {
         crate::folder_watch::shutdown(self);
         self.jobs.join_kind(crate::python_import::FILES_JOB);
         self.renderer.set_library(doc.asset_folder());
+        let mut doc = doc;
+        if let Some(waker) = self.waker.clone() {
+            doc.set_origin_waker(waker);
+        }
         self.doc = doc;
         self.document_generation += 1;
         self.requests += 1;
@@ -991,8 +997,12 @@ impl AppContext {
         if let Err(message) = self.doc.flush() {
             self.status = tr_with("처리하지 못했습니다: {0}", &[&message]);
         }
+        while let Some(report) = self.doc.take_reset_report() {
+            crate::commands::edit::finish_reset_report(self, report);
+        }
         if let Some(notice) = self.doc.take_notice() {
             self.status = notice;
+            crate::commands::edit::keep_batch_notice(self);
         }
         crate::commands::sync::after_flush(self);
     }
@@ -1000,14 +1010,16 @@ impl AppContext {
     /// Stores committed edits once no preview render is waiting to reach the screen.
     /// Explicit flushes (`commit_document`, photo switch, export, exit) remain synchronous.
     pub(crate) fn flush_when_ready(&mut self) {
-        if self.doc.pending_origin() {
+        if self.doc.origin_ready_to_poll() {
             self.flush();
-            if self.doc.pending_origin() {
-                self.egui.request_repaint_after(std::time::Duration::from_millis(200));
-            } else {
-                self.egui.request_repaint();
+            self.egui.request_repaint();
+            if let Some(wait) = self.doc.next_reset_deadline() {
+                self.egui.request_repaint_after(wait);
             }
             return;
+        }
+        if let Some(wait) = self.doc.next_reset_deadline() {
+            self.egui.request_repaint_after(wait);
         }
         if !self.doc.edit().has_journal() {
             return;

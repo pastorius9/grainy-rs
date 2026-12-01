@@ -37,9 +37,131 @@ fn paste(cx: &mut AppContext, _: &Invocation) {
 
 /// Port of `reset_edits` (without its confirmation).
 fn reset(cx: &mut AppContext, _: &Invocation) {
-    if let Err(message) = cx.doc.reset_open() {
-        cx.set_status(message);
+    match cx.doc.reset_open() {
+        Ok(crate::document::ResetOutcome::Waiting) => {
+            waiting_reset_status(cx, "보정 변경", &[], 1, &[]);
+        }
+        Ok(_) => {}
+        Err(message) => cx.set_status(message),
     }
+}
+
+/// Shows an immediate status message while one or more RAW resets wait for original file headers.
+/// Waiting photos are never counted as changed until they actually change.
+pub(crate) fn waiting_reset_status(
+    cx: &mut AppContext,
+    label: &str,
+    changed: &[u64],
+    waiting: usize,
+    errors: &[String],
+) {
+    if waiting == 0 {
+        return;
+    }
+    let w = crate::dialogs::dust::thousands(waiting);
+    let mut status = if changed.is_empty() {
+        if waiting == 1 {
+            tr("원본 파일을 확인한 뒤 초기화합니다.")
+        } else {
+            tr_with("{0}장의 원본 파일을 확인한 뒤 초기화합니다.", &[&w])
+        }
+    } else {
+        let lbl = tr(label);
+        let c = crate::dialogs::dust::thousands(changed.len());
+        match (changed.len(), waiting) {
+            (1, 1) => tr_with("{0} · 1장 변경 · 1장 원본 확인 대기 중", &[&lbl]),
+            (1, _) => tr_with("{0} · 1장 변경 · {1}장 원본 확인 대기 중", &[&lbl, &w]),
+            (_, 1) => tr_with("{0} · {1}장 변경 · 1장 원본 확인 대기 중", &[&lbl, &c]),
+            (_, _) => tr_with("{0} · {1}장 변경 · {2}장 원본 확인 대기 중", &[&lbl, &c, &w]),
+        }
+    };
+    if !errors.is_empty() {
+        append_error_clause(&mut status, errors);
+    }
+    cx.status = status;
+    keep_batch_notice(cx);
+}
+
+fn append_error_clause(status: &mut String, errors: &[String]) {
+    let first = tr(errors[0].as_str());
+    let clause = if errors.len() == 1 {
+        tr_with("오류: {0}", &[&first])
+    } else {
+        let count = crate::dialogs::dust::thousands(errors.len());
+        tr_with("오류 {0}장 ({1})", &[&count, &first])
+    };
+    if !status.is_empty() {
+        status.push_str(" · ");
+    }
+    status.push_str(&clause);
+}
+
+/// Shows the final status line when a deferred reset batch finishes, times out, or hits errors.
+pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::ResetBatchReport) {
+    let has_failures = report.timed_out > 0 || report.missing > 0 || report.unreadable > 0 || !report.errors.is_empty();
+    if !has_failures {
+        if report.changed.is_empty() && report.finished == 0 {
+            return;
+        }
+        batch_status(cx, &report.label, &report.changed);
+        keep_batch_notice(cx);
+        return;
+    }
+    if report.changed.is_empty() {
+        if report.timed_out > 0 && report.missing == 0 && report.unreadable == 0 && report.errors.is_empty() {
+            cx.status = if report.timed_out == 1 {
+                tr("원본 파일이 응답하지 않아 초기화하지 못했습니다.")
+            } else {
+                let count = crate::dialogs::dust::thousands(report.timed_out);
+                tr_with("{0}장의 원본 파일이 응답하지 않아 초기화하지 못했습니다.", &[&count])
+            };
+            keep_batch_notice(cx);
+            return;
+        }
+        if report.missing == 1 && report.timed_out == 0 && report.unreadable == 0 && report.errors.is_empty() {
+            cx.status = tr(crate::document::catalog::origin::unavailable_message(
+                crate::document::catalog::origin::DngKind::Missing,
+            ));
+            keep_batch_notice(cx);
+            return;
+        }
+        if report.unreadable == 1 && report.timed_out == 0 && report.missing == 0 && report.errors.is_empty() {
+            cx.status = tr(crate::document::catalog::origin::unavailable_message(
+                crate::document::catalog::origin::DngKind::Unreadable,
+            ));
+            keep_batch_notice(cx);
+            return;
+        }
+        if report.errors.len() == 1 && report.timed_out == 0 && report.missing == 0 && report.unreadable == 0 {
+            cx.status = tr_with("처리하지 못했습니다: {0}", &[&tr(&report.errors[0])]);
+            keep_batch_notice(cx);
+            return;
+        }
+    }
+    batch_status(cx, &report.label, &report.changed);
+    let mut parts = Vec::new();
+    if report.timed_out > 0 {
+        let n = crate::dialogs::dust::thousands(report.timed_out);
+        parts.push(tr_with("응답 없음 {0}장", &[&n]));
+    }
+    if report.missing > 0 {
+        let n = crate::dialogs::dust::thousands(report.missing);
+        parts.push(tr_with("원본 없음 {0}장", &[&n]));
+    }
+    if report.unreadable > 0 {
+        let n = crate::dialogs::dust::thousands(report.unreadable);
+        parts.push(tr_with("읽기 실패 {0}장", &[&n]));
+    }
+    let mut status = cx.status().to_owned();
+    for part in parts {
+        status.push_str(" · ");
+        status.push_str(&part);
+    }
+    if !report.errors.is_empty() {
+        append_error_clause(&mut status, &report.errors);
+    }
+    cx.status = status;
+    keep_batch_notice(cx);
 }
 
 #[derive(Default)]

@@ -31,6 +31,42 @@ pub const ENGLISH: &[(&str, &str)] = &[
         "원본 파일을 읽을 수 없어 RAW 기본 보정으로 초기화할 수 없습니다.",
         "Cannot reset to RAW defaults because the original file cannot be read.",
     ),
+    (
+        "원본 파일을 확인한 뒤 초기화합니다.",
+        "This photo will be reset after its original file is checked.",
+    ),
+    (
+        "{0}장의 원본 파일을 확인한 뒤 초기화합니다.",
+        "Checking original files before resetting {0} photos.",
+    ),
+    (
+        "{0} · 1장 변경 · 1장 원본 확인 대기 중",
+        "{0} · 1 photo changed · waiting for 1 original file",
+    ),
+    (
+        "{0} · 1장 변경 · {1}장 원본 확인 대기 중",
+        "{0} · 1 photo changed · waiting for {1} original files",
+    ),
+    (
+        "{0} · {1}장 변경 · 1장 원본 확인 대기 중",
+        "{0} · {1} photos changed · waiting for 1 original file",
+    ),
+    (
+        "{0} · {1}장 변경 · {2}장 원본 확인 대기 중",
+        "{0} · {1} photos changed · waiting for {2} original files",
+    ),
+    (
+        "원본 파일이 응답하지 않아 초기화하지 못했습니다.",
+        "Could not reset because the original file did not respond.",
+    ),
+    (
+        "{0}장의 원본 파일이 응답하지 않아 초기화하지 못했습니다.",
+        "Could not reset {0} photos because their original files did not respond.",
+    ),
+    ("응답 없음 {0}장", "{0} timed out"),
+    ("원본 없음 {0}장", "{0} missing"),
+    ("읽기 실패 {0}장", "{0} unreadable"),
+    ("오류 {0}장 ({1})", "{0} failed ({1})"),
     ("{0} 켜짐", "{0} on"),
     ("{0} 꺼짐", "{0} off"),
     ("+{0}", "+{0}"),

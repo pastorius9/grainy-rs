@@ -230,6 +230,20 @@ pub static NO_FOLDERS: FolderInputs = FolderInputs { rows: Vec::new(), roots: Ve
 /// A listing to read off the window's thread: run it, then give the result to [`CatalogDocument::apply_listing`].
 pub type ListingJob = Box<dyn FnOnce() -> Result<Listing, String> + Send>;
 
+/// Summary of a completed deferred reset batch, reported via [`Document::take_reset_report`].
+#[derive(Debug, Clone, Default)]
+pub struct ResetBatchReport {
+    pub label: String,
+    /// Deduplicated photo IDs that actually changed across immediate and deferred writes.
+    pub changed: Vec<u64>,
+    /// Count of waiting photos that finished normally (changed or unchanged; excludes cancelled/deleted).
+    pub finished: usize,
+    pub timed_out: usize,
+    pub missing: usize,
+    pub unreadable: usize,
+    pub errors: Vec<String>,
+}
+
 /// What a per-photo reset (`Document::reset_photo` / `Document::reset_slider`) did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetOutcome {
@@ -377,6 +391,27 @@ pub trait Document {
     /// A legacy RAW starting point or a requested reset is waiting for its file header.
     fn pending_origin(&self) -> bool {
         false
+    }
+
+    /// Registers a wakeup callback called when a background DNG probe finishes.
+    fn set_origin_waker(&mut self, _waker: crate::render::Waker) {}
+
+    /// Whether a pending DNG probe finished or a waiting reset reached its timeout or cancellation check.
+    fn origin_ready_to_poll(&self) -> bool {
+        false
+    }
+
+    /// Remaining time until the earliest waiting reset reaches its 10-second time limit, if any.
+    fn next_reset_deadline(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Attaches waiting photo resets to one shared batch so completion reports exact changed counts and errors.
+    fn track_reset_batch(&mut self, _label: &str, _changed: &[u64], _waiting: &[u64], _errors: &[String]) {}
+
+    /// Takes the next completed deferred reset batch report, if any.
+    fn take_reset_report(&mut self) -> Option<ResetBatchReport> {
+        None
     }
 
     /// Records whether a decoded original DNG is linear so a pending RAW starting point resolves immediately.

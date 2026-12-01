@@ -455,31 +455,26 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
     }
     cx.state::<SyncState>().syncing = true;
     let mut changed = vec![id];
-    let result = (|| {
-        let change_keys: Vec<String> = changes.keys().cloned().collect();
-        for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
-            let target_is_raw = cx.doc.index_of(target_id).is_some_and(|i| cx.doc.photos()[i].is_raw());
+    let mut waiting = Vec::new();
+    let mut errors = Vec::new();
+    let change_keys: Vec<String> = changes.keys().cloned().collect();
+    for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
+        let target_is_raw = cx.doc.index_of(target_id).is_some_and(|i| cx.doc.photos()[i].is_raw());
+        let outcome: Result<ResetOutcome, String> = (|| {
             if commit.whole_reset && (open_is_raw || target_is_raw) {
-                if cx.doc.reset_photo_keys(target_id, &change_keys, &panels, &moved_panels, "Auto Sync")?.changed() {
-                    changed.push(target_id);
-                }
-                continue;
+                return cx.doc.reset_photo_keys(target_id, &change_keys, &panels, &moved_panels, "Auto Sync");
             }
             if let Some(slider) = commit.slider_reset {
                 if open_is_raw || target_is_raw {
-                    if selected.contains(slider.key)
-                        && cx
-                            .doc
-                            .reset_slider_filtered(target_id, slider, Some(&selected), "Auto Sync")?
-                            .changed()
-                    {
-                        changed.push(target_id);
-                    }
-                    continue;
+                    return if selected.contains(slider.key) {
+                        cx.doc.reset_slider_filtered(target_id, slider, Some(&selected), "Auto Sync")
+                    } else {
+                        Ok(ResetOutcome::Unchanged)
+                    };
                 }
             }
             if changes.is_empty() && panels.is_empty() {
-                continue;
+                return Ok(ResetOutcome::Unchanged);
             }
             let target = cx.doc.stored_settings_of(target_id)?;
             let value = auto_synced_with_lenses(
@@ -490,15 +485,40 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
                 &cx.doc.photo_info(target_id),
                 loaded_lenses(cx),
             )?;
-            changed.extend(cx.doc.edit_photos_changed(&[target_id], &[value], "Auto Sync")?);
+            let wrote = cx.doc.edit_photos_changed(&[target_id], &[value], "Auto Sync")?;
+            Ok(if wrote.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+        })();
+        match outcome {
+            Ok(ResetOutcome::Changed) => changed.push(target_id),
+            Ok(ResetOutcome::Unchanged) => {}
+            Ok(ResetOutcome::Waiting) => waiting.push(target_id),
+            Ok(ResetOutcome::ChangedAndWaiting) => {
+                changed.push(target_id);
+                waiting.push(target_id);
+            }
+            Err(error) if error == "photo not found" => {}
+            Err(error) => errors.push(error),
         }
-        Ok(())
-    })();
-    if changed.len() > 1 {
-        super::edit::batch_status(cx, "Auto Sync", &changed);
     }
     cx.state::<SyncState>().syncing = false;
-    result.map_err(|error: String| if changed.len() > 1 { format!("{} · {}", tr(&error), cx.status()) } else { error })
+    if !waiting.is_empty() {
+        cx.doc.track_reset_batch("Auto Sync", &changed, &waiting, &errors);
+        super::edit::waiting_reset_status(cx, "Auto Sync", &changed, waiting.len(), &errors);
+    } else if !errors.is_empty() {
+        super::edit::finish_reset_report(
+            cx,
+            crate::document::ResetBatchReport {
+                label: "Auto Sync".into(),
+                changed,
+                finished: 1,
+                errors,
+                ..Default::default()
+            },
+        );
+    } else if changed.len() > 1 {
+        super::edit::batch_status(cx, "Auto Sync", &changed);
+    }
+    Ok(())
 }
 
 /// Fit a native preset amount to the receiving photo using its current copy groups.
@@ -574,26 +594,36 @@ pub fn reset_photos(cx: &mut AppContext) -> Result<usize, String> {
     commit_pending(cx);
     let ids = selected_ids(cx);
     let mut changed = Vec::new();
-    let mut waiting = 0usize;
+    let mut waiting = Vec::new();
+    let mut errors = Vec::new();
     for &id in &ids {
         match cx.doc.reset_photo(id, "보정 초기화") {
             Ok(ResetOutcome::Changed) => changed.push(id),
             Ok(ResetOutcome::Unchanged) => {}
-            Ok(ResetOutcome::Waiting) => waiting += 1,
+            Ok(ResetOutcome::Waiting) => waiting.push(id),
             Ok(ResetOutcome::ChangedAndWaiting) => {
                 changed.push(id);
-                waiting += 1;
+                waiting.push(id);
             }
-            Err(error) => {
-                if changed.is_empty() {
-                    return Err(error);
-                }
-                super::edit::batch_status(cx, "보정 초기화", &changed);
-                return Err(format!("{} · {}", tr(&error), cx.status()));
-            }
+            Err(error) if error == "photo not found" => {}
+            Err(error) => errors.push(error),
         }
     }
-    if waiting == 0 {
+    if !waiting.is_empty() {
+        cx.doc.track_reset_batch("보정 초기화", &changed, &waiting, &errors);
+        super::edit::waiting_reset_status(cx, "보정 초기화", &changed, waiting.len(), &errors);
+    } else if !errors.is_empty() {
+        super::edit::finish_reset_report(
+            cx,
+            crate::document::ResetBatchReport {
+                label: "보정 초기화".into(),
+                changed,
+                finished: 1,
+                errors,
+                ..Default::default()
+            },
+        );
+    } else {
         super::edit::batch_status(cx, "보정 초기화", &changed);
     }
     cx.before = false;

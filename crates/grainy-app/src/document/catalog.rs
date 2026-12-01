@@ -7,10 +7,11 @@
 //! A library opened read-only is read and listed from a private snapshot in the Rust app's data folder: nothing of the original folder is ever written, and edits,
 //! ratings and labels stay in memory.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
 use grainy_catalog::folders::Platform;
@@ -21,7 +22,7 @@ use serde_json::{json, Map, Value};
 
 use super::{
     Collection, Document, FolderInputs, FolderNode, HistoryEntry, Kind, LabelField, Listing, ListingJob, PhotoEntry,
-    Query, ResetOutcome, ThumbCache,
+    Query, ResetBatchReport, ResetOutcome, ThumbCache,
 };
 use crate::state::{Change, Commit, EditState};
 
@@ -224,13 +225,42 @@ enum DeferredTarget {
     Slider { slider: crate::state::SliderReset, allowed: Option<BTreeSet<String>> },
 }
 
-/// A requested reset waiting for a legacy DNG header. A later edit or replacement cancels it.
+/// A requested reset waiting for a legacy DNG header. A later edit, undo, redo, re-reset,
+/// replacement, relink, timeout, or library switch cancels it.
 struct DeferredReset {
     start: origin::Start,
     target: DeferredTarget,
+    path: PathBuf,
+    fingerprint: Option<origin::Fingerprint>,
+    expected_settings: Settings,
     token: Option<String>,
     version: u64,
+    open_mutations: Option<u64>,
+    deadline: Instant,
+    batch_id: u64,
     label: String,
+}
+
+struct ResetBatch {
+    label: String,
+    changed: BTreeSet<u64>,
+    waiting: BTreeSet<u64>,
+    finished: usize,
+    timed_out: usize,
+    missing: usize,
+    unreadable: usize,
+    errors: Vec<String>,
+}
+
+enum BatchOutcome {
+    Changed,
+    Unchanged,
+    TimedOut,
+    Missing,
+    Unreadable,
+    Deleted,
+    Cancelled,
+    Error(String),
 }
 
 /// A library folder.
@@ -256,7 +286,13 @@ pub struct CatalogDocument {
     restore: Option<u64>,
     open: Option<PhotoEntry>,
     edit: EditState,
+    probe_pool: Arc<origin::DngProbePool>,
+    mono_clock: origin::MonoClock,
+    origin_waker: Option<origin::OriginWaker>,
     deferred_resets: HashMap<u64, DeferredReset>,
+    reset_batches: HashMap<u64, ResetBatch>,
+    next_batch_id: u64,
+    completed_reset_reports: VecDeque<ResetBatchReport>,
     notice: Option<String>,
     selection: BTreeSet<u64>,
     selection_anchor: Option<u64>,
@@ -497,7 +533,13 @@ impl CatalogDocument {
             restore: None,
             open: None,
             edit: EditState::default(),
+            probe_pool: origin::DngProbePool::global(),
+            mono_clock: origin::system_clock(),
+            origin_waker: None,
             deferred_resets: HashMap::new(),
+            reset_batches: HashMap::new(),
+            next_batch_id: 1,
+            completed_reset_reports: VecDeque::new(),
             notice: None,
             selection: BTreeSet::new(),
             selection_anchor: None,
@@ -664,12 +706,169 @@ impl CatalogDocument {
             state.get(key).and_then(Value::as_array).map(|a| a.iter().map(settings_value).collect()).unwrap_or_default()
         };
         let mut edit = EditState::with_stacks(settings, stack("undo"), stack("redo"));
-        if let Some(base) = origin::read(&self.catalog, &row)? {
+        if let Some(base) = self.read_origin(&row)? {
             edit.set_origin(base.settings);
             edit.pending_exposure = base.pending;
             edit.poll_exposure();
         }
         Ok(edit)
+    }
+
+    fn now(&self) -> Instant {
+        (self.mono_clock)()
+    }
+
+    fn read_origin(&self, row: &Value) -> Result<Option<origin::Start>, String> {
+        origin::read_with(&self.catalog, row, &self.probe_pool, &self.mono_clock, self.origin_waker.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_probe_pool(&mut self, pool: Arc<origin::DngProbePool>) {
+        self.probe_pool = pool;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mono_clock(&mut self, clock: origin::MonoClock) {
+        self.mono_clock = clock;
+    }
+
+    fn enqueue_deferred(
+        &mut self,
+        id: u64,
+        start: origin::Start,
+        target: DeferredTarget,
+        label: &str,
+    ) -> Result<(), String> {
+        self.cancel_deferred(id);
+        let current = self.open.as_ref().is_some_and(|p| p.id == id);
+        let row = self.catalog.photo(id as i64).map_err(err)?;
+        let path = row
+            .as_ref()
+            .and_then(|r| r["path"].as_str())
+            .map(PathBuf::from)
+            .or_else(|| start.pending.as_ref().map(|p| p.path().to_path_buf()))
+            .unwrap_or_default();
+        let fingerprint = row.as_ref().and_then(|r| origin::fingerprint_of(&r["info"]));
+        let expected_settings = if current {
+            self.edit.settings().clone()
+        } else if let Some(edit) = self.memory.get(&id) {
+            edit.settings().clone()
+        } else {
+            let row = row.ok_or("photo not found")?;
+            settings_value(&row["settings"])
+        };
+        let token = self.reset_token(id)?;
+        let version = self.versions.get(&id).copied().unwrap_or(0);
+        let open_mutations = current.then(|| self.edit.mutations());
+        let deadline = self.now() + origin::RESET_TIMEOUT;
+        let batch_id = self.next_batch_id;
+        self.next_batch_id += 1;
+        self.reset_batches.insert(
+            batch_id,
+            ResetBatch {
+                label: label.to_owned(),
+                changed: BTreeSet::new(),
+                waiting: BTreeSet::from([id]),
+                finished: 0,
+                timed_out: 0,
+                missing: 0,
+                unreadable: 0,
+                errors: Vec::new(),
+            },
+        );
+        self.deferred_resets.insert(
+            id,
+            DeferredReset {
+                start,
+                target,
+                path,
+                fingerprint,
+                expected_settings,
+                token,
+                version,
+                open_mutations,
+                deadline,
+                batch_id,
+                label: label.to_owned(),
+            },
+        );
+        Ok(())
+    }
+
+    fn cancel_deferred(&mut self, id: u64) {
+        if let Some(request) = self.deferred_resets.remove(&id) {
+            self.finish_batch_entry(request.batch_id, id, BatchOutcome::Cancelled);
+        }
+    }
+
+    pub(super) fn cancel_all_deferred(&mut self) {
+        self.deferred_resets.clear();
+        self.reset_batches.clear();
+    }
+
+    fn finish_batch_entry(&mut self, batch_id: u64, id: u64, outcome: BatchOutcome) {
+        let Some(batch) = self.reset_batches.get_mut(&batch_id) else { return };
+        batch.waiting.remove(&id);
+        match outcome {
+            BatchOutcome::Changed => {
+                batch.changed.insert(id);
+                batch.finished += 1;
+            }
+            BatchOutcome::Unchanged => {
+                batch.finished += 1;
+            }
+            BatchOutcome::TimedOut => {
+                batch.timed_out += 1;
+            }
+            BatchOutcome::Missing => {
+                batch.missing += 1;
+            }
+            BatchOutcome::Unreadable => {
+                batch.unreadable += 1;
+            }
+            BatchOutcome::Deleted | BatchOutcome::Cancelled => {}
+            BatchOutcome::Error(message) => {
+                batch.errors.push(message);
+            }
+        }
+        if batch.waiting.is_empty() {
+            let Some(batch) = self.reset_batches.remove(&batch_id) else { return };
+            if !batch.changed.is_empty()
+                || batch.finished > 0
+                || batch.timed_out > 0
+                || batch.missing > 0
+                || batch.unreadable > 0
+                || !batch.errors.is_empty()
+            {
+                self.completed_reset_reports.push_back(ResetBatchReport {
+                    label: batch.label,
+                    changed: batch.changed.into_iter().collect(),
+                    finished: batch.finished,
+                    timed_out: batch.timed_out,
+                    missing: batch.missing,
+                    unreadable: batch.unreadable,
+                    errors: batch.errors,
+                });
+            }
+        }
+    }
+
+    fn is_deferred_cancelled(&self, id: u64, request: &DeferredReset) -> bool {
+        if self.versions.get(&id).copied().unwrap_or(0) != request.version {
+            return true;
+        }
+        if self.current_id() == id {
+            if self.edit.dirty() || self.edit.has_journal() {
+                return true;
+            }
+            if request.open_mutations.is_some_and(|m| m != self.edit.mutations()) {
+                return true;
+            }
+            if !crate::state::settings_eq(self.edit.settings(), &request.expected_settings) {
+                return true;
+            }
+        }
+        false
     }
 
     fn reset_token(&self, id: u64) -> Result<Option<String>, String> {
@@ -681,82 +880,166 @@ impl CatalogDocument {
             .map_err(err)
     }
 
-    fn poll_resets(&mut self) -> Result<(), String> {
+    fn poll_resets(&mut self) {
         self.edit.poll_exposure();
-        let finished: Vec<_> = self
+        let now = self.now();
+        let mut ready: Vec<u64> = self
             .deferred_resets
             .iter()
-            .filter_map(|(&id, r)| {
-                let pending = r.start.pending.as_ref()?;
-                let state = pending.state();
-                (state != origin::DngKind::Pending).then_some((id, state, pending.exposure()))
+            .filter_map(|(&id, req)| {
+                let cancelled = self.is_deferred_cancelled(id, req);
+                let expired = now >= req.deadline;
+                let done = req.start.pending.as_ref().is_none_or(|p| !p.is_pending());
+                (cancelled || expired || done).then_some(id)
             })
             .collect();
-        for (id, state, exposure) in finished {
+        ready.sort_unstable();
+        for id in ready {
             let Some(request) = self.deferred_resets.remove(&id) else { continue };
-            if self.reset_token(id)? != request.token || self.versions.get(&id).copied().unwrap_or(0) != request.version
-            {
+            let batch_id = request.batch_id;
+            if self.is_deferred_cancelled(id, &request) {
+                self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
                 continue;
             }
-            let Some(ev) = exposure else {
-                self.notice = Some(crate::text::tr(origin::unavailable_message(state)));
+            let Some(probe) = request.start.pending.as_ref() else {
+                self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                continue;
+            };
+            let state = probe.state();
+            if state == origin::DngKind::Pending {
+                // Reached the 10-second time limit without an answer: cancel reset, leave photo unchanged.
+                self.finish_batch_entry(batch_id, id, BatchOutcome::TimedOut);
+                continue;
+            }
+            if probe.finished_at().is_some_and(|finished| finished > request.deadline) {
+                // Late answer after the 10-second time limit: never reset the photo (lights/cache may still update).
+                self.finish_batch_entry(batch_id, id, BatchOutcome::TimedOut);
+                continue;
+            }
+            if !self.read_only {
+                let row = match self.catalog.photo(id as i64) {
+                    Ok(Some(row)) => row,
+                    Ok(None) => {
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::Deleted);
+                        continue;
+                    }
+                    Err(error) => {
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::Error(err(error)));
+                        continue;
+                    }
+                };
+                let row_path = Path::new(row["path"].as_str().unwrap_or_default());
+                let row_fp = origin::fingerprint_of(&row["info"]);
+                if row_path != request.path || row_fp != request.fingerprint {
+                    self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                    continue;
+                }
+                if let (Some(expected_fp), Some(observed_fp)) = (request.fingerprint, probe.observed_fingerprint()) {
+                    if observed_fp != expected_fp {
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                        continue;
+                    }
+                }
+                match self.reset_token(id) {
+                    Ok(tok) if tok == request.token => {}
+                    Ok(_) => {
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                        continue;
+                    }
+                    Err(error) => {
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::Error(error));
+                        continue;
+                    }
+                }
+                if self.current_id() != id
+                    && !crate::state::settings_eq(&settings_value(&row["settings"]), &request.expected_settings)
+                {
+                    self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                    continue;
+                }
+            } else if self.current_id() != id {
+                if let Some(mem) = self.memory.get(&id) {
+                    if !crate::state::settings_eq(mem.settings(), &request.expected_settings) {
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                        continue;
+                    }
+                }
+            }
+            let Some(ev) = probe.exposure() else {
+                let outcome = match state {
+                    origin::DngKind::Missing => BatchOutcome::Missing,
+                    _ => BatchOutcome::Unreadable,
+                };
+                self.finish_batch_entry(batch_id, id, outcome);
                 continue;
             };
             let mut base = request.start.settings;
             base.set("exposure", ev);
-            match request.target {
-                DeferredTarget::Whole => {
-                    if self.current_id() == id {
-                        if !self.edit.dirty() && !self.edit.has_journal() {
+            let applied: Result<bool, String> = (|| {
+                match request.target {
+                    DeferredTarget::Whole => {
+                        if self.current_id() == id {
                             self.edit.set_origin(base.clone());
                             self.edit.pending_exposure = None;
-                            self.edit.reset_to(base, &request.label);
+                            Ok(self.edit.reset_to(base, &request.label))
+                        } else {
+                            self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)
                         }
-                    } else {
-                        self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)?;
                     }
-                }
-                DeferredTarget::Partial { keys, panels } => {
-                    let base_full = crate::state::full_reset_settings(base.clone());
-                    if self.current_id() == id {
-                        if !self.edit.dirty() && !self.edit.has_journal() {
+                    DeferredTarget::Partial { keys, panels } => {
+                        let base_full = crate::state::full_reset_settings(base.clone());
+                        if self.current_id() == id {
                             self.edit.set_origin(base);
                             self.edit.pending_exposure = None;
                             let next = super::apply_reset_keys(self.edit.settings(), &base_full, &keys, &panels);
                             if !crate::state::settings_eq(self.edit.settings(), &next) {
                                 self.edit.replace(next, &request.label);
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        } else {
+                            let own = self.stored_settings(id)?;
+                            let next = super::apply_reset_keys(&own, &base_full, &keys, &panels);
+                            if !crate::state::settings_eq(&own, &next) {
+                                self.edit_photo(id, &next, &request.label)
+                            } else {
+                                Ok(false)
                             }
                         }
-                    } else {
-                        let own = self.stored_settings(id)?;
-                        let next = super::apply_reset_keys(&own, &base_full, &keys, &panels);
-                        if !crate::state::settings_eq(&own, &next) {
-                            self.edit_photo(id, &next, &request.label)?;
-                        }
                     }
-                }
-                DeferredTarget::Slider { slider, allowed } => {
-                    if self.current_id() == id {
-                        if !self.edit.dirty() && !self.edit.has_journal() {
+                    DeferredTarget::Slider { slider, allowed } => {
+                        if self.current_id() == id {
                             self.edit.set_origin(base);
                             self.edit.pending_exposure = None;
                             slider.apply_allowed(&mut self.edit, allowed.as_ref());
                             if self.edit.commit(&request.label) {
                                 self.edit.mark_last_commit_slider(slider);
+                                Ok(true)
+                            } else {
+                                Ok(false)
                             }
-                        }
-                    } else {
-                        let mut edit = EditState::new(self.stored_settings(id)?);
-                        edit.set_origin(base);
-                        slider.apply_allowed(&mut edit, allowed.as_ref());
-                        if edit.dirty() {
-                            self.edit_photo(id, edit.settings(), &request.label)?;
+                        } else {
+                            let mut edit = EditState::new(self.stored_settings(id)?);
+                            edit.set_origin(base);
+                            slider.apply_allowed(&mut edit, allowed.as_ref());
+                            if edit.dirty() {
+                                self.edit_photo(id, edit.settings(), &request.label)
+                            } else {
+                                Ok(false)
+                            }
                         }
                     }
                 }
-            }
+            })();
+            let outcome = match applied {
+                Ok(true) => BatchOutcome::Changed,
+                Ok(false) => BatchOutcome::Unchanged,
+                Err(error) if error == "photo not found" => BatchOutcome::Deleted,
+                Err(error) => BatchOutcome::Error(error),
+            };
+            self.finish_batch_entry(batch_id, id, outcome);
         }
-        Ok(())
     }
 
     fn history_for(&self, id: u64) -> Vec<HistoryEntry> {
@@ -787,6 +1070,7 @@ impl CatalogDocument {
 
     fn bump(&mut self, id: u64) {
         *self.versions.entry(id).or_insert(0) += 1;
+        self.cancel_deferred(id);
     }
 
     /// Port of `save_undo`.
@@ -900,6 +1184,9 @@ impl Document for CatalogDocument {
         self.selection_anchor = Some(entry.id);
         match self.load(entry.id) {
             Ok(edit) => {
+                if let Some(req) = self.deferred_resets.get_mut(&entry.id) {
+                    req.open_mutations = Some(edit.mutations());
+                }
                 self.edit = edit;
                 self.open = Some(entry);
                 self.refresh_history();
@@ -1056,6 +1343,75 @@ impl Document for CatalogDocument {
             || !self.deferred_resets.is_empty()
     }
 
+    fn set_origin_waker(&mut self, waker: crate::render::Waker) {
+        self.origin_waker = Some(waker);
+    }
+
+    fn origin_ready_to_poll(&self) -> bool {
+        if self.edit.pending_exposure.as_ref().is_some_and(|p| !p.is_pending()) {
+            return true;
+        }
+        if self.deferred_resets.is_empty() {
+            return false;
+        }
+        let now = self.now();
+        self.deferred_resets.iter().any(|(&id, req)| {
+            self.is_deferred_cancelled(id, req)
+                || now >= req.deadline
+                || req.start.pending.as_ref().is_none_or(|p| !p.is_pending())
+        })
+    }
+
+    fn next_reset_deadline(&self) -> Option<Duration> {
+        if self.deferred_resets.is_empty() {
+            return None;
+        }
+        let now = self.now();
+        self.deferred_resets.values().map(|req| req.deadline.saturating_duration_since(now)).min()
+    }
+
+    fn track_reset_batch(&mut self, label: &str, changed: &[u64], waiting: &[u64], errors: &[String]) {
+        if waiting.is_empty() {
+            return;
+        }
+        let batch_id = self.next_batch_id;
+        self.next_batch_id += 1;
+        let mut waiting_set = BTreeSet::new();
+        for &id in waiting {
+            if let Some(req) = self.deferred_resets.get_mut(&id) {
+                let old_batch = req.batch_id;
+                req.batch_id = batch_id;
+                if let Some(old) = self.reset_batches.get_mut(&old_batch) {
+                    old.waiting.remove(&id);
+                    if old.waiting.is_empty() {
+                        self.reset_batches.remove(&old_batch);
+                    }
+                }
+                waiting_set.insert(id);
+            }
+        }
+        if waiting_set.is_empty() {
+            return;
+        }
+        self.reset_batches.insert(
+            batch_id,
+            ResetBatch {
+                label: label.to_owned(),
+                changed: changed.iter().copied().collect(),
+                waiting: waiting_set,
+                finished: 0,
+                timed_out: 0,
+                missing: 0,
+                unreadable: 0,
+                errors: errors.to_vec(),
+            },
+        );
+    }
+
+    fn take_reset_report(&mut self) -> Option<ResetBatchReport> {
+        self.completed_reset_reports.pop_front()
+    }
+
     fn set_linear_raw(&mut self, id: u64, linear: bool) {
         if self.open.as_ref().is_some_and(|o| o.id == id) {
             self.edit.resolve_linear_raw(linear);
@@ -1075,7 +1431,7 @@ impl Document for CatalogDocument {
     }
 
     fn flush(&mut self) -> Result<(), String> {
-        self.poll_resets()?;
+        self.poll_resets();
         let Some(id) = self.open.as_ref().map(|o| o.id) else { return Ok(()) };
         if !self.edit.has_journal() {
             return Ok(());
@@ -1129,6 +1485,10 @@ impl Document for CatalogDocument {
             self.flush()?;
             self.reset_photo(self.current_id(), "보정 변경")
         } else {
+            let id = self.current_id();
+            if id != 0 {
+                self.cancel_deferred(id);
+            }
             Ok(if self.edit.reset() { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
         }
     }
@@ -1151,7 +1511,7 @@ impl Document for CatalogDocument {
                 .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
         } else {
             let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
-            origin::read(&self.catalog, &row)?
+            self.read_origin(&row)?
         };
         if let Some(mut start) = start {
             if let Some(probe) = start.pending.take() {
@@ -1171,19 +1531,11 @@ impl Document for CatalogDocument {
                         fresh
                     };
                     start.pending = Some(probe);
-                    self.deferred_resets.insert(
-                        id,
-                        DeferredReset {
-                            start,
-                            target: DeferredTarget::Whole,
-                            token: self.reset_token(id)?,
-                            version: self.versions.get(&id).copied().unwrap_or(0),
-                            label: label.to_owned(),
-                        },
-                    );
+                    self.enqueue_deferred(id, start, DeferredTarget::Whole, label)?;
                     return Ok(ResetOutcome::Waiting);
                 }
             }
+            self.cancel_deferred(id);
             // Own-camera settings bypass the fit used by copy/paste.
             let changed = if current {
                 let changed = self.edit.reset_to(start.settings, label);
@@ -1194,6 +1546,7 @@ impl Document for CatalogDocument {
             };
             Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
         } else {
+            self.cancel_deferred(id);
             let changed = self.edit_photos_changed(&[id], &[grainy_core::defaults()], label)?;
             Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
         }
@@ -1214,9 +1567,10 @@ impl Document for CatalogDocument {
                 .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
         } else {
             let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
-            origin::read(&self.catalog, &row)?
+            self.read_origin(&row)?
         };
         let Some(mut start) = start else {
+            self.cancel_deferred(id);
             let own = self.stored_settings_of(id)?;
             let next = super::apply_reset_keys(&own, &grainy_core::defaults(), keys, panels);
             let changed = self.edit_photos_changed(&[id], &[next], label)?;
@@ -1269,23 +1623,17 @@ impl Document for CatalogDocument {
                         fresh
                     };
                     start.pending = Some(probe);
-                    self.deferred_resets.insert(
+                    self.enqueue_deferred(
                         id,
-                        DeferredReset {
-                            start,
-                            target: DeferredTarget::Partial {
-                                keys: vec!["exposure".into()],
-                                panels: deferred_panels,
-                            },
-                            token: self.reset_token(id)?,
-                            version: self.versions.get(&id).copied().unwrap_or(0),
-                            label: label.to_owned(),
-                        },
-                    );
+                        start,
+                        DeferredTarget::Partial { keys: vec!["exposure".into()], panels: deferred_panels },
+                        label,
+                    )?;
                     return Ok(if immediate_changed { ResetOutcome::ChangedAndWaiting } else { ResetOutcome::Waiting });
                 }
             }
         }
+        self.cancel_deferred(id);
         let base_full = crate::state::full_reset_settings(start.settings);
         let own = self.stored_settings_of(id)?;
         let next = super::apply_reset_keys(&own, &base_full, keys, panels);
@@ -1321,7 +1669,7 @@ impl Document for CatalogDocument {
                 .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
         } else {
             let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
-            origin::read(&self.catalog, &row)?
+            self.read_origin(&row)?
         };
         if let Some(mut start) = start {
             if slider.key == "exposure" {
@@ -1342,20 +1690,17 @@ impl Document for CatalogDocument {
                             fresh
                         };
                         start.pending = Some(probe);
-                        self.deferred_resets.insert(
+                        self.enqueue_deferred(
                             id,
-                            DeferredReset {
-                                start,
-                                target: DeferredTarget::Slider { slider, allowed: allowed.cloned() },
-                                token: self.reset_token(id)?,
-                                version: self.versions.get(&id).copied().unwrap_or(0),
-                                label: label.to_owned(),
-                            },
-                        );
+                            start,
+                            DeferredTarget::Slider { slider, allowed: allowed.cloned() },
+                            label,
+                        )?;
                         return Ok(ResetOutcome::Waiting);
                     }
                 }
             }
+            self.cancel_deferred(id);
             let changed = if current {
                 self.edit.commit("보정 변경");
                 slider.apply_allowed(&mut self.edit, allowed);
@@ -1377,6 +1722,7 @@ impl Document for CatalogDocument {
             };
             Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
         } else {
+            self.cancel_deferred(id);
             let mut edit = EditState::new(self.stored_settings_of(id)?);
             slider.apply_allowed(&mut edit, allowed);
             if edit.dirty() {
@@ -1687,7 +2033,7 @@ impl Document for CatalogDocument {
         self.catalog.update(id as i64, &fields).map_err(err)?;
         if self.open.as_ref().is_some_and(|o| o.id == id) {
             if let Ok(Some(row)) = self.catalog.photo(id as i64) {
-                if let Ok(Some(base)) = origin::read(&self.catalog, &row) {
+                if let Ok(Some(base)) = self.read_origin(&row) {
                     let same_origin =
                         self.edit.raw_origin().is_some_and(|cur| crate::state::settings_eq(cur, &base.settings));
                     let same_pending = self.edit.pending_exposure.is_some() == base.pending.is_some();
