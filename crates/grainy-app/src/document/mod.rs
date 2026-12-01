@@ -458,8 +458,19 @@ pub trait Document {
 
     /// Auto Sync of a double-click resolves the same component on each selected peer.
     fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
+        self.reset_slider_filtered(id, slider, None, label)
+    }
+
+    /// Resets one slider control on `id`, restricting linked values and panel switches to `allowed` when set.
+    fn reset_slider_filtered(
+        &mut self,
+        id: u64,
+        slider: crate::state::SliderReset,
+        allowed: Option<&std::collections::BTreeSet<String>>,
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
         let mut edit = EditState::new(self.stored_settings_of(id)?);
-        slider.apply(&mut edit);
+        slider.apply_allowed(&mut edit, allowed);
         if edit.dirty() {
             let changed = self.edit_photos_changed(&[id], &[edit.settings().clone()], label)?;
             Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })

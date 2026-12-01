@@ -448,10 +448,9 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
         state.copy_keys.clone()
     };
     let selected = grainy_core::settings::copy_keys_with_extensions(&keys);
-    let slider_reset = commit.slider_reset.filter(|slider| selected.contains(slider.key));
     let open_is_raw = cx.doc.index_of(id).is_some_and(|i| cx.doc.photos()[i].is_raw());
     let (changes, panels, moved_panels) = auto_changes_with_moved(commit, &keys);
-    if slider_reset.is_none() && changes.is_empty() && panels.is_empty() {
+    if commit.slider_reset.is_none() && changes.is_empty() && panels.is_empty() {
         return Ok(());
     }
     cx.state::<SyncState>().syncing = true;
@@ -466,11 +465,18 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
                 }
                 continue;
             }
-            if let Some(slider) = slider_reset {
-                if cx.doc.reset_slider(target_id, slider, "Auto Sync")?.changed() {
-                    changed.push(target_id);
+            if let Some(slider) = commit.slider_reset {
+                if open_is_raw || target_is_raw {
+                    if selected.contains(slider.key)
+                        && cx
+                            .doc
+                            .reset_slider_filtered(target_id, slider, Some(&selected), "Auto Sync")?
+                            .changed()
+                    {
+                        changed.push(target_id);
+                    }
+                    continue;
                 }
-                continue;
             }
             if changes.is_empty() && panels.is_empty() {
                 continue;

@@ -461,10 +461,16 @@ impl Document for Session {
         }
     }
 
-    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
+    fn reset_slider_filtered(
+        &mut self,
+        id: u64,
+        slider: crate::state::SliderReset,
+        allowed: Option<&BTreeSet<String>>,
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
         let index = self.index_of(id).ok_or("photo not found")?;
         let edit = self.edit_of_mut(index);
-        slider.apply(edit);
+        slider.apply_allowed(edit, allowed);
         let changed = edit.commit(label);
         Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
     }

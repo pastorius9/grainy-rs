@@ -221,7 +221,7 @@ struct Overlay {
 enum DeferredTarget {
     Whole,
     Partial { keys: Vec<String>, panels: Vec<&'static str> },
-    Slider(crate::state::SliderReset),
+    Slider { slider: crate::state::SliderReset, allowed: Option<BTreeSet<String>> },
 }
 
 /// A requested reset waiting for a legacy DNG header. A later edit or replacement cancels it.
@@ -735,12 +735,12 @@ impl CatalogDocument {
                         }
                     }
                 }
-                DeferredTarget::Slider(slider) => {
+                DeferredTarget::Slider { slider, allowed } => {
                     if self.current_id() == id {
                         if !self.edit.dirty() && !self.edit.has_journal() {
                             self.edit.set_origin(base);
                             self.edit.pending_exposure = None;
-                            slider.apply(&mut self.edit);
+                            slider.apply_allowed(&mut self.edit, allowed.as_ref());
                             if self.edit.commit(&request.label) {
                                 self.edit.mark_last_commit_slider(slider);
                             }
@@ -748,7 +748,7 @@ impl CatalogDocument {
                     } else {
                         let mut edit = EditState::new(self.stored_settings(id)?);
                         edit.set_origin(base);
-                        slider.apply(&mut edit);
+                        slider.apply_allowed(&mut edit, allowed.as_ref());
                         if edit.dirty() {
                             self.edit_photo(id, edit.settings(), &request.label)?;
                         }
@@ -1302,7 +1302,18 @@ impl Document for CatalogDocument {
         Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
     }
 
-    fn reset_slider(&mut self, id: u64, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
+    fn reset_slider_filtered(
+        &mut self,
+        id: u64,
+        slider: crate::state::SliderReset,
+        allowed: Option<&BTreeSet<String>>,
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        if let Some(allowed) = allowed {
+            if !allowed.contains(slider.key) {
+                return Ok(ResetOutcome::Unchanged);
+            }
+        }
         let current = self.open.as_ref().is_some_and(|p| p.id == id);
         let live = if current { Some(&self.edit) } else { self.memory.get(&id) };
         let start = if let Some(edit) = live {
@@ -1335,7 +1346,7 @@ impl Document for CatalogDocument {
                             id,
                             DeferredReset {
                                 start,
-                                target: DeferredTarget::Slider(slider),
+                                target: DeferredTarget::Slider { slider, allowed: allowed.cloned() },
                                 token: self.reset_token(id)?,
                                 version: self.versions.get(&id).copied().unwrap_or(0),
                                 label: label.to_owned(),
@@ -1347,7 +1358,7 @@ impl Document for CatalogDocument {
             }
             let changed = if current {
                 self.edit.commit("보정 변경");
-                slider.apply(&mut self.edit);
+                slider.apply_allowed(&mut self.edit, allowed);
                 let changed = self.edit.commit(label);
                 if changed {
                     self.edit.mark_last_commit_slider(slider);
@@ -1357,7 +1368,7 @@ impl Document for CatalogDocument {
             } else {
                 let mut edit = EditState::new(self.stored_settings(id)?);
                 edit.set_origin(start.settings);
-                slider.apply(&mut edit);
+                slider.apply_allowed(&mut edit, allowed);
                 if edit.dirty() {
                     self.edit_photo(id, edit.settings(), label)?
                 } else {
@@ -1367,7 +1378,7 @@ impl Document for CatalogDocument {
             Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
         } else {
             let mut edit = EditState::new(self.stored_settings_of(id)?);
-            slider.apply(&mut edit);
+            slider.apply_allowed(&mut edit, allowed);
             if edit.dirty() {
                 let changed = self.edit_photos_changed(&[id], &[edit.settings().clone()], label)?;
                 Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })

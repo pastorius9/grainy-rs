@@ -1,6 +1,8 @@
 //! The slider operation carried by Auto Sync. Each peer resolves the addressed control locally:
 //! RAW photos restore their own starting point, while non-RAW photos use the historical fixed reset.
 
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use super::EditState;
@@ -40,7 +42,13 @@ impl SliderReset {
         Self { key: spec.key, part: SliderPart::Scalar, fixed: spec.reset_value() }
     }
 
-    pub(crate) fn apply(self, edit: &mut EditState) {
+    pub(crate) fn apply_allowed(self, edit: &mut EditState, allowed: Option<&BTreeSet<String>>) {
+        if let Some(allowed) = allowed {
+            if !allowed.contains(self.key) {
+                return;
+            }
+        }
+        let before = allowed.map(|_| edit.settings().clone());
         let raw = edit.raw_origin().is_some();
         match self.part {
             SliderPart::Scalar => {
@@ -76,6 +84,37 @@ impl SliderReset {
                     point.select(index as isize);
                     point.changed(edit, key, self.fixed);
                 }
+            }
+        }
+        if let (Some(before), Some(allowed)) = (before, allowed) {
+            let mut next = edit.settings().clone();
+            let all_keys: Vec<String> = next
+                .0
+                .keys()
+                .chain(before.0.keys().filter(|k| !next.0.contains_key(*k)))
+                .cloned()
+                .collect();
+            for key in all_keys {
+                if key == "panels_off" {
+                    let allowed_panels = grainy_core::panel_keys::panels_of(allowed.iter().map(String::as_str));
+                    let disallowed: Vec<&str> = grainy_core::panels()
+                        .off_panels
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|p| !allowed_panels.contains(p))
+                        .collect();
+                    let off = grainy_core::panel_keys::carried(&next.0, &before.0, &disallowed);
+                    next.0.insert("panels_off".into(), Value::Array(off));
+                } else if !allowed.contains(&key) {
+                    if let Some(old) = before.0.get(&key) {
+                        next.0.insert(key, old.clone());
+                    } else {
+                        next.0.remove(&key);
+                    }
+                }
+            }
+            if !crate::state::settings_eq(&next, edit.settings()) {
+                edit.set_all(next);
             }
         }
     }
