@@ -123,7 +123,8 @@ pub(crate) fn forget_dng_paths(paths: &[PathBuf]) {
         return;
     }
     let p = grainy_catalog::folders::Platform::native();
-    let keys: std::collections::HashSet<String> = paths.iter().map(|path| p.path_key(&path.to_string_lossy())).collect();
+    let keys: std::collections::HashSet<String> =
+        paths.iter().map(|path| p.path_key(&path.to_string_lossy())).collect();
     cache.retain(|(cached, _), _| !keys.contains(&p.path_key(&cached.to_string_lossy())));
 }
 
@@ -243,8 +244,7 @@ impl ProbeTask {
     }
 
     fn wake_all(&self) {
-        let wakers: Vec<OriginWaker> =
-            self.wakers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let wakers: Vec<OriginWaker> = self.wakers.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         for waker in wakers {
             waker();
         }
@@ -263,7 +263,8 @@ struct PoolInner {
 
 impl PoolInner {
     fn prune_queues(&mut self) {
-        let live = |w: &Weak<ProbeTask>| w.upgrade().is_some_and(|t| t.result.get().is_none() && t.started.get().is_none());
+        let live =
+            |w: &Weak<ProbeTask>| w.upgrade().is_some_and(|t| t.result.get().is_none() && t.started.get().is_none());
         self.high_queue.retain(live);
         self.normal_queue.retain(live);
         self.active.retain(|_, w| w.upgrade().is_some_and(|t| t.result.get().is_none()));
@@ -327,11 +328,7 @@ impl Drop for DngProbePool {
 }
 
 impl DngProbePool {
-    fn spawn(
-        threads: usize,
-        clock: MonoClock,
-        prober: Arc<dyn Fn(&Path) -> DngKind + Send + Sync>,
-    ) -> Arc<Self> {
+    fn spawn(threads: usize, clock: MonoClock, prober: Arc<dyn Fn(&Path) -> DngKind + Send + Sync>) -> Arc<Self> {
         let state = Arc::new(PoolState {
             inner: Mutex::new(PoolInner {
                 high_queue: VecDeque::new(),
@@ -377,10 +374,8 @@ impl DngProbePool {
                             if inner.closed {
                                 return;
                             }
-                            inner = worker_state
-                                .available
-                                .wait(inner)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            inner =
+                                worker_state.available.wait(inner).unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
                     };
                     if task.result.get().is_none() {
@@ -395,8 +390,7 @@ impl DngProbePool {
                             remember_dng_linear(&task.path, observed_fingerprint.or(task.fingerprint), is_linear);
                         }
                         let finished_at = (worker_clock)();
-                        let wrote =
-                            task.result.set(ProbeResult { kind, finished_at, observed_fingerprint }).is_ok();
+                        let wrote = task.result.set(ProbeResult { kind, finished_at, observed_fingerprint }).is_ok();
                         {
                             let mut inner =
                                 worker_state.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -419,8 +413,7 @@ impl DngProbePool {
                             task.wake_all();
                         }
                     } else {
-                        let mut inner =
-                            worker_state.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut inner = worker_state.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         if let Some(count) = inner.running_by_drive.get_mut(&task.drive) {
                             *count = count.saturating_sub(1);
                             if *count == 0 {
@@ -662,7 +655,11 @@ impl DngExposure {
     }
 
     pub(crate) fn exposure_for(&self, linear: bool) -> f64 {
-        if linear { self.linear } else { self.mosaic }
+        if linear {
+            self.linear
+        } else {
+            self.mosaic
+        }
     }
 
     pub(crate) fn started_info(&self) -> Option<(Instant, Option<Instant>)> {

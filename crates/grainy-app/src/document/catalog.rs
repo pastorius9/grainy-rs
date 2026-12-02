@@ -1027,13 +1027,21 @@ impl CatalogDocument {
                 return TimeoutState::NeverStartedStalled;
             }
             let limit = started_at + origin::RESET_TIMEOUT;
-            if now >= limit { TimeoutState::ReadTimedOut } else { TimeoutState::PendingUntil(limit) }
+            if now >= limit {
+                TimeoutState::ReadTimedOut
+            } else {
+                TimeoutState::PendingUntil(limit)
+            }
         } else {
             let last_finish = self.probe_pool.last_finish();
             let idle_since = last_finish.map_or(req.requested_at, |t| t.max(req.requested_at));
             let limit = idle_since + origin::RESET_TIMEOUT;
             if now >= limit {
-                if probe.is_legacy_slot() { TimeoutState::ReadTimedOut } else { TimeoutState::NeverStartedStalled }
+                if probe.is_legacy_slot() {
+                    TimeoutState::ReadTimedOut
+                } else {
+                    TimeoutState::NeverStartedStalled
+                }
             } else {
                 TimeoutState::PendingUntil(limit)
             }
@@ -1498,8 +1506,7 @@ impl CatalogDocument {
                         outcomes.push((request.batch_id, id, BatchOutcome::Unchanged));
                         continue;
                     }
-                    let mut state =
-                        self.catalog.preference(&format!("undo:{id}"), json!({"undo": [], "redo": []}))?;
+                    let mut state = self.catalog.preference(&format!("undo:{id}"), json!({"undo": [], "redo": []}))?;
                     let mut undo = state.get("undo").and_then(Value::as_array).cloned().unwrap_or_default();
                     undo.push(previous);
                     let skip = undo.len().saturating_sub(crate::state::UNDO_LIMIT);

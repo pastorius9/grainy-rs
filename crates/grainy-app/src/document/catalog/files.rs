@@ -145,8 +145,7 @@ pub(super) fn apply(doc: &mut CatalogDocument, op: FileOp) -> Result<FileReply, 
                 doc.catalog.connection(),
                 false,
                 || -> grainy_library::Result<(Option<String>, Vec<i64>)> {
-                    let old_path =
-                        doc.catalog.photo(id as i64)?.and_then(|r| r["path"].as_str().map(str::to_owned));
+                    let old_path = doc.catalog.photo(id as i64)?.and_then(|r| r["path"].as_str().map(str::to_owned));
                     let affected_ids = match old_path.as_deref() {
                         Some(old) => ids_for_path(&doc.catalog, old)?,
                         None => vec![id as i64],
@@ -263,12 +262,13 @@ fn apply_relinks(doc: &mut CatalogDocument, plans: &[Plan]) -> Result<FileReply,
     if reopen.is_some() {
         doc.clear_active_photo();
     }
-    let result = grainy_catalog::transaction::run(doc.catalog.connection(), false, || -> grainy_library::Result<usize> {
-        let count = grainy_library::folder_locations::apply_relinks(&doc.catalog, plans)?;
-        strip_linear_raw_in_tx(&doc.catalog, &affected_i64)?;
-        Ok(count)
-    })
-    .map_err(err);
+    let result =
+        grainy_catalog::transaction::run(doc.catalog.connection(), false, || -> grainy_library::Result<usize> {
+            let count = grainy_library::folder_locations::apply_relinks(&doc.catalog, plans)?;
+            strip_linear_raw_in_tx(&doc.catalog, &affected_i64)?;
+            Ok(count)
+        })
+        .map_err(err);
     if let Some(id) = reopen {
         doc.restore = Some(id);
     }
@@ -355,8 +355,9 @@ fn strip_linear_raw_in_tx(catalog: &grainy_catalog::Catalog, ids: &[i64]) -> gra
          WHERE id IN (SELECT value FROM json_each(?1)) \
            AND instr(metadata, '\"linear_raw\"') > 0",
     )?;
-    let rows: Vec<(i64, String)> =
-        select.query_map([json_ids], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<grainy_catalog::rusqlite::Result<_>>()?;
+    let rows: Vec<(i64, String)> = select
+        .query_map([json_ids], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<grainy_catalog::rusqlite::Result<_>>()?;
     drop(select);
     if rows.is_empty() {
         return Ok(0);
@@ -386,7 +387,9 @@ fn strip_linear_raw_after_move(doc: &mut CatalogDocument, ids: &[i64], forget_pa
     if ids.is_empty() {
         return;
     }
-    match grainy_catalog::transaction::run(doc.catalog.connection(), false, || strip_linear_raw_in_tx(&doc.catalog, ids)) {
+    match grainy_catalog::transaction::run(doc.catalog.connection(), false, || {
+        strip_linear_raw_in_tx(&doc.catalog, ids)
+    }) {
         Ok(_) => {
             for &id in ids {
                 doc.stale_linear_raw.remove(&(id as u64));

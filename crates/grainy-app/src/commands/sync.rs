@@ -448,11 +448,7 @@ pub(crate) fn capture_deferred_sync(cx: &mut AppContext, open_id: u64) -> Option
     if !state.auto {
         return None;
     }
-    Some(crate::state::DeferredSync {
-        targets,
-        copy_keys: state.copy_keys.clone(),
-        auto_epoch: state.auto_epoch,
-    })
+    Some(crate::state::DeferredSync { targets, copy_keys: state.copy_keys.clone(), auto_epoch: state.auto_epoch })
 }
 
 /// Whether a command is a check mark in a menu (Auto Sync).
@@ -518,8 +514,9 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
             super::edit::batch_status(cx, "Auto Sync", &changed);
         }
         cx.state::<SyncState>().syncing = false;
-        return result
-            .map_err(|error: String| if changed.len() > 1 { format!("{} · {}", tr(&error), cx.status()) } else { error });
+        return result.map_err(
+            |error: String| if changed.len() > 1 { format!("{} · {}", tr(&error), cx.status()) } else { error },
+        );
     }
 
     let selected = grainy_core::settings::copy_keys_with_extensions(&keys);

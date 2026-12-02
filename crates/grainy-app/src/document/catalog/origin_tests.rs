@@ -2357,8 +2357,14 @@ fn p6_apply_relinks_and_real_mosaic_dng_replacement_drop_stale_linear_raw() {
     let stored = doc.photo_info(id);
     assert_eq!(stored["raw_default_applied"], json!(["RAW 기본 현상"]));
     assert!(stored.get("linear_raw").is_none(), "ApplyRelinks kept stale linear_raw: {stored}");
-    assert!(stored.get("preview_color_space").is_some(), "ApplyRelinks must keep preview_color_space (0.7.0 parity): {stored}");
-    assert!(stored.get("file_fingerprint").is_some(), "ApplyRelinks must keep file_fingerprint (0.7.0 parity): {stored}");
+    assert!(
+        stored.get("preview_color_space").is_some(),
+        "ApplyRelinks must keep preview_color_space (0.7.0 parity): {stored}"
+    );
+    assert!(
+        stored.get("file_fingerprint").is_some(),
+        "ApplyRelinks must keep file_fingerprint (0.7.0 parity): {stored}"
+    );
     assert!(doc.edit().raw_origin().is_none());
 
     // If a real mosaic DNG sample is available (GRAINY_RESET_SAMPLES), verify replacing a linear DNG

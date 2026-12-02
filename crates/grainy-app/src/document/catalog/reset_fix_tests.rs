@@ -24,12 +24,7 @@ impl ControlledRenderer {
     fn new(paused: Arc<AtomicBool>) -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
         let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         (
-            Self {
-                paused,
-                pending_previews: Vec::new(),
-                replies: Vec::new(),
-                preview_requests: Arc::clone(&count),
-            },
+            Self { paused, pending_previews: Vec::new(), replies: Vec::new(), preview_requests: Arc::clone(&count) },
             count,
         )
     }
@@ -154,8 +149,7 @@ fn p1_missing_and_unreadable_dng_stop_repainting_and_keep_preview_deferred_flush
         }
         let delay = settle_app(&ctx, &mut app, 25);
         assert_eq!(
-            delay,
-            IDLE_LIBRARY_REPAINT,
+            delay, IDLE_LIBRARY_REPAINT,
             "{case_name}: app kept repainting after {case_name} DNG probe finished (delay={delay:?})"
         );
         assert!(
@@ -570,11 +564,8 @@ fn p2_all_readers_stuck_and_never_started_messages_ko_and_en() {
         let info = json!({"format":"DNG","raw_default_applied":["RAW 기본 현상"]});
 
         // Two drives x 2 threads = all 4 threads occupied, plus 1 single photo and 5 queued photos.
-        let (d1, d2, d3) = if cfg!(windows) {
-            (r"U:\d1", r"V:\d2", r"W:\d3")
-        } else {
-            ("/Volumes/D1", "/Volumes/D2", "/Volumes/D3")
-        };
+        let (d1, d2, d3) =
+            if cfg!(windows) { (r"U:\d1", r"V:\d2", r"W:\d3") } else { ("/Volumes/D1", "/Volumes/D2", "/Volumes/D3") };
         let mut stuck4 = Vec::new();
         for i in 0..2 {
             stuck4.push(catalog.add(&format!("{d1}/a_{i}.dng"), Some(&edited), Some(&info), true).unwrap() as u64);
@@ -692,25 +683,20 @@ fn p2_cancelling_half_of_300_removes_them_from_queue_and_resets_only_remaining()
 
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let probed = Arc::new(AtomicUsize::new(0));
-    let pool = origin::DngProbePool::with_prober(
-        4,
-        64,
-        origin::system_clock(),
-        {
-            let gate = Arc::clone(&gate);
-            let probed = Arc::clone(&probed);
-            Arc::new(move |_| {
-                let (m, cv) = &*gate;
-                let mut open = m.lock().unwrap();
-                while !*open {
-                    open = cv.wait(open).unwrap();
-                }
-                drop(open);
-                probed.fetch_add(1, Ordering::SeqCst);
-                origin::DngKind::Known(true)
-            })
-        },
-    );
+    let pool = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate = Arc::clone(&gate);
+        let probed = Arc::clone(&probed);
+        Arc::new(move |_| {
+            let (m, cv) = &*gate;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            drop(open);
+            probed.fetch_add(1, Ordering::SeqCst);
+            origin::DngKind::Known(true)
+        })
+    });
 
     let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
     doc.set_probe_pool(Arc::clone(&pool));
@@ -730,11 +716,7 @@ fn p2_cancelling_half_of_300_removes_them_from_queue_and_resets_only_remaining()
     for &id in &ids[150..] {
         app.cx.doc.edit_photos_changed(&[id], std::slice::from_ref(&user_edit), "보정 변경").unwrap();
     }
-    assert!(
-        pool.queue_len() <= 150,
-        "cancelled requests remained in pool queue: queue_len={}",
-        pool.queue_len()
-    );
+    assert!(pool.queue_len() <= 150, "cancelled requests remained in pool queue: queue_len={}", pool.queue_len());
 
     // Release gate: only the remaining 150 should be probed and reset.
     {
@@ -784,25 +766,20 @@ fn p2_1000_results_at_once_chunked_under_100ms_and_lifecycle_safe() {
 
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let finished_probes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let pool = origin::DngProbePool::with_prober(
-        4,
-        64,
-        origin::system_clock(),
-        {
-            let gate = Arc::clone(&gate);
-            let finished_probes = Arc::clone(&finished_probes);
-            Arc::new(move |_| {
-                let (m, cv) = &*gate;
-                let mut open = m.lock().unwrap();
-                while !*open {
-                    open = cv.wait(open).unwrap();
-                }
-                drop(open);
-                finished_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                origin::DngKind::Known(true)
-            })
-        },
-    );
+    let pool = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate = Arc::clone(&gate);
+        let finished_probes = Arc::clone(&finished_probes);
+        Arc::new(move |_| {
+            let (m, cv) = &*gate;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            drop(open);
+            finished_probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            origin::DngKind::Known(true)
+        })
+    });
 
     let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
     doc.set_probe_pool(pool);
@@ -1044,8 +1021,8 @@ fn p3_relinked_folder_moved_again_is_still_recovered_automatically() {
 
     let lib_dir = temp.path().join("library");
     let catalog = Catalog::new(&lib_dir).unwrap();
-    let report = import::import_files(&catalog, &[p1, p2, p3], &[v1.clone()], &AtomicBool::new(false), &|_, _, _| {})
-        .unwrap();
+    let report =
+        import::import_files(&catalog, &[p1, p2, p3], &[v1.clone()], &AtomicBool::new(false), &|_, _, _| {}).unwrap();
     assert_eq!(report.added.len(), 3);
 
     // Move v1 -> v2 and relink via ApplyRelinks.
@@ -1173,7 +1150,11 @@ fn p3_relink_and_moves_match_070_metadata_bytes_and_strip_only_dng_linear_raw() 
 
     let cat = doc.metadata_catalog().unwrap();
     assert_eq!(raw_metadata_text(cat, dng_id), expected_dng_bytes, "DNG must strip ONLY linear_raw");
-    assert_eq!(raw_metadata_text(cat, legacy_id), legacy_bytes_before, "legacy DNG without linear_raw must be byte-identical");
+    assert_eq!(
+        raw_metadata_text(cat, legacy_id),
+        legacy_bytes_before,
+        "legacy DNG without linear_raw must be byte-identical"
+    );
     assert_eq!(raw_metadata_text(cat, nef_id), nef_bytes_before, "NEF metadata must be byte-identical");
     assert_eq!(raw_metadata_text(cat, jpg_id), jpg_bytes_before, "JPEG metadata must be byte-identical");
     assert_eq!(origin::cached_dng_linear(&dng_dst, origin::fingerprint_of(&dng_info)), None);
@@ -1285,7 +1266,9 @@ fn p3_metadata_refresh_and_store_metadata_match_070_rules() {
     let dng_b = temp.path().join("non_dng_header.dng");
     std::fs::copy(fixture("linear.dng"), &dng_a).unwrap();
     // Valid JPEG bytes at a `.dng` path: `read_metadata` succeeds, `dng_linear_kind` returns None.
-    image::RgbImage::from_pixel(16, 16, image::Rgb([50, 60, 70])).save_with_format(&dng_b, image::ImageFormat::Jpeg).unwrap();
+    image::RgbImage::from_pixel(16, 16, image::Rgb([50, 60, 70]))
+        .save_with_format(&dng_b, image::ImageFormat::Jpeg)
+        .unwrap();
 
     let catalog = Catalog::new(temp.path().join("library")).unwrap();
     let fp_a = grainy_catalog::preview::signature(&dng_a).unwrap();
@@ -1314,7 +1297,11 @@ fn p3_metadata_refresh_and_store_metadata_match_070_rules() {
     crate::commands::metadata::store_rows(&catalog, &rows).unwrap();
     let after_a = catalog.photo(id_a as i64).unwrap().unwrap()["info"].clone();
     let after_b = catalog.photo(id_b as i64).unwrap().unwrap()["info"].clone();
-    assert_eq!(after_a["preview_color_space"], json!("Display P3"), "refresh_rows must keep preview_color_space: {after_a}");
+    assert_eq!(
+        after_a["preview_color_space"],
+        json!("Display P3"),
+        "refresh_rows must keep preview_color_space: {after_a}"
+    );
     assert_eq!(after_a["file_fingerprint"], fp_a, "refresh_rows must keep file_fingerprint");
     assert_eq!(after_a["raw_default_applied"], json!(["RAW 기본 현상"]));
     assert_eq!(after_a["linear_raw"], json!(true), "refresh_rows must re-read linear_raw for every DNG");
@@ -1470,8 +1457,7 @@ fn p4_locked_library_does_not_scale_with_photo_count_and_keeps_waiting_resets() 
         .add(temp_c.path().join("c2.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false)
         .unwrap() as u64;
     let c_bad = cat_c.add(temp_c.path().join("c3.jpg").to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
-    let c_after =
-        cat_c.add(temp_c.path().join("c4.jpg").to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
+    let c_after = cat_c.add(temp_c.path().join("c4.jpg").to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
     cat_c
         .connection()
         .execute_batch(&format!(
@@ -1703,11 +1689,21 @@ fn p4_poll_resets_stops_on_library_error_reports_once_and_single_photo_errors_ke
     // Subtest B: Single-photo errors (deleted, missing, unreadable) never stop the others!
     let temp_b = tempfile::tempdir().unwrap();
     let cat_b = Catalog::new(temp_b.path().join("lib_b")).unwrap();
-    let g1 = cat_b.add(temp_b.path().join("good1.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
-    let del = cat_b.add(temp_b.path().join("deleted.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
-    let mis = cat_b.add(temp_b.path().join("missing.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
-    let bad = cat_b.add(temp_b.path().join("unreadable.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
-    let g2 = cat_b.add(temp_b.path().join("good2.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
+    let g1 = cat_b
+        .add(temp_b.path().join("good1.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false)
+        .unwrap() as u64;
+    let del = cat_b
+        .add(temp_b.path().join("deleted.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false)
+        .unwrap() as u64;
+    let mis = cat_b
+        .add(temp_b.path().join("missing.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false)
+        .unwrap() as u64;
+    let bad = cat_b
+        .add(temp_b.path().join("unreadable.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false)
+        .unwrap() as u64;
+    let g2 = cat_b
+        .add(temp_b.path().join("good2.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false)
+        .unwrap() as u64;
 
     let gate_b = Arc::new((Mutex::new(false), Condvar::new()));
     let pool_b = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
@@ -1753,7 +1749,9 @@ fn p4_poll_resets_stops_on_library_error_reports_once_and_single_photo_errors_ke
     assert_eq!(cx_b.doc.stored_settings_of(mis).unwrap().f64("exposure"), -1.5);
     assert_eq!(cx_b.doc.stored_settings_of(bad).unwrap().f64("exposure"), -1.5);
     assert!(
-        cx_b.status().contains("2장 변경") && cx_b.status().contains("원본 없음 1장") && cx_b.status().contains("읽기 실패 1장"),
+        cx_b.status().contains("2장 변경")
+            && cx_b.status().contains("원본 없음 1장")
+            && cx_b.status().contains("읽기 실패 1장"),
         "status={}",
         cx_b.status()
     );
@@ -2459,10 +2457,7 @@ fn p6_offline_preview_decode_never_counts_as_reading_original() {
     }
     cx.flush();
     assert_eq!(cx.settings().f64("exposure"), -2.0, "offline preview must not cause reset without original");
-    assert_eq!(
-        cx.status(),
-        crate::text::tr(origin::unavailable_message(origin::DngKind::Missing))
-    );
+    assert_eq!(cx.status(), crate::text::tr(origin::unavailable_message(origin::DngKind::Missing)));
 }
 
 /// Point 6.4: Verify render request counts across `photo_changed()` callers (switch photo, listing
@@ -2514,7 +2509,11 @@ fn p6_photo_changed_render_counts_and_no_stale_frame_or_skipped_render() {
     // 2) Listing refresh where open photo stays id1 -> 0 extra render requests.
     app.cx.doc.request_refresh(false);
     let _ = settle_app(&ctx, &mut app, 10);
-    assert_eq!(render_count.load(std::sync::atomic::Ordering::SeqCst), r_open, "same-photo listing refresh = 0 renders");
+    assert_eq!(
+        render_count.load(std::sync::atomic::Ordering::SeqCst),
+        r_open,
+        "same-photo listing refresh = 0 renders"
+    );
 
     // 3) Switch photo 1 -> photo 2 -> exactly 1 render request (identical to 97f5c1cd!).
     app.cx.select_photo(1);
