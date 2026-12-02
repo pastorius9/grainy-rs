@@ -234,7 +234,6 @@ struct DeferredReset {
     fingerprint: Option<origin::Fingerprint>,
     expected_settings: Settings,
     token: Option<String>,
-    version: u64,
     open_mutations: Option<u64>,
     requested_at: Instant,
     batch_id: u64,
@@ -251,6 +250,7 @@ struct ResetBatch {
     not_started: usize,
     missing: usize,
     unreadable: usize,
+    cancelled_external: usize,
     errors: Vec<String>,
 }
 
@@ -263,6 +263,7 @@ enum BatchOutcome {
     Unreadable,
     Deleted,
     Cancelled,
+    CancelledExternal,
     Error(String),
 }
 
@@ -411,6 +412,7 @@ impl CatalogDocument {
                     self.edit.replace(value.clone(), label);
                     self.edit.take_journal();
                     self.edit.take_commits();
+                    self.cancel_deferred(id);
                     self.bump(id);
                 } else {
                     self.edit_photo(id, value, label)?;
@@ -434,6 +436,7 @@ impl CatalogDocument {
         let changed = grainy_service::batch::apply(&self.catalog, &records, &values, &options, None).map_err(err)?;
         let changed: Vec<u64> = changed.into_iter().map(|id| id as u64).collect();
         for &id in &changed {
+            self.cancel_deferred(id);
             self.bump(id);
         }
         // `refresh_command_edits`: the open photo's state and stacks are read again from the catalogue.
@@ -788,7 +791,6 @@ impl CatalogDocument {
             settings_value(&row["settings"])
         };
         let token = self.reset_token(id)?;
-        let version = self.versions.get(&id).copied().unwrap_or(0);
         let open_mutations = current.then(|| self.edit.mutations());
         let requested_at = self.now();
         let batch_id = self.next_batch_id;
@@ -804,6 +806,7 @@ impl CatalogDocument {
                 not_started: 0,
                 missing: 0,
                 unreadable: 0,
+                cancelled_external: 0,
                 errors: Vec::new(),
             },
         );
@@ -816,7 +819,6 @@ impl CatalogDocument {
                 fingerprint,
                 expected_settings,
                 token,
-                version,
                 open_mutations,
                 requested_at,
                 batch_id,
@@ -845,26 +847,51 @@ impl CatalogDocument {
         }
     }
 
+    pub(super) fn cancel_deferred_external(&mut self, id: u64) {
+        if let Some(request) = self.deferred_resets.remove(&id) {
+            self.finish_batch_entry(request.batch_id, id, BatchOutcome::CancelledExternal);
+        }
+    }
+
+    pub(super) fn cancel_deferred_external_for_path(&mut self, path: &Path) {
+        let key = Platform::native().path_key(&path.to_string_lossy());
+        let ids: Vec<u64> = self
+            .deferred_resets
+            .iter()
+            .filter_map(|(&id, req)| (Platform::native().path_key(&req.path.to_string_lossy()) == key).then_some(id))
+            .collect();
+        for id in ids {
+            self.cancel_deferred_external(id);
+        }
+    }
+
     fn set_linear_raw_impl(&mut self, id: u64, expected_path: Option<&Path>, linear: bool) {
         if expected_path.is_some_and(|p| !origin::is_dng_path(p)) {
             return;
         }
-        if self.open.as_ref().is_some_and(|o| {
-            o.id == id && origin::is_dng_path(&o.path) && expected_path.is_none_or(|p| p == o.path.as_path())
-        }) {
+        let target_key = expected_path
+            .or_else(|| self.open.as_ref().filter(|o| o.id == id).map(|o| o.path.as_path()))
+            .or_else(|| self.listing.photos.iter().find(|p| p.id == id).map(|p| p.path.as_path()))
+            .map(|p| Platform::native().path_key(&p.to_string_lossy()));
+        let same_path = |path: &Path| {
+            origin::is_dng_path(path)
+                && match &target_key {
+                    Some(key) => Platform::native().path_key(&path.to_string_lossy()) == *key,
+                    None => expected_path.is_none_or(|exp| exp == path),
+                }
+        };
+        if self.open.as_ref().is_some_and(|o| (o.id == id || target_key.is_some()) && same_path(&o.path)) {
             self.edit.resolve_linear_raw(linear);
         }
-        let memory_ok =
-            self.listing.photos.iter().find(|p| p.id == id).is_some_and(|p| {
-                origin::is_dng_path(&p.path) && expected_path.is_none_or(|exp| exp == p.path.as_path())
-            });
-        if memory_ok {
-            if let Some(edit) = self.memory.get_mut(&id) {
-                edit.resolve_linear_raw(linear);
+        for photo in &self.listing.photos {
+            if (photo.id == id || target_key.is_some()) && same_path(&photo.path) {
+                if let Some(edit) = self.memory.get_mut(&photo.id) {
+                    edit.resolve_linear_raw(linear);
+                }
             }
         }
-        if let Some(request) = self.deferred_resets.get(&id) {
-            if origin::is_dng_path(&request.path) && expected_path.is_none_or(|exp| exp == request.path.as_path()) {
+        for (&req_id, request) in &self.deferred_resets {
+            if (req_id == id || target_key.is_some()) && same_path(&request.path) {
                 if let Some(pending) = &request.start.pending {
                     pending.resolve_known(linear);
                 }
@@ -905,7 +932,8 @@ impl CatalogDocument {
         }
         if !same_file {
             origin::forget_dng_path(&row_path);
-            self.cancel_deferred(id);
+            self.cancel_deferred_external_for_path(&row_path);
+            self.cancel_deferred_external(id);
         }
         if is_dng {
             if let Some(linear) = merged.get("linear_raw").and_then(Value::as_bool) {
@@ -960,8 +988,11 @@ impl CatalogDocument {
         Ok(())
     }
 
-    pub(super) fn cancel_all_deferred(&mut self) {
-        self.deferred_resets.clear();
+    pub(super) fn cancel_all_deferred_external(&mut self) {
+        let ids: Vec<u64> = self.deferred_resets.keys().copied().collect();
+        for id in ids {
+            self.cancel_deferred_external(id);
+        }
         self.reset_batches.clear();
         self.probe_pool.prune();
     }
@@ -1033,6 +1064,9 @@ impl CatalogDocument {
                 batch.unreadable += 1;
             }
             BatchOutcome::Deleted | BatchOutcome::Cancelled => {}
+            BatchOutcome::CancelledExternal => {
+                batch.cancelled_external += 1;
+            }
             BatchOutcome::Error(message) => {
                 batch.errors.push(message);
             }
@@ -1045,6 +1079,7 @@ impl CatalogDocument {
                 || batch.not_started > 0
                 || batch.missing > 0
                 || batch.unreadable > 0
+                || batch.cancelled_external > 0
                 || !batch.errors.is_empty()
             {
                 self.completed_reset_reports.push_back(ResetBatchReport {
@@ -1055,6 +1090,7 @@ impl CatalogDocument {
                     not_started: batch.not_started,
                     missing: batch.missing,
                     unreadable: batch.unreadable,
+                    cancelled_external: batch.cancelled_external,
                     errors: batch.errors,
                 });
             }
@@ -1062,9 +1098,6 @@ impl CatalogDocument {
     }
 
     fn is_deferred_cancelled(&self, id: u64, request: &DeferredReset) -> bool {
-        if self.versions.get(&id).copied().unwrap_or(0) != request.version {
-            return true;
-        }
         if self.current_id() == id {
             if self.edit.dirty() || self.edit.has_journal() {
                 return true;
@@ -1140,6 +1173,7 @@ impl CatalogDocument {
             Unchanged,
             Deleted,
             Cancelled,
+            CancelledExternal,
         }
 
         while idx < ready.len() {
@@ -1249,13 +1283,13 @@ impl CatalogDocument {
                         let row_path = Path::new(row["path"].as_str().unwrap_or_default());
                         let row_fp = origin::fingerprint_of(&row["info"]);
                         if row_path != request.path || row_fp != request.fingerprint {
-                            return Ok(OpenApply::Cancelled);
+                            return Ok(OpenApply::CancelledExternal);
                         }
                         if let (Some(expected_fp), Some(observed_fp)) =
                             (origin::fingerprint_for_path(&row["info"], row_path), observed_fp)
                         {
                             if observed_fp != expected_fp {
-                                return Ok(OpenApply::Cancelled);
+                                return Ok(OpenApply::CancelledExternal);
                             }
                         }
                         let token: Option<String> = {
@@ -1311,6 +1345,9 @@ impl CatalogDocument {
                         }
                         Ok(OpenApply::Cancelled) => {
                             self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                        }
+                        Ok(OpenApply::CancelledExternal) => {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::CancelledExternal);
                         }
                         Err(error) => {
                             let message = err(error);
@@ -1421,7 +1458,7 @@ impl CatalogDocument {
                     let row_path = Path::new(row["path"].as_str().unwrap_or_default());
                     let row_fp = origin::fingerprint_of(&row["info"]);
                     if row_path != request.path || row_fp != request.fingerprint {
-                        outcomes.push((request.batch_id, id, BatchOutcome::Cancelled));
+                        outcomes.push((request.batch_id, id, BatchOutcome::CancelledExternal));
                         continue;
                     }
                     if let (Some(expected_fp), Some(observed_fp)) = (
@@ -1429,7 +1466,7 @@ impl CatalogDocument {
                         request.start.pending.as_ref().and_then(origin::DngExposure::observed_fingerprint),
                     ) {
                         if observed_fp != expected_fp {
-                            outcomes.push((request.batch_id, id, BatchOutcome::Cancelled));
+                            outcomes.push((request.batch_id, id, BatchOutcome::CancelledExternal));
                             continue;
                         }
                     }
@@ -1522,7 +1559,6 @@ impl CatalogDocument {
 
     fn bump(&mut self, id: u64) {
         *self.versions.entry(id).or_insert(0) += 1;
-        self.cancel_deferred(id);
     }
 
     /// Port of `save_undo`.
@@ -1550,6 +1586,7 @@ impl CatalogDocument {
             edit.replace(settings.clone(), label);
             edit.take_journal();
             self.memory.insert(id, edit);
+            self.cancel_deferred(id);
             self.bump(id);
             return Ok(changed);
         }
@@ -1571,6 +1608,7 @@ impl CatalogDocument {
                 self.catalog.save_preference(&format!("undo:{id}"), &state)
             })
             .map_err(err)?;
+        self.cancel_deferred(id);
         self.bump(id);
         Ok(true)
     }
@@ -1823,6 +1861,9 @@ impl Document for CatalogDocument {
     }
 
     fn origin_ready_to_poll(&self) -> bool {
+        if !self.completed_reset_reports.is_empty() || self.notice.is_some() {
+            return true;
+        }
         if self.edit.pending_exposure.as_ref().is_some_and(origin::DngExposure::needs_poll) {
             return true;
         }
@@ -1885,6 +1926,7 @@ impl Document for CatalogDocument {
                 not_started: 0,
                 missing: 0,
                 unreadable: 0,
+                cancelled_external: 0,
                 errors: errors.to_vec(),
             },
         );
@@ -1914,6 +1956,12 @@ impl Document for CatalogDocument {
                 Ok(None) => self.edit.clear_origin(),
                 Err(_) => {}
             }
+        }
+    }
+
+    fn cancel_deferred_for_metadata(&mut self, ids: &[u64]) {
+        for &id in ids {
+            self.cancel_deferred_external(id);
         }
     }
 
@@ -1947,6 +1995,7 @@ impl Document for CatalogDocument {
         }
         self.edit.take_journal();
         self.commits.extend(self.edit.take_commits().into_iter().map(|c| (id, c)));
+        self.cancel_deferred(id);
         self.bump(id);
         Ok(())
     }
@@ -2527,6 +2576,7 @@ impl Document for CatalogDocument {
 
     fn refresh_command_edits(&mut self, ids: &[u64]) -> Result<(), String> {
         for &id in ids {
+            self.cancel_deferred(id);
             self.bump(id);
         }
         let open = self.open.as_ref().map(|o| o.id);

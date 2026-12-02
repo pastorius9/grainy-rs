@@ -44,6 +44,10 @@ pub enum FileOp {
     ApplyRelinks { plans: Vec<Plan> },
     /// `photo_model.invalidate_thumbnails(ids)`: the thumbnails of `ids` are read again (a rebuilt preview).
     Invalidate { ids: Vec<u64> },
+    /// An external editor saved changes to `id`'s file on disk: forgets cached DNG metadata, cancels
+    /// any waiting resets for `id` (and virtual copies sharing its file) with a brief notice, and bumps
+    /// thumbnails.
+    FileModified { id: u64 },
 }
 
 /// What an operation answers.
@@ -64,6 +68,19 @@ pub(super) fn apply(doc: &mut CatalogDocument, op: FileOp) -> Result<FileReply, 
         }
         return Ok(FileReply::Done);
     }
+    if let FileOp::FileModified { id } = &op {
+        let id = *id;
+        if let Ok(Some(row)) = doc.catalog.photo(id as i64) {
+            let path = PathBuf::from(row["path"].as_str().unwrap_or_default());
+            if super::origin::is_dng_path(&path) {
+                super::origin::forget_dng_path(&path);
+            }
+            doc.cancel_deferred_external_for_path(&path);
+        }
+        doc.cancel_deferred_external(id);
+        doc.bump(id);
+        return Ok(FileReply::Done);
+    }
     if let FileOp::Trashed { ids } = &op {
         // The command flushed pending edits before it began recycling files.
         forget_removed(doc, ids);
@@ -71,7 +88,7 @@ pub(super) fn apply(doc: &mut CatalogDocument, op: FileOp) -> Result<FileReply, 
     }
     commit(doc)?;
     match op {
-        FileOp::Invalidate { .. } | FileOp::Trashed { .. } => Ok(FileReply::Done),
+        FileOp::Invalidate { .. } | FileOp::FileModified { .. } | FileOp::Trashed { .. } => Ok(FileReply::Done),
         FileOp::Commit => Ok(FileReply::Done),
         FileOp::MoveFiles { mapping } => {
             for (src, dst) in &mapping {
@@ -154,7 +171,7 @@ pub(super) fn apply(doc: &mut CatalogDocument, op: FileOp) -> Result<FileReply, 
             super::origin::forget_dng_paths(&forget_paths);
             for &aid in &affected_ids {
                 doc.stale_linear_raw.remove(&(aid as u64));
-                doc.cancel_deferred(aid as u64);
+                doc.cancel_deferred_external(aid as u64);
             }
             reload_current(doc);
             Ok(FileReply::Done)
@@ -207,7 +224,7 @@ fn restore(doc: &mut CatalogDocument, path: &Path) -> Result<FileReply, String> 
     crate::paths::writable(&doc.catalog.directory().join("backups")).map_err(err)?;
     grainy_library::library::restore_backup(&doc.catalog, path).map_err(err)?;
     doc.clear_active_photo();
-    doc.cancel_all_deferred();
+    doc.cancel_all_deferred_external();
     super::origin::clear_dng_cache();
     doc.stale_linear_raw.clear();
     doc.query.collection = None;
@@ -259,7 +276,7 @@ fn apply_relinks(doc: &mut CatalogDocument, plans: &[Plan]) -> Result<FileReply,
     super::origin::forget_dng_paths(&forget_paths);
     for id in affected {
         doc.stale_linear_raw.remove(&id);
-        doc.cancel_deferred(id);
+        doc.cancel_deferred_external(id);
         doc.bump(id);
     }
     doc.request_refresh(false);
@@ -364,7 +381,7 @@ fn strip_linear_raw_in_tx(catalog: &grainy_catalog::Catalog, ids: &[i64]) -> gra
 fn strip_linear_raw_after_move(doc: &mut CatalogDocument, ids: &[i64], forget_paths: &[PathBuf]) {
     super::origin::forget_dng_paths(forget_paths);
     for &id in ids {
-        doc.cancel_deferred(id as u64);
+        doc.cancel_deferred_external(id as u64);
     }
     if ids.is_empty() {
         return;

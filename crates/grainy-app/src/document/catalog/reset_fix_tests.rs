@@ -2155,3 +2155,596 @@ fn p5_waiting_open_reset_and_slider_double_click_respect_request_time_auto_sync_
         }
     }
 }
+
+/// Point 6.1: Non-settings / non-file changes (rating, flag, colour label, keywords, stack, list
+/// refresh, thumbnail rebuild, relinking another photo) must NOT cancel a waiting reset.
+#[test]
+fn p6_non_settings_changes_and_bump_do_not_cancel_waiting_resets() {
+    use crate::document::catalog::files::FileOp;
+    use crate::document::catalog::stacks::StackOp;
+    use crate::document::LabelField;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dng1 = temp.path().join("waiting.dng");
+    let dng2 = temp.path().join("other.dng");
+    let dng2_new = temp.path().join("other_relinked.dng");
+    std::fs::copy(fixture("linear.dng"), &dng1).unwrap();
+    std::fs::copy(fixture("linear.dng"), &dng2).unwrap();
+    std::fs::copy(fixture("linear.dng"), &dng2_new).unwrap();
+
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -2.0);
+    let legacy_info = json!({"format": "DNG", "raw_default_applied": ["RAW 기본 현상"]});
+    let id1 = catalog.add(dng1.to_str().unwrap(), Some(&edited), Some(&legacy_info), false).unwrap() as u64;
+    let id2 = catalog.add(dng2.to_str().unwrap(), Some(&edited), Some(&legacy_info), false).unwrap() as u64;
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let pool = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_| {
+            let (m, cv) = &*gate;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            origin::DngKind::Known(true)
+        })
+    });
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.set_probe_pool(pool);
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.doc.select(0);
+    cx.flush();
+
+    // Start waiting reset on id1.
+    assert_eq!(cx.doc.reset_photo(id1, "보정 초기화").unwrap(), ResetOutcome::Waiting);
+    assert!(cx.doc.pending_origin());
+
+    // Perform EVERY non-settings / non-file operation while id1 is waiting!
+    cx.doc.set_label_field(LabelField::Rating, json!(5)).unwrap();
+    cx.doc.set_label_field(LabelField::Flag, json!(1)).unwrap();
+    cx.doc.set_label_field(LabelField::Label, json!("red")).unwrap();
+    crate::commands::metadata::set_keywords(cx.doc.metadata_catalog().unwrap(), id1 as i64, "nature, landscape")
+        .unwrap();
+    cx.doc.select_all();
+    cx.doc.stack_op(StackOp::Stack { ids: vec![id1, id2] }).unwrap();
+    cx.doc.refresh().unwrap();
+    cx.doc.file_op(FileOp::Invalidate { ids: vec![id1] }).unwrap();
+    cx.doc.file_op(FileOp::Relink { id: id2, path: dng2_new.to_string_lossy().into_owned() }).unwrap();
+    cx.doc.refresh().unwrap();
+
+    // Release probe gate -> id1's waiting reset must NOT have been cancelled!
+    {
+        let (m, cv) = &*gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while cx.doc.pending_origin() && Instant::now() < wait_end {
+        if cx.doc.origin_ready_to_poll() {
+            cx.flush();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.flush();
+    assert_eq!(
+        cx.doc.stored_settings_of(id1).unwrap().f64("exposure"),
+        0.75,
+        "non-settings/non-file changes or relinking another photo must NOT cancel id1's waiting reset"
+    );
+}
+
+/// Point 6.2: User edit/undo/redo/re-reset cancels silently (no message), whereas external/non-edit
+/// cancellations (relink, new metadata, external file modification, metadata refresh) show a brief
+/// KO/EN status message and stop repainting cleanly.
+#[test]
+fn p6_user_edits_cancel_silently_while_external_changes_report_brief_message() {
+    use crate::document::catalog::files::FileOp;
+    use grainy_i18n::Language;
+
+    let _lang = lang_lock();
+    let prev_lang = grainy_i18n::language();
+    grainy_i18n::set_language(Language::Korean);
+
+    let make_waiting = |temp: &tempfile::TempDir, name: &str| {
+        let dng = temp.path().join(format!("{name}.dng"));
+        std::fs::copy(fixture("linear.dng"), &dng).unwrap();
+        let catalog = Catalog::new(temp.path().join(format!("lib_{name}"))).unwrap();
+        let mut edited = grainy_core::defaults();
+        edited.set("exposure", -2.0);
+        let fp = grainy_catalog::preview::signature(&dng).unwrap();
+        let info = json!({"format": "DNG", "raw_default_applied": ["RAW 기본 현상"], "file_fingerprint": fp});
+        let id = catalog.add(dng.to_str().unwrap(), Some(&edited), Some(&info), false).unwrap() as u64;
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let pool = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+            let gate = Arc::clone(&gate);
+            Arc::new(move |_| {
+                let (m, cv) = &*gate;
+                let mut open = m.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+                origin::DngKind::Known(true)
+            })
+        });
+        let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+        doc.set_probe_pool(pool);
+        doc.refresh_now().unwrap();
+        let mut cx = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+        cx.doc.select(0);
+        cx.flush();
+        (dng, id, cx, gate)
+    };
+
+    // A) User edit, undo, redo cancel SILENTLY (no cancellation notice).
+    let temp = tempfile::tempdir().unwrap();
+    {
+        let (_dng, id, mut cx, gate) = make_waiting(&temp, "user_edit");
+        assert!(cx.run("develop.reset"));
+        cx.status.clear();
+        cx.doc.edit_mut().set("contrast", 18);
+        cx.doc.edit_mut().commit("보정 변경");
+        cx.flush();
+        {
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        cx.flush();
+        assert_eq!(cx.doc.stored_settings_of(id).unwrap().f64("exposure"), -2.0);
+        assert!(cx.status().is_empty(), "user edit must cancel silently, got status={:?}", cx.status());
+    }
+    {
+        let (_dng, id, mut cx, gate) = make_waiting(&temp, "user_undo");
+        cx.doc.edit_mut().set("contrast", 12);
+        cx.doc.edit_mut().commit("보정 변경");
+        cx.flush();
+        assert!(cx.run("develop.reset"));
+        cx.status.clear();
+        assert!(cx.doc.edit_mut().undo());
+        cx.flush();
+        {
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        cx.flush();
+        assert_eq!(cx.doc.stored_settings_of(id).unwrap().f64("exposure"), -2.0);
+        assert!(cx.status().is_empty(), "user undo must cancel silently, got status={:?}", cx.status());
+    }
+
+    // B) External cancellations (Relink & new metadata) MUST report a brief KO/EN message!
+    for (lang, expected_msg) in [
+        (Language::Korean, "파일이나 메타데이터가 변경되어 대기 중인 초기화를 취소했습니다."),
+        (Language::English, "Cancelled the waiting reset because the file or metadata changed."),
+    ] {
+        grainy_i18n::set_language(lang);
+        let tag = if lang == Language::Korean { "ko" } else { "en" };
+
+        // 1) Relink cancels with brief message.
+        let (_dng, id, mut cx, gate) = make_waiting(&temp, &format!("relink_{tag}"));
+        let alt = temp.path().join(format!("alt_{tag}.dng"));
+        std::fs::copy(fixture("bayer0.dng"), &alt).unwrap();
+        assert!(cx.run("develop.reset"));
+        cx.status.clear();
+        cx.doc.file_op(FileOp::Relink { id, path: alt.to_string_lossy().into_owned() }).unwrap();
+        cx.flush();
+        assert_eq!(cx.status(), expected_msg, "Relink must show brief cancel message ({tag})");
+        {
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        // 2) New metadata for changed file (`store_metadata` with `!same_file`) cancels with brief message.
+        let (dng2, id2, mut cx2, gate2) = make_waiting(&temp, &format!("meta_{tag}"));
+        assert!(cx2.run("develop.reset"));
+        cx2.status.clear();
+        let new_meta = json!({
+            "format": "DNG",
+            "file_fingerprint": {"path": dng2.to_string_lossy(), "size": 999999u64, "mtime_ns": 123456789u64}
+        });
+        cx2.doc.store_metadata(id2, &new_meta).unwrap();
+        cx2.flush();
+        assert_eq!(cx2.status(), expected_msg, "store_metadata (!same_file) must show brief cancel message ({tag})");
+        {
+            let (m, cv) = &*gate2;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        // 3) External editor modification (`FileOp::FileModified`) cancels with brief message.
+        let (_dng3, id3, mut cx3, gate3) = make_waiting(&temp, &format!("extmod_{tag}"));
+        assert!(cx3.run("develop.reset"));
+        cx3.status.clear();
+        cx3.doc.file_op(FileOp::FileModified { id: id3 }).unwrap();
+        cx3.flush();
+        assert_eq!(cx3.status(), expected_msg, "FileOp::FileModified must show brief cancel message ({tag})");
+        {
+            let (m, cv) = &*gate3;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        // 4) Metadata refresh (`cancel_deferred_for_metadata`) cancels with brief message.
+        let (_dng4, id4, mut cx4, gate4) = make_waiting(&temp, &format!("metaref_{tag}"));
+        assert!(cx4.run("develop.reset"));
+        cx4.status.clear();
+        cx4.doc.cancel_deferred_for_metadata(&[id4]);
+        cx4.flush();
+        assert_eq!(cx4.status(), expected_msg, "metadata refresh must show brief cancel message ({tag})");
+        {
+            let (m, cv) = &*gate4;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+    grainy_i18n::set_language(prev_lang);
+}
+
+/// Point 6.3: A real preview decode of an offline preview / smart preview packet (`previews/<id>.npz`)
+/// for a linear DNG whose original is missing must NEVER set `Frame.linear_raw` or resolve `pending_exposure`.
+#[test]
+fn p6_offline_preview_decode_never_counts_as_reading_original() {
+    let _lang = lang_lock();
+    grainy_i18n::set_language(grainy_i18n::Language::Korean);
+
+    let temp = tempfile::tempdir().unwrap();
+    let dng = temp.path().join("linear_offline.dng");
+    std::fs::copy(fixture("linear.dng"), &dng).unwrap();
+    let lib_dir = temp.path().join("library");
+    let catalog = Catalog::new(&lib_dir).unwrap();
+    let report =
+        import::import_files(&catalog, std::slice::from_ref(&dng), &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap();
+    let id = report.added[0] as u64;
+
+    // Generate a REAL offline smart preview packet while original is present.
+    let previews_dir = lib_dir.join("previews");
+    std::fs::create_dir_all(&previews_dir).unwrap();
+    let row = catalog.photo(id as i64).unwrap().unwrap();
+    crate::commands::files::write_packet(&previews_dir, &row).unwrap();
+
+    // Strip `linear_raw` (simulating a 0.7.0 row), edit exposure, clear cache, and remove the original!
+    let mut info = row["info"].as_object().unwrap().clone();
+    info.shift_remove("linear_raw");
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -2.0);
+    catalog.edit(id as i64, &edited, "테스트").unwrap();
+    catalog
+        .connection()
+        .execute(
+            "UPDATE photos SET metadata=?1 WHERE id=?2",
+            grainy_catalog::rusqlite::params![
+                grainy_catalog::json::dumps(&Value::Object(info), true, false, false),
+                id as i64
+            ],
+        )
+        .unwrap();
+    origin::forget_dng_path(&dng);
+    std::fs::remove_file(&dng).unwrap();
+
+    // Open with the REAL background render Worker so it decodes the `.npz` offline preview!
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&egui::Context::default(), Box::new(crate::worker::Worker::new()), Box::new(doc));
+    cx.doc.select(0);
+    cx.refresh_picture();
+
+    let wait_end = Instant::now() + Duration::from_secs(10);
+    while cx.frame().is_none() && Instant::now() < wait_end {
+        cx.poll_picture(false);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let frame = cx.frame().expect("real Worker must decode offline preview packet").clone();
+    assert_eq!(frame.linear_raw, None, "offline preview decode must NEVER populate Frame.linear_raw");
+    assert!(
+        cx.doc.edit().pending_exposure.as_ref().and_then(|p| p.exposure()).is_none(),
+        "offline preview decode must NEVER resolve pending_exposure"
+    );
+
+    // Requesting a reset must probe the missing original and fail cleanly (NOT reset to 0.75!).
+    assert!(cx.run("develop.reset"));
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while cx.doc.pending_origin() && Instant::now() < wait_end {
+        if cx.doc.origin_ready_to_poll() {
+            cx.flush();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.flush();
+    assert_eq!(cx.settings().f64("exposure"), -2.0, "offline preview must not cause reset without original");
+    assert_eq!(
+        cx.status(),
+        crate::text::tr(origin::unavailable_message(origin::DngKind::Missing))
+    );
+}
+
+/// Point 6.4: Verify render request counts across `photo_changed()` callers (switch photo, listing
+/// refresh on same photo, relink with stale frame in flight, ApplyRelinks on open & non-open folder,
+/// Restore): never skips a render, never accepts a stale frame, and never double-renders.
+#[test]
+fn p6_photo_changed_render_counts_and_no_stale_frame_or_skipped_render() {
+    use grainy_library::folder_locations::Plan;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir_a = temp.path().join("a");
+    let dir_b = temp.path().join("b");
+    let dir_c = temp.path().join("c");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&dir_c).unwrap();
+    let p1 = dir_a.join("p1.dng");
+    let p1_new = dir_b.join("p1_new.dng");
+    let p2 = dir_c.join("p2.jpg");
+    let p2_new = dir_b.join("p2_moved.jpg");
+    std::fs::copy(fixture("linear.dng"), &p1).unwrap();
+    std::fs::copy(fixture("bayer0.dng"), &p1_new).unwrap();
+    image::RgbImage::from_pixel(16, 16, image::Rgb([50, 100, 150])).save(&p2).unwrap();
+    image::RgbImage::from_pixel(16, 16, image::Rgb([50, 100, 150])).save(&p2_new).unwrap();
+
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let (w, h) = TestCard::SIZE;
+    let info1 = json!({"format": "DNG", "width": w, "height": h, "raw_default_applied": ["RAW 기본 현상"]});
+    let info2 = json!({"format": "JPEG", "width": w, "height": h});
+    let id1 = catalog.add(p1.to_str().unwrap(), None, Some(&info1), false).unwrap() as u64;
+    let id2 = catalog.add(p2.to_str().unwrap(), None, Some(&info2), false).unwrap() as u64;
+
+    let paused = Arc::new(AtomicBool::new(false));
+    let (renderer, render_count) = ControlledRenderer::new(Arc::clone(&paused));
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = GrainyApp::with_document(&ctx, Box::new(renderer), Box::new(doc));
+    app.cx.state::<crate::folder_watch::WatchState>().automatic_off = true;
+    app.cx.state::<crate::folders::FolderPanel>().automatic_off = true;
+
+    // 1) Initial open of photo 1 (a legacy DNG whose `after_load` calls `store_metadata` -> `set_origin`)
+    //    must submit ONLY 1 render (set_origin must NOT bump edit.version() or cause a duplicate render!).
+    let _ = settle_app(&ctx, &mut app, 10);
+    let r_open = render_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r_open, 1, "initial open of DNG must submit exactly 1 render (never double-render on set_origin)");
+    assert!(app.cx.frame().is_some());
+
+    // 2) Listing refresh where open photo stays id1 -> 0 extra render requests.
+    app.cx.doc.request_refresh(false);
+    let _ = settle_app(&ctx, &mut app, 10);
+    assert_eq!(render_count.load(std::sync::atomic::Ordering::SeqCst), r_open, "same-photo listing refresh = 0 renders");
+
+    // 3) Switch photo 1 -> photo 2 -> exactly 1 render request (identical to 97f5c1cd!).
+    app.cx.select_photo(1);
+    let _ = settle_app(&ctx, &mut app, 10);
+    let r_switch = render_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r_switch - r_open, 1, "select_photo switch = 1 render (matches 97f5c1cd)");
+    assert_eq!(app.cx.frame().unwrap().photo, id2);
+
+    // 4) ApplyRelinks on NON-open folder (dir_a -> dir_b, while id2 in dir_c is open) -> 0 extra renders!
+    let plan_other = Plan {
+        source: dir_a.to_string_lossy().into_owned(),
+        destination: dir_b.to_string_lossy().into_owned(),
+        updates: vec![(p1_new.to_string_lossy().into_owned(), id1 as i64)],
+        found: 1,
+        missing: 0,
+    };
+    crate::folders::apply_many(&mut app.cx, vec![plan_other]).unwrap();
+    let _ = settle_app(&ctx, &mut app, 10);
+    assert_eq!(
+        render_count.load(std::sync::atomic::Ordering::SeqCst),
+        r_switch,
+        "ApplyRelinks on non-open photo must cause 0 extra renders"
+    );
+
+    // 5) Relink OPEN photo (id2 -> p2_new) while an edit render for the OLD path is still in flight:
+    //    late frame from old path must be rejected, and reopened photo renders cleanly ONCE (never blank/skipped).
+    paused.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.cx.doc.edit_mut().set("contrast", 10);
+    let _ = step_app(&ctx, &mut app); // submits in-flight render for old p2
+    let r_before_relink = render_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r_before_relink, r_switch + 1);
+    let stale_id = app.cx.frame().unwrap().id + 1;
+    app.cx.doc.edit_mut().commit("보정 변경");
+    crate::commands::files::relink_to(&mut app.cx, &p2_new);
+    // Unpause now so the stale pre-relink reply arrives alongside the reopen!
+    paused.store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = settle_app(&ctx, &mut app, 15);
+    let r_relink = render_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        r_relink - r_before_relink,
+        1,
+        "Relink of open photo must submit exactly 1 fresh render (never skip/blank, never double-submit)"
+    );
+    assert!(app.cx.frame().is_some(), "open photo must have a valid frame after Relink (never blank)");
+    assert_eq!(app.cx.frame().unwrap().photo, id2);
+    assert!(app.cx.frame().unwrap().id > stale_id, "stale pre-relink frame must have been rejected");
+
+    // 6) ApplyRelinks on OPEN photo (dir_b -> dir_c for id2) -> exactly 1 fresh render with valid frame!
+    let plan_open = Plan {
+        source: dir_b.to_string_lossy().into_owned(),
+        destination: dir_c.to_string_lossy().into_owned(),
+        updates: vec![(p2.to_string_lossy().into_owned(), id2 as i64)],
+        found: 1,
+        missing: 0,
+    };
+    crate::folders::apply_many(&mut app.cx, vec![plan_open]).unwrap();
+    let _ = settle_app(&ctx, &mut app, 15);
+    let r_apply_open = render_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r_apply_open - r_relink, 1, "ApplyRelinks of open photo = 1 fresh render");
+    assert!(app.cx.frame().is_some());
+
+    // 7) Backup + Restore -> exactly 1 fresh render once photo reopens!
+    let backup = temp.path().join("backup.sqlite");
+    app.cx.doc.file_op(crate::document::catalog::files::FileOp::Backup { path: backup.clone() }).unwrap();
+    crate::commands::files::restore_from(&mut app.cx, &backup);
+    let _ = settle_app(&ctx, &mut app, 15);
+    let r_restore = render_count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(r_restore - r_apply_open, 1, "Restore = 1 fresh render");
+    assert!(app.cx.frame().is_some());
+
+    // 8) Direct AppContext::refresh_picture() check (isolated from view_need): exactly 1 render per photo change,
+    //    0 when open photo stays the same!
+    drop(app);
+    let paused2 = Arc::new(AtomicBool::new(false));
+    let (renderer2, count2) = ControlledRenderer::new(paused2);
+    let mut doc2 = CatalogDocument::with_catalog(Catalog::new(temp.path().join("library")).unwrap()).unwrap();
+    doc2.refresh_now().unwrap();
+    let mut cx2 = AppContext::new(&egui::Context::default(), Box::new(renderer2), Box::new(doc2));
+    cx2.refresh_picture();
+    cx2.refresh_picture();
+    assert_eq!(count2.load(std::sync::atomic::Ordering::SeqCst), 1, "initial open = 1 render");
+    cx2.doc.refresh().unwrap();
+    cx2.refresh_picture();
+    assert_eq!(count2.load(std::sync::atomic::Ordering::SeqCst), 1, "same-photo refresh = 0 renders");
+    cx2.select_photo(1);
+    cx2.refresh_picture();
+    cx2.refresh_picture();
+    assert_eq!(count2.load(std::sync::atomic::Ordering::SeqCst), 2, "switch photo = 1 render");
+    cx2.select_photo(0);
+    cx2.refresh_picture();
+    cx2.refresh_picture();
+    assert_eq!(count2.load(std::sync::atomic::Ordering::SeqCst), 3, "switch back = 1 render");
+}
+
+/// Point 6.5: Virtual copies sharing the same DNG file share one background read when both wait,
+/// cancelling one keeps the other resetting, and a preview decode of one resolves the other.
+#[test]
+fn p6_virtual_copy_sharing_same_file_shares_probe_and_handles_cancel_and_decode() {
+    let temp = tempfile::tempdir().unwrap();
+    let shared = temp.path().join("shared_vc.dng");
+    std::fs::copy(fixture("linear.dng"), &shared).unwrap();
+
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -2.0);
+    let legacy_info = json!({"format": "DNG", "raw_default_applied": ["RAW 기본 현상"]});
+    let id1 = catalog.add(shared.to_str().unwrap(), Some(&edited), Some(&legacy_info), false).unwrap() as u64;
+    let id2 = catalog.virtual_copy(id1 as i64).unwrap() as u64;
+
+    // A) Both wait -> only ONE probe read; releasing resets BOTH virtual copies!
+    let gate_a = Arc::new((Mutex::new(false), Condvar::new()));
+    let reads_a = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool_a = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate = Arc::clone(&gate_a);
+        let reads = Arc::clone(&reads_a);
+        Arc::new(move |_| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let (m, cv) = &*gate;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            origin::DngKind::Known(true)
+        })
+    });
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.set_probe_pool(pool_a);
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.doc.select(0);
+    cx.flush();
+
+    assert_eq!(cx.doc.reset_photo(id1, "보정 초기화").unwrap(), ResetOutcome::Waiting);
+    assert_eq!(cx.doc.reset_photo(id2, "보정 초기화").unwrap(), ResetOutcome::Waiting);
+    {
+        let (m, cv) = &*gate_a;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while cx.doc.pending_origin() && Instant::now() < wait_end {
+        if cx.doc.origin_ready_to_poll() {
+            cx.flush();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx.flush();
+    assert_eq!(reads_a.load(std::sync::atomic::Ordering::SeqCst), 1, "virtual copies must share ONE probe read");
+    assert_eq!(cx.doc.stored_settings_of(id1).unwrap().f64("exposure"), 0.75);
+    assert_eq!(cx.doc.stored_settings_of(id2).unwrap().f64("exposure"), 0.75);
+
+    // B) Both wait -> cancel id1 via user edit -> id2 STILL resets to 0.75!
+    cx.doc.edit_photos_changed(&[id1, id2], &[edited.clone(), edited.clone()], "re-dirty").unwrap();
+    let gate_b = Arc::new((Mutex::new(false), Condvar::new()));
+    let pool_b = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate = Arc::clone(&gate_b);
+        Arc::new(move |_| {
+            let (m, cv) = &*gate;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            origin::DngKind::Known(true)
+        })
+    });
+    // Build a fresh doc over the same catalog to swap probe pool cleanly.
+    let lib_dir = temp.path().join("library");
+    drop(cx);
+    let mut doc_b = CatalogDocument::with_catalog(Catalog::new(&lib_dir).unwrap()).unwrap();
+    doc_b.set_probe_pool(pool_b);
+    doc_b.refresh_now().unwrap();
+    let mut cx_b = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc_b));
+    cx_b.doc.select(0);
+    cx_b.flush();
+
+    assert_eq!(cx_b.doc.reset_photo(id1, "보정 초기화").unwrap(), ResetOutcome::Waiting);
+    assert_eq!(cx_b.doc.reset_photo(id2, "보정 초기화").unwrap(), ResetOutcome::Waiting);
+    cx_b.doc.edit_mut().set("contrast", 25);
+    cx_b.doc.edit_mut().commit("보정 변경");
+    cx_b.flush();
+    {
+        let (m, cv) = &*gate_b;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while cx_b.doc.pending_origin() && Instant::now() < wait_end {
+        if cx_b.doc.origin_ready_to_poll() {
+            cx_b.flush();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    cx_b.flush();
+    assert_eq!(cx_b.doc.stored_settings_of(id1).unwrap().f64("exposure"), -2.0, "cancelled id1 stays unchanged");
+    assert_eq!(cx_b.doc.stored_settings_of(id2).unwrap().f64("exposure"), 0.75, "peer virtual copy id2 still resets");
+
+    // C) Preview decode of id1 (`set_linear_raw_for_path(id1, &shared, true)`) must also resolve
+    //    waiting virtual copy id2 even while id2's probe is blocked!
+    cx_b.doc.edit_photos_changed(&[id2], &[edited], "re-dirty2").unwrap();
+    drop(cx_b);
+    let gate_c = Arc::new((Mutex::new(false), Condvar::new()));
+    let pool_c = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate = Arc::clone(&gate_c);
+        Arc::new(move |_| {
+            let (m, cv) = &*gate;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            origin::DngKind::Known(true)
+        })
+    });
+    let mut doc_c = CatalogDocument::with_catalog(Catalog::new(&lib_dir).unwrap()).unwrap();
+    doc_c.set_probe_pool(pool_c);
+    doc_c.refresh_now().unwrap();
+    let mut cx_c = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc_c));
+    cx_c.doc.select(0); // id1 open
+    cx_c.flush();
+    // Only id2 waits for reset; id1 receives a preview decode of the same original file.
+    assert_eq!(cx_c.doc.reset_photo(id2, "보정 초기화").unwrap(), ResetOutcome::Waiting);
+    cx_c.doc.set_linear_raw_for_path(id1, &shared, true);
+    cx_c.flush();
+    assert!(
+        !cx_c.doc.pending_origin(),
+        "preview decode of id1 must resolve waiting virtual copy id2 sharing the same file"
+    );
+    assert_eq!(cx_c.doc.stored_settings_of(id2).unwrap().f64("exposure"), 0.75);
+    {
+        let (m, cv) = &*gate_c;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+}

@@ -120,6 +120,7 @@ pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::
         || report.not_started > 0
         || report.missing > 0
         || report.unreadable > 0
+        || report.cancelled_external > 0
         || !report.errors.is_empty();
     if !has_failures {
         if report.changed.is_empty() && report.finished == 0 {
@@ -134,6 +135,7 @@ pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::
             && report.not_started == 0
             && report.missing == 0
             && report.unreadable == 0
+            && report.cancelled_external == 0
             && report.errors.is_empty()
         {
             cx.status = if report.timed_out == 1 {
@@ -149,6 +151,7 @@ pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::
             && report.timed_out == 0
             && report.missing == 0
             && report.unreadable == 0
+            && report.cancelled_external == 0
             && report.errors.is_empty()
         {
             cx.status = if report.not_started == 1 {
@@ -164,6 +167,7 @@ pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::
             && report.timed_out == 0
             && report.not_started == 0
             && report.unreadable == 0
+            && report.cancelled_external == 0
             && report.errors.is_empty()
         {
             cx.status = tr(crate::document::catalog::origin::unavailable_message(
@@ -176,6 +180,7 @@ pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::
             && report.timed_out == 0
             && report.not_started == 0
             && report.missing == 0
+            && report.cancelled_external == 0
             && report.errors.is_empty()
         {
             cx.status = tr(crate::document::catalog::origin::unavailable_message(
@@ -184,11 +189,28 @@ pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::
             keep_batch_notice(cx);
             return;
         }
+        if report.cancelled_external > 0
+            && report.timed_out == 0
+            && report.not_started == 0
+            && report.missing == 0
+            && report.unreadable == 0
+            && report.errors.is_empty()
+        {
+            cx.status = if report.cancelled_external == 1 {
+                tr("파일이나 메타데이터가 변경되어 대기 중인 초기화를 취소했습니다.")
+            } else {
+                let count = crate::dialogs::dust::thousands(report.cancelled_external);
+                tr_with("파일이나 메타데이터가 변경되어 대기 중인 초기화 {0}건을 취소했습니다.", &[&count])
+            };
+            keep_batch_notice(cx);
+            return;
+        }
         if report.errors.len() == 1
             && report.timed_out == 0
             && report.not_started == 0
             && report.missing == 0
             && report.unreadable == 0
+            && report.cancelled_external == 0
         {
             cx.status = tr_with("처리하지 못했습니다: {0}", &[&tr(&report.errors[0])]);
             keep_batch_notice(cx);
@@ -212,6 +234,10 @@ pub(crate) fn finish_reset_report(cx: &mut AppContext, report: crate::document::
     if report.unreadable > 0 {
         let n = crate::dialogs::dust::thousands(report.unreadable);
         parts.push(tr_with("읽기 실패 {0}장", &[&n]));
+    }
+    if report.cancelled_external > 0 {
+        let n = crate::dialogs::dust::thousands(report.cancelled_external);
+        parts.push(tr_with("취소됨 {0}장", &[&n]));
     }
     let mut status = cx.status().to_owned();
     for part in parts {

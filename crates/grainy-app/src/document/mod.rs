@@ -244,6 +244,7 @@ pub struct ResetBatchReport {
     pub not_started: usize,
     pub missing: usize,
     pub unreadable: usize,
+    pub cancelled_external: usize,
     pub errors: Vec<String>,
 }
 
@@ -433,6 +434,9 @@ pub trait Document {
 
     /// Reloads the open photo's calculated RAW origin after bulk metadata updates.
     fn reload_open_origin(&mut self) {}
+
+    /// Cancels any waiting resets on `ids` after an external metadata refresh, reporting briefly.
+    fn cancel_deferred_for_metadata(&mut self, _ids: &[u64]) {}
 
     /// Takes the last plain status notice from a background RAW-default check (for example, a missing DNG).
     fn take_notice(&mut self) -> Option<String> {

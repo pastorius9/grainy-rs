@@ -835,6 +835,15 @@ pub const ENGLISH: &[(&str, &str)] = &[
     ("워터마크 설정이 올바르지 않습니다.", "Invalid watermark settings."),
     ("선택한 워터마크 PNG 파일을 찾을 수 없습니다.", "The selected watermark PNG file could not be found."),
     ("워터마크 이미지는 올바른 PNG 파일이어야 합니다.", "The watermark image must be a valid PNG file."),
+    (
+        "파일이나 메타데이터가 변경되어 대기 중인 초기화를 취소했습니다.",
+        "Cancelled the waiting reset because the file or metadata changed.",
+    ),
+    (
+        "파일이나 메타데이터가 변경되어 대기 중인 초기화 {0}건을 취소했습니다.",
+        "Cancelled {0} waiting resets because the file or metadata changed.",
+    ),
+    ("취소됨 {0}장", "{0} cancelled"),
 ];
 
 /// Localize the encoder's size-limit error while preserving the per-photo failure prefix.

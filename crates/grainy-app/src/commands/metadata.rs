@@ -491,6 +491,8 @@ fn refresh(cx: &mut AppContext, _: &Invocation) {
             let Some(catalog) = cx.doc.metadata_catalog() else { return };
             match store_rows_for_paths(catalog, &rows) {
                 Ok(count) => {
+                    let refreshed_ids: Vec<u64> = rows.iter().map(|(id, _, _)| *id as u64).collect();
+                    cx.doc.cancel_deferred_for_metadata(&refreshed_ids);
                     cx.doc.reload_open_origin();
                     changed(cx);
                     cx.status = tr_with(

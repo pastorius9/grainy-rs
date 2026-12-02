@@ -456,14 +456,14 @@ impl EditState {
 
     pub(crate) fn set_origin(&mut self, settings: Settings) {
         self.origin = Some(Arc::new(settings));
-        self.invalidate();
+        self.changed.take();
     }
 
     pub(crate) fn clear_origin(&mut self) {
         if self.origin.is_some() || self.pending_exposure.is_some() {
             self.origin = None;
             self.pending_exposure = None;
-            self.invalidate();
+            self.changed.take();
         }
     }
 

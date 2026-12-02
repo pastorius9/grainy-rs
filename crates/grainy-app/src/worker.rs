@@ -645,7 +645,8 @@ fn loaded_source(
         metadata.get(key).and_then(serde_json::Value::as_u64).map_or(fallback as u32, |v| v as u32)
     };
     let original = (size("width", w), size("height", h));
-    let linear_raw = if from_original && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) {
+    let is_offline = metadata.get("offline_preview").is_some_and(grainy_core::settings::truthy);
+    let linear_raw = if from_original && !is_offline && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) {
         let fp = crate::document::catalog::origin::fingerprint_of_map(&metadata);
         crate::document::catalog::origin::cached_dng_linear(path, fp).or_else(|| {
             let kind = grainy_raw::raw_defaults::dng_linear_kind(path);
