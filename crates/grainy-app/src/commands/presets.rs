@@ -664,8 +664,14 @@ fn sync_native_targets(
 
     let open = cx.doc.current_id();
     let keys = cx.state::<super::sync::SyncState>().copy_keys.clone();
-    let original =
-        crate::state::Commit { label: String::new(), previous: applied.base.clone(), settings: applied.target.clone() };
+    let original = crate::state::Commit {
+        label: String::new(),
+        whole_reset: false,
+        slider_reset: None,
+        sync_scope: crate::state::SyncScope::Live,
+        previous: applied.base.clone(),
+        settings: applied.target.clone(),
+    };
     let (mut changes, mut panels) = super::sync::auto_changes(&original, &keys);
     // An included item owns its switch even if the source already had the same list.
     for ((key, panel), include) in PRESET_LOCALS.into_iter().zip(included) {

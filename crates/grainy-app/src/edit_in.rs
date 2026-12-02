@@ -657,7 +657,7 @@ fn reload_saved_edit(cx: &mut AppContext, watch_id: u64, photo_id: u64, path: Pa
                 if let Some(watch) = cx.state::<EditInState>().watches.iter_mut().find(|w| w.id == watch_id) {
                     watch.busy = false;
                 }
-                let _ = cx.doc.file_op(FileOp::Invalidate { ids: vec![photo_id] });
+                let _ = cx.doc.file_op(FileOp::FileModified { id: photo_id });
                 cx.invalidate_photo_display(photo_id);
                 cx.status = tr_with("외부 편집본 변경을 반영했습니다: {0}", &[&file_name]);
             },

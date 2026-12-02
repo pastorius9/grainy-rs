@@ -297,7 +297,9 @@ fn step(doc: &mut CatalogDocument, step: &Value) {
         "virtual_copy" => {
             doc.virtual_copies().unwrap();
         }
-        "reset" => doc.edit_mut().reset(),
+        "reset" => {
+            doc.edit_mut().reset();
+        }
         other => panic!("unknown step {other}"),
     }
     // The window stores what changed every frame.

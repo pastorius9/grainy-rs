@@ -138,6 +138,7 @@ pub struct AppContext {
     pub(crate) waker: Option<Waker>,
     wanted: Option<Wanted>,
     base_wanted: Option<Wanted>,
+    request_path: Option<PathBuf>,
     requests: u64,
     /// Oldest in-flight request from the same fitted GPU drag. A viewport, display or
     /// document change starts a new range even if its edit version happens to match.
@@ -149,6 +150,7 @@ pub struct AppContext {
     /// Set when a newly received preview frame is bound during this UI pass so end-of-frame
     /// persistence waits until after the frame is painted.
     frame_presented: bool,
+    frame_reset_polled: bool,
     pub(crate) frame: Option<Arc<Frame>>,
     pub(crate) texture: Option<egui::TextureHandle>,
     /// Shared `eframe` wgpu render state for zero-copy native texture binding (`None` in headless/CPU tests).
@@ -252,6 +254,8 @@ impl AppContext {
             renderer.set_library(Some(folder));
         }
         renderer.set_waker(waker.clone());
+        let mut doc = doc;
+        doc.set_origin_waker(waker.clone());
         let mut jobs = Jobs::default();
         jobs.set_waker(Some(waker.clone()));
         let (chosen_tx, chosen_rx) = channel();
@@ -263,11 +267,13 @@ impl AppContext {
             waker: Some(waker),
             wanted: None,
             base_wanted: None,
+            request_path: None,
             requests: 0,
             drag_start: 0,
             document_generation: 0,
             answered: 0,
             frame_presented: false,
+            frame_reset_polled: false,
             frame: None,
             texture: None,
             wgpu_render_state: None,
@@ -395,6 +401,10 @@ impl AppContext {
         crate::folder_watch::shutdown(self);
         self.jobs.join_kind(crate::python_import::FILES_JOB);
         self.renderer.set_library(doc.asset_folder());
+        let mut doc = doc;
+        if let Some(waker) = self.waker.clone() {
+            doc.set_origin_waker(waker);
+        }
         self.doc = doc;
         self.document_generation += 1;
         self.requests += 1;
@@ -688,7 +698,11 @@ impl AppContext {
         crate::commands::auto_source::clear(self);
         self.state::<crate::tools::point_color::PointColors>().overlay = Default::default();
         self.state::<crate::masks::MaskState>().overlay = Default::default();
+        self.wanted = None;
         self.base_wanted = None;
+        self.request_path = None;
+        self.requests += 1;
+        self.answered = self.requests;
         self.texture = None;
         self.free_gpu_textures();
         self.clip_texture = None;
@@ -737,12 +751,23 @@ impl AppContext {
     /// Applies what a slider row did: a live value, then a commit (one undo step per drag).
     pub(crate) fn apply_row(&mut self, key: &str, event: RowEvent) {
         if let Some(value) = event.set {
-            self.doc.edit_mut().set(key, value);
+            self.doc.edit_mut().set_control(key, value, event.reset);
             self.before = false;
         }
-        if event.commit {
+        if let Some(spec) = crate::adjustments::spec(key) {
+            self.doc.edit_mut().finish_slider("보정 변경", event, spec, crate::state::SliderPart::Scalar);
+        } else if event.commit {
             self.doc.edit_mut().commit("보정 변경");
         }
+    }
+
+    /// Applies what a slider row with an explicit spec did (including controls outside `ADJUSTMENTS`).
+    pub(crate) fn apply_slider(&mut self, spec: &crate::adjustments::Spec, event: RowEvent) {
+        if let Some(value) = event.set {
+            self.doc.edit_mut().set_control(spec.key, value, event.reset);
+            self.before = false;
+        }
+        self.doc.edit_mut().finish_slider("보정 변경", event, spec, crate::state::SliderPart::Scalar);
     }
 
     /// Sets a value and commits it as one undo step with `label` (buttons, check boxes, choices).
@@ -973,11 +998,24 @@ impl AppContext {
     /// Resets per-frame presentation tracking at the start of a UI pass.
     pub(crate) fn begin_frame(&mut self) {
         self.frame_presented = false;
+        self.frame_reset_polled = false;
     }
 
-    /// Stores the edits recorded this frame.
+    /// Stores the edits recorded this frame (draining all finished deferred resets).
     pub(crate) fn flush(&mut self) {
-        if let Err(message) = self.doc.flush() {
+        self.flush_with_budget(None);
+    }
+
+    fn flush_with_budget(&mut self, budget: Option<std::time::Duration>) {
+        let flush_err = self.doc.flush_budgeted(budget).err();
+        while let Some(report) = self.doc.take_reset_report() {
+            crate::commands::edit::finish_reset_report(self, report);
+        }
+        if let Some(notice) = self.doc.take_notice() {
+            self.status = notice;
+            crate::commands::edit::keep_batch_notice(self);
+        }
+        if let Some(message) = flush_err {
             self.status = tr_with("처리하지 못했습니다: {0}", &[&message]);
         }
         crate::commands::sync::after_flush(self);
@@ -986,14 +1024,69 @@ impl AppContext {
     /// Stores committed edits once no preview render is waiting to reach the screen.
     /// Explicit flushes (`commit_document`, photo switch, export, exit) remain synchronous.
     pub(crate) fn flush_when_ready(&mut self) {
-        if !self.doc.edit().has_journal() {
+        const FRAME_RESET_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+        let preview_busy = self.answered < self.requests || self.frame_presented;
+        let dragging = self.doc.edit().dirty() || self.egui.dragged_id().is_some();
+        if self.doc.edit().has_journal() {
+            if preview_busy {
+                self.egui.request_repaint();
+                self.schedule_reset_deadline(dragging);
+                return;
+            }
+            let budget = if self.frame_reset_polled { std::time::Duration::ZERO } else { FRAME_RESET_BUDGET };
+            self.flush_with_budget(Some(budget));
+            if self.doc.origin_ready_to_poll() {
+                self.frame_reset_polled = true;
+                self.egui.request_repaint();
+            }
+            self.schedule_reset_deadline(dragging);
             return;
         }
-        if self.answered < self.requests || self.frame_presented {
-            self.egui.request_repaint();
+        if self.doc.origin_ready_to_poll() {
+            if preview_busy {
+                if self.frame_presented {
+                    self.egui.request_repaint();
+                }
+                self.schedule_reset_deadline(dragging);
+                return;
+            }
+            if dragging {
+                return;
+            }
+            if self.frame_reset_polled {
+                self.egui.request_repaint();
+                self.schedule_reset_deadline(dragging);
+                return;
+            }
+            let status_before = self.status.clone();
+            let version_before = self.doc.edit().version();
+            let had_pending = self.doc.edit().pending_exposure.is_some();
+            self.flush_with_budget(Some(FRAME_RESET_BUDGET));
+            let more_ready = self.doc.origin_ready_to_poll();
+            if more_ready {
+                self.frame_reset_polled = true;
+            }
+            let resolved_light = had_pending && self.doc.edit().pending_exposure.is_none();
+            if more_ready
+                || self.status != status_before
+                || self.doc.edit().version() != version_before
+                || resolved_light
+            {
+                self.egui.request_repaint();
+            }
+        }
+        self.schedule_reset_deadline(dragging);
+    }
+
+    fn schedule_reset_deadline(&self, dragging: bool) {
+        if dragging {
             return;
         }
-        self.flush();
+        if let Some(wait) = self.doc.next_reset_deadline() {
+            if !wait.is_zero() {
+                self.egui.request_repaint_after(wait);
+            }
+        }
     }
 
     /// Collects the renderer's replies and sends the requests the screen needs now.
@@ -1016,6 +1109,11 @@ impl AppContext {
                         continue;
                     }
                     self.doc.set_original(frame.photo, frame.original);
+                    if let Some(linear) = frame.linear_raw {
+                        if let Some(path) = self.request_path.clone() {
+                            self.doc.set_linear_raw_for_path(frame.photo, &path, linear);
+                        }
+                    }
                     if !preserve_status && !crate::commands::edit::reading_batch_notice(self) {
                         self.status = if self.before {
                             tr("원본 비교 중")
@@ -1203,6 +1301,7 @@ impl AppContext {
             self.settings().clone()
         };
         self.wanted = Some(wanted);
+        self.request_path = Some(path.clone());
         self.requests += 1;
         if !pipeline {
             self.drag_start = self.requests;

@@ -7,10 +7,11 @@
 //! A library opened read-only is read and listed from a private snapshot in the Rust app's data folder: nothing of the original folder is ever written, and edits,
 //! ratings and labels stay in memory.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
 use grainy_catalog::folders::Platform;
@@ -21,12 +22,13 @@ use serde_json::{json, Map, Value};
 
 use super::{
     Collection, Document, FolderInputs, FolderNode, HistoryEntry, Kind, LabelField, Listing, ListingJob, PhotoEntry,
-    Query, ThumbCache,
+    Query, ResetBatchReport, ResetOutcome, ThumbCache,
 };
 use crate::state::{Change, Commit, EditState};
 
 pub mod collections;
 pub mod files;
+pub(crate) mod origin;
 pub mod stacks;
 
 /// `adobe_history.HISTORY_PREFIX`: history rows imported from Lightroom keep their own label.
@@ -217,6 +219,60 @@ struct Overlay {
     label: Option<String>,
 }
 
+enum DeferredTarget {
+    Whole,
+    Partial { keys: Vec<String>, panels: Vec<&'static str> },
+    Slider { slider: crate::state::SliderReset, allowed: Option<BTreeSet<String>> },
+}
+
+/// A requested reset waiting for a legacy DNG header. A later edit, undo, redo, re-reset,
+/// replacement, relink, timeout, or library switch cancels it.
+struct DeferredReset {
+    start: origin::Start,
+    target: DeferredTarget,
+    path: PathBuf,
+    fingerprint: Option<origin::Fingerprint>,
+    expected_settings: Settings,
+    token: Option<String>,
+    open_mutations: Option<u64>,
+    requested_at: Instant,
+    batch_id: u64,
+    label: String,
+    sync: crate::state::SyncScope,
+}
+
+struct ResetBatch {
+    label: String,
+    changed: BTreeSet<u64>,
+    waiting: BTreeSet<u64>,
+    finished: usize,
+    timed_out: usize,
+    not_started: usize,
+    missing: usize,
+    unreadable: usize,
+    cancelled_external: usize,
+    errors: Vec<String>,
+}
+
+enum BatchOutcome {
+    Changed,
+    Unchanged,
+    TimedOut,
+    NotStarted,
+    Missing,
+    Unreadable,
+    Deleted,
+    Cancelled,
+    CancelledExternal,
+    Error(String),
+}
+
+enum TimeoutState {
+    PendingUntil(Instant),
+    ReadTimedOut,
+    NeverStartedStalled,
+}
+
 /// A library folder.
 pub struct CatalogDocument {
     catalog: Catalog,
@@ -240,6 +296,15 @@ pub struct CatalogDocument {
     restore: Option<u64>,
     open: Option<PhotoEntry>,
     edit: EditState,
+    probe_pool: Arc<origin::DngProbePool>,
+    mono_clock: origin::MonoClock,
+    origin_waker: Option<origin::OriginWaker>,
+    deferred_resets: HashMap<u64, DeferredReset>,
+    reset_batches: HashMap<u64, ResetBatch>,
+    next_batch_id: u64,
+    completed_reset_reports: VecDeque<ResetBatchReport>,
+    stale_linear_raw: HashSet<u64>,
+    notice: Option<String>,
     selection: BTreeSet<u64>,
     selection_anchor: Option<u64>,
     copied: Option<Settings>,
@@ -347,6 +412,7 @@ impl CatalogDocument {
                     self.edit.replace(value.clone(), label);
                     self.edit.take_journal();
                     self.edit.take_commits();
+                    self.cancel_deferred(id);
                     self.bump(id);
                 } else {
                     self.edit_photo(id, value, label)?;
@@ -370,6 +436,7 @@ impl CatalogDocument {
         let changed = grainy_service::batch::apply(&self.catalog, &records, &values, &options, None).map_err(err)?;
         let changed: Vec<u64> = changed.into_iter().map(|id| id as u64).collect();
         for &id in &changed {
+            self.cancel_deferred(id);
             self.bump(id);
         }
         // `refresh_command_edits`: the open photo's state and stacks are read again from the catalogue.
@@ -479,6 +546,15 @@ impl CatalogDocument {
             restore: None,
             open: None,
             edit: EditState::default(),
+            probe_pool: origin::DngProbePool::global(),
+            mono_clock: origin::system_clock(),
+            origin_waker: None,
+            deferred_resets: HashMap::new(),
+            reset_batches: HashMap::new(),
+            next_batch_id: 1,
+            completed_reset_reports: VecDeque::new(),
+            stale_linear_raw: HashSet::new(),
+            notice: None,
             selection: BTreeSet::new(),
             selection_anchor: None,
             copied: None,
@@ -644,54 +720,848 @@ impl CatalogDocument {
             state.get(key).and_then(Value::as_array).map(|a| a.iter().map(settings_value).collect()).unwrap_or_default()
         };
         let mut edit = EditState::with_stacks(settings, stack("undo"), stack("redo"));
-        let path = Path::new(row["path"].as_str().unwrap_or_default());
-        if crate::commands::raw::is_raw_path(path) {
-            let saved = self.catalog.preference(&format!("raw_import_origin:{id}"), Value::Null).map_err(err)?;
-            if let Some(delta) = saved.as_object() {
-                let mut base = grainy_core::defaults();
-                base.0.extend(delta.clone());
-                edit.set_origin(base);
-            } else if let Some(notes) = row["info"]["raw_default_applied"].as_array() {
-                // Older catalogues recorded the rule names, but not their values. Reconstruct the
-                // baseline using the matching rules that are still available and the photo's ISO.
-                let mut info = row["info"].clone();
-                info["linear_raw"] = json!(grainy_raw::raw_defaults::linear_raw(path));
-                let rules = self.catalog.preference("raw_defaults_v1", json!([])).map_err(err)?;
-                let matches: Vec<_> = rules
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|r| {
-                        let note = format!("RAW 기본값: {}", r["name"].as_str().unwrap_or_default());
-                        notes.iter().any(|n| n.as_str() == Some(&note))
-                    })
-                    .cloned()
-                    .collect();
-                if let Ok((base, _)) = grainy_raw::raw_defaults::resolve(&info, &matches, Some(path), None) {
-                    edit.set_origin(base);
-                }
-            }
+        if let Some(base) = self.read_origin(&row)? {
+            edit.set_origin(base.settings);
+            edit.pending_exposure = base.pending;
+            edit.poll_exposure();
         }
         Ok(edit)
     }
 
-    fn refresh_history(&mut self) {
-        self.history.clear();
-        let Some(open) = &self.open else { return };
-        match self.catalog.develop_history(open.id as i64) {
-            Ok(rows) => {
-                for row in rows {
-                    let label = row["label"].as_str().unwrap_or("").to_owned();
-                    let shown = if label.starts_with(HISTORY_PREFIX) { label } else { format!("{label} 이전") };
-                    self.history.push(HistoryEntry {
+    fn now(&self) -> Instant {
+        (self.mono_clock)()
+    }
+
+    fn read_origin(&self, row: &Value) -> Result<Option<origin::Start>, String> {
+        self.read_origin_with(row, origin::ProbePriority::High)
+    }
+
+    fn read_origin_with(&self, row: &Value, priority: origin::ProbePriority) -> Result<Option<origin::Start>, String> {
+        let id = row["id"].as_u64().unwrap_or(0);
+        if id != 0 && self.stale_linear_raw.contains(&id) {
+            let mut sanitized = row.clone();
+            if let Some(map) = sanitized.get_mut("info").and_then(Value::as_object_mut) {
+                map.shift_remove("linear_raw");
+            }
+            return origin::read_with(
+                &self.catalog,
+                &sanitized,
+                &self.probe_pool,
+                &self.mono_clock,
+                self.origin_waker.clone(),
+                priority,
+            );
+        }
+        origin::read_with(&self.catalog, row, &self.probe_pool, &self.mono_clock, self.origin_waker.clone(), priority)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_probe_pool(&mut self, pool: Arc<origin::DngProbePool>) {
+        self.probe_pool = pool;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mono_clock(&mut self, clock: origin::MonoClock) {
+        self.mono_clock = clock;
+    }
+
+    fn enqueue_deferred(
+        &mut self,
+        id: u64,
+        start: origin::Start,
+        target: DeferredTarget,
+        label: &str,
+    ) -> Result<(), String> {
+        self.cancel_deferred(id);
+        let current = self.open.as_ref().is_some_and(|p| p.id == id);
+        let row = self.catalog.photo(id as i64).map_err(err)?;
+        let path = row
+            .as_ref()
+            .and_then(|r| r["path"].as_str())
+            .map(PathBuf::from)
+            .or_else(|| start.pending.as_ref().map(|p| p.path().to_path_buf()))
+            .unwrap_or_default();
+        let fingerprint = row.as_ref().and_then(|r| origin::fingerprint_of(&r["info"]));
+        let expected_settings = if current {
+            self.edit.settings().clone()
+        } else if let Some(edit) = self.memory.get(&id) {
+            edit.settings().clone()
+        } else {
+            let row = row.ok_or("photo not found")?;
+            settings_value(&row["settings"])
+        };
+        let token = self.reset_token(id)?;
+        let open_mutations = current.then(|| self.edit.mutations());
+        let requested_at = self.now();
+        let batch_id = self.next_batch_id;
+        self.next_batch_id += 1;
+        self.reset_batches.insert(
+            batch_id,
+            ResetBatch {
+                label: label.to_owned(),
+                changed: BTreeSet::new(),
+                waiting: BTreeSet::from([id]),
+                finished: 0,
+                timed_out: 0,
+                not_started: 0,
+                missing: 0,
+                unreadable: 0,
+                cancelled_external: 0,
+                errors: Vec::new(),
+            },
+        );
+        self.deferred_resets.insert(
+            id,
+            DeferredReset {
+                start,
+                target,
+                path,
+                fingerprint,
+                expected_settings,
+                token,
+                open_mutations,
+                requested_at,
+                batch_id,
+                label: label.to_owned(),
+                sync: crate::state::SyncScope::Deferred(None),
+            },
+        );
+        Ok(())
+    }
+
+    fn prune_deferred_sync(&mut self) {
+        let current = self.current_id();
+        if current == 0 {
+            return;
+        }
+        if let Some(req) = self.deferred_resets.get_mut(&current) {
+            if let crate::state::SyncScope::Deferred(Some(sync)) = &mut req.sync {
+                sync.targets.retain(|id| self.selection.contains(id));
+            }
+        }
+    }
+
+    pub(super) fn cancel_deferred(&mut self, id: u64) {
+        if let Some(request) = self.deferred_resets.remove(&id) {
+            self.finish_batch_entry(request.batch_id, id, BatchOutcome::Cancelled);
+        }
+    }
+
+    pub(super) fn cancel_deferred_external(&mut self, id: u64) {
+        if let Some(request) = self.deferred_resets.remove(&id) {
+            self.finish_batch_entry(request.batch_id, id, BatchOutcome::CancelledExternal);
+        }
+    }
+
+    pub(super) fn cancel_deferred_external_for_path(&mut self, path: &Path) {
+        let key = Platform::native().path_key(&path.to_string_lossy());
+        let ids: Vec<u64> = self
+            .deferred_resets
+            .iter()
+            .filter_map(|(&id, req)| (Platform::native().path_key(&req.path.to_string_lossy()) == key).then_some(id))
+            .collect();
+        for id in ids {
+            self.cancel_deferred_external(id);
+        }
+    }
+
+    fn set_linear_raw_impl(&mut self, id: u64, expected_path: Option<&Path>, linear: bool) {
+        if expected_path.is_some_and(|p| !origin::is_dng_path(p)) {
+            return;
+        }
+        let target_key = expected_path
+            .or_else(|| self.open.as_ref().filter(|o| o.id == id).map(|o| o.path.as_path()))
+            .or_else(|| self.listing.photos.iter().find(|p| p.id == id).map(|p| p.path.as_path()))
+            .map(|p| Platform::native().path_key(&p.to_string_lossy()));
+        let same_path = |path: &Path| {
+            origin::is_dng_path(path)
+                && match &target_key {
+                    Some(key) => Platform::native().path_key(&path.to_string_lossy()) == *key,
+                    None => expected_path.is_none_or(|exp| exp == path),
+                }
+        };
+        if self.open.as_ref().is_some_and(|o| (o.id == id || target_key.is_some()) && same_path(&o.path)) {
+            self.edit.resolve_linear_raw(linear);
+        }
+        for photo in &self.listing.photos {
+            if (photo.id == id || target_key.is_some()) && same_path(&photo.path) {
+                if let Some(edit) = self.memory.get_mut(&photo.id) {
+                    edit.resolve_linear_raw(linear);
+                }
+            }
+        }
+        for (&req_id, request) in &self.deferred_resets {
+            if (req_id == id || target_key.is_some()) && same_path(&request.path) {
+                if let Some(pending) = &request.start.pending {
+                    pending.resolve_known(linear);
+                }
+            }
+        }
+    }
+
+    fn store_metadata_impl(&mut self, id: u64, expected_path: Option<&Path>, metadata: &Value) -> Result<(), String> {
+        let Some(row) = self.catalog.photo(id as i64).map_err(err)? else {
+            return Ok(());
+        };
+        let row_path = PathBuf::from(row["path"].as_str().unwrap_or_default());
+        if expected_path.is_some_and(|p| p != row_path.as_path()) {
+            return Ok(());
+        }
+        let is_dng = origin::is_dng_path(&row_path);
+        let is_raw = crate::commands::raw::is_raw_path(&row_path);
+        let mut merged = match metadata {
+            Value::Object(map) => map.clone(),
+            _ => Map::new(),
+        };
+        if !is_dng {
+            merged.shift_remove("linear_raw");
+        }
+        let existing = row["info"].as_object();
+        let same_file = existing.is_some_and(|old| origin::same_file_metadata(old, &merged));
+        if let Some(old) = existing {
+            if !merged.contains_key("raw_default_applied") {
+                if let Some(value) = old.get("raw_default_applied") {
+                    merged.insert("raw_default_applied".into(), value.clone());
+                }
+            }
+            if same_file && is_dng && !self.stale_linear_raw.contains(&id) && !merged.contains_key("linear_raw") {
+                if let Some(value) = old.get("linear_raw") {
+                    merged.insert("linear_raw".into(), value.clone());
+                }
+            }
+        }
+        if !same_file {
+            origin::forget_dng_path(&row_path);
+            self.cancel_deferred_external_for_path(&row_path);
+            self.cancel_deferred_external(id);
+        }
+        if is_dng {
+            if let Some(linear) = merged.get("linear_raw").and_then(Value::as_bool) {
+                origin::remember_dng_linear(&row_path, origin::fingerprint_of_map(&merged), linear);
+            }
+        }
+        if !self.read_only {
+            let merged_val = Value::Object(merged.clone());
+            let mut fields = Map::new();
+            fields
+                .insert("metadata".into(), Value::String(grainy_catalog::json::dumps(&merged_val, true, false, false)));
+            self.catalog.update(id as i64, &fields).map_err(err)?;
+            self.stale_linear_raw.remove(&id);
+        }
+        if self.open.as_ref().is_some_and(|o| o.id == id && o.path == row_path) {
+            if !self.read_only {
+                if let Ok(Some(updated)) = self.catalog.photo(id as i64) {
+                    match self.read_origin(&updated) {
+                        Ok(Some(base)) => {
+                            let same_origin = self
+                                .edit
+                                .raw_origin()
+                                .is_some_and(|cur| crate::state::settings_eq(cur, &base.settings));
+                            let same_pending = self.edit.pending_exposure.is_some() == base.pending.is_some();
+                            if !same_file || !same_origin || !same_pending {
+                                self.edit.set_origin(base.settings);
+                                self.edit.pending_exposure = base.pending;
+                                self.edit.poll_exposure();
+                            }
+                        }
+                        Ok(None) => self.edit.clear_origin(),
+                        Err(_) => {}
+                    }
+                }
+            } else if !is_raw {
+                self.edit.clear_origin();
+            } else if is_dng {
+                if let Some(linear) = merged.get("linear_raw").and_then(Value::as_bool) {
+                    self.edit.resolve_linear_raw(linear);
+                }
+            }
+        }
+        if let Some(mem) = self.memory.get_mut(&id) {
+            if !is_raw {
+                mem.clear_origin();
+            } else if is_dng {
+                if let Some(linear) = merged.get("linear_raw").and_then(Value::as_bool) {
+                    mem.resolve_linear_raw(linear);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_all_deferred_external(&mut self) {
+        let ids: Vec<u64> = self.deferred_resets.keys().copied().collect();
+        for id in ids {
+            self.cancel_deferred_external(id);
+        }
+        self.reset_batches.clear();
+        self.probe_pool.prune();
+    }
+
+    fn deferred_timeout_state(&self, req: &DeferredReset, now: Instant) -> TimeoutState {
+        let Some(probe) = req.start.pending.as_ref() else {
+            return TimeoutState::PendingUntil(now);
+        };
+        if let Some(finished_at) = probe.finished_at() {
+            if let Some((started_at, last_finish_before)) = probe.started_info() {
+                let start_limit =
+                    last_finish_before.map_or(req.requested_at, |t| t.max(req.requested_at)) + origin::RESET_TIMEOUT;
+                if started_at > start_limit {
+                    return TimeoutState::NeverStartedStalled;
+                }
+                if finished_at > started_at + origin::RESET_TIMEOUT {
+                    return TimeoutState::ReadTimedOut;
+                }
+            } else {
+                let last_finish = self.probe_pool.last_finish();
+                let limit = last_finish.map_or(req.requested_at, |t| t.max(req.requested_at)) + origin::RESET_TIMEOUT;
+                if finished_at > limit {
+                    return TimeoutState::ReadTimedOut;
+                }
+            }
+            return TimeoutState::PendingUntil(finished_at);
+        }
+        if let Some((started_at, last_finish_before)) = probe.started_info() {
+            let start_limit =
+                last_finish_before.map_or(req.requested_at, |t| t.max(req.requested_at)) + origin::RESET_TIMEOUT;
+            if started_at > start_limit {
+                return TimeoutState::NeverStartedStalled;
+            }
+            let limit = started_at + origin::RESET_TIMEOUT;
+            if now >= limit {
+                TimeoutState::ReadTimedOut
+            } else {
+                TimeoutState::PendingUntil(limit)
+            }
+        } else {
+            let last_finish = self.probe_pool.last_finish();
+            let idle_since = last_finish.map_or(req.requested_at, |t| t.max(req.requested_at));
+            let limit = idle_since + origin::RESET_TIMEOUT;
+            if now >= limit {
+                if probe.is_legacy_slot() {
+                    TimeoutState::ReadTimedOut
+                } else {
+                    TimeoutState::NeverStartedStalled
+                }
+            } else {
+                TimeoutState::PendingUntil(limit)
+            }
+        }
+    }
+
+    fn finish_batch_entry(&mut self, batch_id: u64, id: u64, outcome: BatchOutcome) {
+        let Some(batch) = self.reset_batches.get_mut(&batch_id) else { return };
+        batch.waiting.remove(&id);
+        match outcome {
+            BatchOutcome::Changed => {
+                batch.changed.insert(id);
+                batch.finished += 1;
+            }
+            BatchOutcome::Unchanged => {
+                batch.finished += 1;
+            }
+            BatchOutcome::TimedOut => {
+                batch.timed_out += 1;
+            }
+            BatchOutcome::NotStarted => {
+                batch.not_started += 1;
+            }
+            BatchOutcome::Missing => {
+                batch.missing += 1;
+            }
+            BatchOutcome::Unreadable => {
+                batch.unreadable += 1;
+            }
+            BatchOutcome::Deleted | BatchOutcome::Cancelled => {}
+            BatchOutcome::CancelledExternal => {
+                batch.cancelled_external += 1;
+            }
+            BatchOutcome::Error(message) => {
+                batch.errors.push(message);
+            }
+        }
+        if batch.waiting.is_empty() {
+            let Some(batch) = self.reset_batches.remove(&batch_id) else { return };
+            if !batch.changed.is_empty()
+                || batch.finished > 0
+                || batch.timed_out > 0
+                || batch.not_started > 0
+                || batch.missing > 0
+                || batch.unreadable > 0
+                || batch.cancelled_external > 0
+                || !batch.errors.is_empty()
+            {
+                self.completed_reset_reports.push_back(ResetBatchReport {
+                    label: batch.label,
+                    changed: batch.changed.into_iter().collect(),
+                    finished: batch.finished,
+                    timed_out: batch.timed_out,
+                    not_started: batch.not_started,
+                    missing: batch.missing,
+                    unreadable: batch.unreadable,
+                    cancelled_external: batch.cancelled_external,
+                    errors: batch.errors,
+                });
+            }
+        }
+    }
+
+    fn is_deferred_cancelled(&self, id: u64, request: &DeferredReset) -> bool {
+        if self.current_id() == id {
+            if self.edit.dirty() || self.edit.has_journal() {
+                return true;
+            }
+            if request.open_mutations.is_some_and(|m| m != self.edit.mutations()) {
+                return true;
+            }
+            if !crate::state::settings_eq(self.edit.settings(), &request.expected_settings) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn reset_token(&self, id: u64) -> Result<Option<String>, String> {
+        use rusqlite::OptionalExtension;
+        self.catalog
+            .connection()
+            .query_row("SELECT token FROM preview_state WHERE photo_id=?", [id as i64], |r| r.get(0))
+            .optional()
+            .map_err(err)
+    }
+
+    fn compute_deferred_target(own: &Settings, base: Settings, target: &DeferredTarget) -> Option<Settings> {
+        match target {
+            DeferredTarget::Whole => {
+                let next = crate::state::full_reset_settings(base);
+                (!crate::state::settings_eq(own, &next)).then_some(next)
+            }
+            DeferredTarget::Partial { keys, panels } => {
+                let base_full = crate::state::full_reset_settings(base);
+                let next = super::apply_reset_keys(own, &base_full, keys, panels);
+                (!crate::state::settings_eq(own, &next)).then_some(next)
+            }
+            DeferredTarget::Slider { slider, allowed } => {
+                let mut edit = EditState::new(own.clone());
+                edit.set_origin(base);
+                slider.apply_allowed(&mut edit, allowed.as_ref());
+                edit.dirty().then(|| edit.settings().clone())
+            }
+        }
+    }
+
+    fn poll_resets(&mut self, budget: Option<Duration>) {
+        self.edit.poll_exposure();
+        if self.deferred_resets.is_empty() || budget.is_some_and(|limit| limit.is_zero()) {
+            return;
+        }
+        let now = self.now();
+        let mut ready: Vec<u64> = self
+            .deferred_resets
+            .iter()
+            .filter_map(|(&id, req)| {
+                let cancelled = self.is_deferred_cancelled(id, req);
+                let expired = !matches!(self.deferred_timeout_state(req, now), TimeoutState::PendingUntil(_));
+                let done = req.start.pending.as_ref().is_none_or(|p| !p.is_pending());
+                (cancelled || expired || done).then_some(id)
+            })
+            .collect();
+        if ready.is_empty() {
+            return;
+        }
+        ready.sort_unstable();
+
+        const WRITE_CHUNK: usize = 25;
+        let frame_start = Instant::now();
+        let mut processed_any = false;
+        let mut library_error: Option<String> = None;
+        let mut idx = 0;
+
+        enum OpenApply {
+            Changed,
+            Unchanged,
+            Deleted,
+            Cancelled,
+            CancelledExternal,
+        }
+
+        while idx < ready.len() {
+            if library_error.is_none() && processed_any && budget.is_some_and(|limit| frame_start.elapsed() >= limit) {
+                break;
+            }
+            // Group up to WRITE_CHUNK consecutive ready non-open writable Known items into one SQLite transaction,
+            // preserving one complete history row + `undo:{id}` stack per photo.
+            let mut tx_batch: Vec<(u64, DeferredReset, f64)> = Vec::new();
+            while idx < ready.len() && tx_batch.len() < WRITE_CHUNK {
+                if library_error.is_none()
+                    && processed_any
+                    && tx_batch.is_empty()
+                    && budget.is_some_and(|limit| frame_start.elapsed() >= limit)
+                {
+                    break;
+                }
+                let id = ready[idx];
+                idx += 1;
+                processed_any = true;
+                let Some(request) = self.deferred_resets.remove(&id) else { continue };
+                let batch_id = request.batch_id;
+                if self.is_deferred_cancelled(id, &request) {
+                    self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                    continue;
+                }
+                let Some(probe) = request.start.pending.as_ref() else {
+                    self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                    continue;
+                };
+                match self.deferred_timeout_state(&request, now) {
+                    TimeoutState::ReadTimedOut => {
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::TimedOut);
+                        continue;
+                    }
+                    TimeoutState::NeverStartedStalled => {
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::NotStarted);
+                        continue;
+                    }
+                    TimeoutState::PendingUntil(_) => {}
+                }
+                let state = probe.state();
+                if state == origin::DngKind::Pending {
+                    // Shouldn't happen if not expired, keep waiting safely.
+                    self.deferred_resets.insert(id, request);
+                    continue;
+                }
+                let Some(ev) = probe.exposure() else {
+                    let outcome = match state {
+                        origin::DngKind::Missing => BatchOutcome::Missing,
+                        _ => BatchOutcome::Unreadable,
+                    };
+                    self.finish_batch_entry(batch_id, id, outcome);
+                    continue;
+                };
+                if !self.read_only {
+                    if let Some(ref error) = library_error {
+                        // A library-level error already occurred in this call: stop SQLite attempts and
+                        // leave remaining finished photos unchanged.
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::Error(error.clone()));
+                        continue;
+                    }
+                    if self.current_id() != id {
+                        tx_batch.push((id, request, ev));
+                        continue;
+                    }
+                    // Writable open photo: compute on a clone and commit atomically inside `immediate`
+                    // so a library write-lock error leaves `self.edit` unchanged and avoids retrying.
+                    let observed_fp = probe.observed_fingerprint();
+                    let mut base = request.start.settings;
+                    base.set("exposure", ev);
+                    let mut next_edit = self.edit.clone();
+                    let changed = match request.target {
+                        DeferredTarget::Whole => {
+                            next_edit.set_origin(base.clone());
+                            next_edit.pending_exposure = None;
+                            next_edit.reset_to(base, &request.label)
+                        }
+                        DeferredTarget::Partial { keys, panels } => {
+                            let base_full = crate::state::full_reset_settings(base.clone());
+                            next_edit.set_origin(base);
+                            next_edit.pending_exposure = None;
+                            let next = super::apply_reset_keys(next_edit.settings(), &base_full, &keys, &panels);
+                            if !crate::state::settings_eq(next_edit.settings(), &next) {
+                                next_edit.replace(next, &request.label);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        DeferredTarget::Slider { slider, allowed } => {
+                            next_edit.set_origin(base);
+                            next_edit.pending_exposure = None;
+                            slider.apply_allowed(&mut next_edit, allowed.as_ref());
+                            if next_edit.commit(&request.label) {
+                                next_edit.mark_last_commit_slider(slider);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    let verify_and_write = || -> grainy_catalog::Result<OpenApply> {
+                        let Some(row) = self.catalog.photo(id as i64)? else {
+                            return Ok(OpenApply::Deleted);
+                        };
+                        let row_path = Path::new(row["path"].as_str().unwrap_or_default());
+                        let row_fp = origin::fingerprint_of(&row["info"]);
+                        if row_path != request.path || row_fp != request.fingerprint {
+                            return Ok(OpenApply::CancelledExternal);
+                        }
+                        if let (Some(expected_fp), Some(observed_fp)) =
+                            (origin::fingerprint_for_path(&row["info"], row_path), observed_fp)
+                        {
+                            if observed_fp != expected_fp {
+                                return Ok(OpenApply::CancelledExternal);
+                            }
+                        }
+                        let token: Option<String> = {
+                            use rusqlite::OptionalExtension;
+                            self.catalog
+                                .connection()
+                                .query_row("SELECT token FROM preview_state WHERE photo_id=?", [id as i64], |r| {
+                                    r.get(0)
+                                })
+                                .optional()?
+                        };
+                        if token != request.token {
+                            return Ok(OpenApply::Cancelled);
+                        }
+                        if !changed || !next_edit.has_journal() {
+                            return Ok(OpenApply::Unchanged);
+                        }
+                        for change in next_edit.journal() {
+                            match change {
+                                Change::Committed { label, settings } => {
+                                    self.catalog.edit(id as i64, settings, label)?
+                                }
+                                Change::Restored { settings } => self.catalog.set_settings(id as i64, settings)?,
+                            }
+                        }
+                        self.save_undo_for(id, &next_edit)?;
+                        Ok(OpenApply::Changed)
+                    };
+                    let applied = if changed && next_edit.has_journal() {
+                        self.catalog.immediate(verify_and_write)
+                    } else {
+                        verify_and_write()
+                    };
+                    match applied {
+                        Ok(OpenApply::Changed) => {
+                            next_edit.take_journal();
+                            next_edit.mark_last_commit_sync(request.sync);
+                            self.commits.extend(next_edit.take_commits().into_iter().map(|c| (id, c)));
+                            self.edit = next_edit;
+                            self.refresh_history();
+                            self.bump(id);
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Changed);
+                            if budget.is_some() {
+                                break;
+                            }
+                        }
+                        Ok(OpenApply::Unchanged) => {
+                            self.edit = next_edit;
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Unchanged);
+                        }
+                        Ok(OpenApply::Deleted) => {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Deleted);
+                        }
+                        Ok(OpenApply::Cancelled) => {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                        }
+                        Ok(OpenApply::CancelledExternal) => {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::CancelledExternal);
+                        }
+                        Err(error) => {
+                            let message = err(error);
+                            library_error = Some(message.clone());
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Error(message));
+                        }
+                    }
+                    continue;
+                }
+                // Read-only library: in-memory only.
+                if self.current_id() != id {
+                    if let Some(mem) = self.memory.get(&id) {
+                        if !crate::state::settings_eq(mem.settings(), &request.expected_settings) {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                            continue;
+                        }
+                    }
+                }
+                let mut base = request.start.settings;
+                base.set("exposure", ev);
+                let applied: Result<bool, String> = (|| match request.target {
+                    DeferredTarget::Whole => {
+                        if self.current_id() == id {
+                            self.edit.set_origin(base.clone());
+                            self.edit.pending_exposure = None;
+                            Ok(self.edit.reset_to(base, &request.label))
+                        } else {
+                            self.edit_photo(id, &crate::state::full_reset_settings(base), &request.label)
+                        }
+                    }
+                    DeferredTarget::Partial { keys, panels } => {
+                        let base_full = crate::state::full_reset_settings(base.clone());
+                        if self.current_id() == id {
+                            self.edit.set_origin(base);
+                            self.edit.pending_exposure = None;
+                            let next = super::apply_reset_keys(self.edit.settings(), &base_full, &keys, &panels);
+                            if !crate::state::settings_eq(self.edit.settings(), &next) {
+                                self.edit.replace(next, &request.label);
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        } else {
+                            let own = self.stored_settings(id)?;
+                            let next = super::apply_reset_keys(&own, &base_full, &keys, &panels);
+                            if !crate::state::settings_eq(&own, &next) {
+                                self.edit_photo(id, &next, &request.label)
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                    }
+                    DeferredTarget::Slider { slider, allowed } => {
+                        if self.current_id() == id {
+                            self.edit.set_origin(base);
+                            self.edit.pending_exposure = None;
+                            slider.apply_allowed(&mut self.edit, allowed.as_ref());
+                            if self.edit.commit(&request.label) {
+                                self.edit.mark_last_commit_slider(slider);
+                                Ok(true)
+                            } else {
+                                Ok(false)
+                            }
+                        } else {
+                            let mut edit = EditState::new(self.stored_settings(id)?);
+                            edit.set_origin(base);
+                            slider.apply_allowed(&mut edit, allowed.as_ref());
+                            if edit.dirty() {
+                                self.edit_photo(id, edit.settings(), &request.label)
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                    }
+                })();
+                let outcome = match applied {
+                    Ok(true) => {
+                        if self.current_id() == id {
+                            self.edit.mark_last_commit_sync(request.sync);
+                        }
+                        BatchOutcome::Changed
+                    }
+                    Ok(false) => BatchOutcome::Unchanged,
+                    Err(error) if error == "photo not found" => BatchOutcome::Deleted,
+                    Err(error) => BatchOutcome::Error(error),
+                };
+                self.finish_batch_entry(batch_id, id, outcome);
+            }
+
+            if tx_batch.is_empty() {
+                continue;
+            }
+            if let Some(ref error) = library_error {
+                for (id, request, _) in tx_batch {
+                    self.finish_batch_entry(request.batch_id, id, BatchOutcome::Error(error.clone()));
+                }
+                continue;
+            }
+            // Write the chunk of non-open photos inside ONE immediate SQLite transaction while keeping each photo
+            // as its own complete undo step (history row + `undo:{id}`).
+            let mut outcomes: Vec<(u64, u64, BatchOutcome)> = Vec::with_capacity(tx_batch.len());
+            let tx_res = self.catalog.immediate(|| {
+                for &(id, ref request, ev) in &tx_batch {
+                    let Some(row) = self.catalog.photo(id as i64)? else {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Deleted));
+                        continue;
+                    };
+                    let row_path = Path::new(row["path"].as_str().unwrap_or_default());
+                    let row_fp = origin::fingerprint_of(&row["info"]);
+                    if row_path != request.path || row_fp != request.fingerprint {
+                        outcomes.push((request.batch_id, id, BatchOutcome::CancelledExternal));
+                        continue;
+                    }
+                    if let (Some(expected_fp), Some(observed_fp)) = (
+                        origin::fingerprint_for_path(&row["info"], row_path),
+                        request.start.pending.as_ref().and_then(origin::DngExposure::observed_fingerprint),
+                    ) {
+                        if observed_fp != expected_fp {
+                            outcomes.push((request.batch_id, id, BatchOutcome::CancelledExternal));
+                            continue;
+                        }
+                    }
+                    let token: Option<String> = {
+                        use rusqlite::OptionalExtension;
+                        self.catalog
+                            .connection()
+                            .query_row("SELECT token FROM preview_state WHERE photo_id=?", [id as i64], |r| r.get(0))
+                            .optional()?
+                    };
+                    if token != request.token {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Cancelled));
+                        continue;
+                    }
+                    let own = settings_value(&row["settings"]);
+                    if !crate::state::settings_eq(&own, &request.expected_settings) {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Cancelled));
+                        continue;
+                    }
+                    let mut base = request.start.settings.clone();
+                    base.set("exposure", ev);
+                    let Some(next) = Self::compute_deferred_target(&own, base, &request.target) else {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Unchanged));
+                        continue;
+                    };
+                    let previous = row["settings"].clone();
+                    let new = stored(&next);
+                    if grainy_catalog::json::equivalent(&previous, &new) {
+                        outcomes.push((request.batch_id, id, BatchOutcome::Unchanged));
+                        continue;
+                    }
+                    let mut state = self.catalog.preference(&format!("undo:{id}"), json!({"undo": [], "redo": []}))?;
+                    let mut undo = state.get("undo").and_then(Value::as_array).cloned().unwrap_or_default();
+                    undo.push(previous);
+                    let skip = undo.len().saturating_sub(crate::state::UNDO_LIMIT);
+                    state["undo"] = Value::Array(undo.split_off(skip));
+                    state["redo"] = json!([]);
+                    self.catalog.edit(id as i64, &next, &request.label)?;
+                    self.catalog.save_preference(&format!("undo:{id}"), &state)?;
+                    outcomes.push((request.batch_id, id, BatchOutcome::Changed));
+                }
+                Ok(())
+            });
+            match tx_res {
+                Ok(()) => {
+                    for (batch_id, id, outcome) in outcomes {
+                        if matches!(outcome, BatchOutcome::Changed) {
+                            self.bump(id);
+                        }
+                        self.finish_batch_entry(batch_id, id, outcome);
+                    }
+                }
+                Err(error) => {
+                    let message = err(error);
+                    library_error = Some(message.clone());
+                    for (id, request, _) in tx_batch {
+                        self.finish_batch_entry(request.batch_id, id, BatchOutcome::Error(message.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn history_for(&self, id: u64) -> Vec<HistoryEntry> {
+        match self.catalog.develop_history(id as i64) {
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    let label = row["label"].as_str().unwrap_or("");
+                    let shown =
+                        if label.starts_with(HISTORY_PREFIX) { label.to_owned() } else { format!("{label} 이전") };
+                    HistoryEntry {
                         label: shown,
                         created: row["created"].as_str().unwrap_or("").to_owned(),
                         settings: Some(settings_value(&row["settings"])),
-                    });
-                }
+                    }
+                })
+                .collect(),
+            Err(error) => {
+                log::warn!("cannot read the history: {error}");
+                Vec::new()
             }
-            Err(error) => log::warn!("cannot read the history: {error}"),
         }
+    }
+
+    fn refresh_history(&mut self) {
+        self.history = self.open.as_ref().map(|p| self.history_for(p.id)).unwrap_or_default();
     }
 
     fn bump(&mut self, id: u64) {
@@ -700,7 +1570,11 @@ impl CatalogDocument {
 
     /// Port of `save_undo`.
     fn save_undo(&self, id: u64) -> grainy_catalog::Result<()> {
-        let (undo, redo) = self.edit.stored_stacks();
+        self.save_undo_for(id, &self.edit)
+    }
+
+    fn save_undo_for(&self, id: u64, edit: &EditState) -> grainy_catalog::Result<()> {
+        let (undo, redo) = edit.stored_stacks();
         let value = json!({
             "undo": undo.iter().map(stored).collect::<Vec<_>>(),
             "redo": redo.iter().map(stored).collect::<Vec<_>>(),
@@ -719,6 +1593,7 @@ impl CatalogDocument {
             edit.replace(settings.clone(), label);
             edit.take_journal();
             self.memory.insert(id, edit);
+            self.cancel_deferred(id);
             self.bump(id);
             return Ok(changed);
         }
@@ -740,6 +1615,7 @@ impl CatalogDocument {
                 self.catalog.save_preference(&format!("undo:{id}"), &state)
             })
             .map_err(err)?;
+        self.cancel_deferred(id);
         self.bump(id);
         Ok(true)
     }
@@ -800,15 +1676,25 @@ impl Document for CatalogDocument {
         if self.open.as_ref().is_some_and(|o| o.id == entry.id) {
             self.selection = BTreeSet::from([entry.id]);
             self.selection_anchor = Some(entry.id);
+            self.prune_deferred_sync();
             return false;
         }
+        let leaving = self.current_id();
         if !self.leave_current() {
             return false;
+        }
+        if leaving != 0 {
+            if let Some(req) = self.deferred_resets.get_mut(&leaving) {
+                req.sync = crate::state::SyncScope::Deferred(None);
+            }
         }
         self.selection = BTreeSet::from([entry.id]);
         self.selection_anchor = Some(entry.id);
         match self.load(entry.id) {
             Ok(edit) => {
+                if let Some(req) = self.deferred_resets.get_mut(&entry.id) {
+                    req.open_mutations = Some(edit.mutations());
+                }
                 self.edit = edit;
                 self.open = Some(entry);
                 self.refresh_history();
@@ -839,6 +1725,7 @@ impl Document for CatalogDocument {
             self.selection.insert(id);
         }
         self.selection_anchor = Some(id);
+        self.prune_deferred_sync();
     }
 
     fn select_range(&mut self, index: usize, additive: bool) {
@@ -864,16 +1751,19 @@ impl Document for CatalogDocument {
         for photo in &self.listing.photos[lo..=hi] {
             self.selection.insert(photo.id);
         }
+        self.prune_deferred_sync();
     }
 
     fn select_all(&mut self) {
         self.selection = self.listing.photos.iter().map(|p| p.id).collect();
+        self.prune_deferred_sync();
     }
 
     fn deselect_others(&mut self) {
         let current_id = self.current_id();
         self.selection = if current_id != 0 { BTreeSet::from([current_id]) } else { BTreeSet::new() };
         self.selection_anchor = (current_id != 0).then_some(current_id);
+        self.prune_deferred_sync();
     }
 
     fn is_selected(&self, id: u64) -> bool {
@@ -960,7 +1850,138 @@ impl Document for CatalogDocument {
         }
     }
 
+    fn pending_origin(&self) -> bool {
+        self.edit.pending_exposure.as_ref().is_some_and(origin::DngExposure::is_pending)
+            || !self.deferred_resets.is_empty()
+    }
+
+    fn set_origin_waker(&mut self, waker: crate::render::Waker) {
+        self.origin_waker = Some(waker.clone());
+        if let Some(pending) = &mut self.edit.pending_exposure {
+            pending.add_waker(waker.clone());
+        }
+        for req in self.deferred_resets.values_mut() {
+            if let Some(pending) = &mut req.start.pending {
+                pending.add_waker(waker.clone());
+            }
+        }
+    }
+
+    fn origin_ready_to_poll(&self) -> bool {
+        if !self.completed_reset_reports.is_empty() || self.notice.is_some() {
+            return true;
+        }
+        if self.edit.pending_exposure.as_ref().is_some_and(origin::DngExposure::needs_poll) {
+            return true;
+        }
+        if self.deferred_resets.is_empty() {
+            return false;
+        }
+        let now = self.now();
+        self.deferred_resets.iter().any(|(&id, req)| {
+            self.is_deferred_cancelled(id, req)
+                || !matches!(self.deferred_timeout_state(req, now), TimeoutState::PendingUntil(_))
+                || req.start.pending.as_ref().is_none_or(|p| !p.is_pending())
+        })
+    }
+
+    fn next_reset_deadline(&self) -> Option<Duration> {
+        if self.deferred_resets.is_empty() {
+            return None;
+        }
+        let now = self.now();
+        self.deferred_resets
+            .values()
+            .map(|req| match self.deferred_timeout_state(req, now) {
+                TimeoutState::PendingUntil(limit) => limit.saturating_duration_since(now),
+                TimeoutState::ReadTimedOut | TimeoutState::NeverStartedStalled => Duration::ZERO,
+            })
+            .min()
+    }
+
+    fn track_reset_batch(&mut self, label: &str, changed: &[u64], waiting: &[u64], errors: &[String]) {
+        if waiting.is_empty() {
+            return;
+        }
+        let batch_id = self.next_batch_id;
+        self.next_batch_id += 1;
+        let mut waiting_set = BTreeSet::new();
+        for &id in waiting {
+            if let Some(req) = self.deferred_resets.get_mut(&id) {
+                let old_batch = req.batch_id;
+                req.batch_id = batch_id;
+                if let Some(old) = self.reset_batches.get_mut(&old_batch) {
+                    old.waiting.remove(&id);
+                    if old.waiting.is_empty() {
+                        self.reset_batches.remove(&old_batch);
+                    }
+                }
+                waiting_set.insert(id);
+            }
+        }
+        if waiting_set.is_empty() {
+            return;
+        }
+        self.reset_batches.insert(
+            batch_id,
+            ResetBatch {
+                label: label.to_owned(),
+                changed: changed.iter().copied().collect(),
+                waiting: waiting_set,
+                finished: 0,
+                timed_out: 0,
+                not_started: 0,
+                missing: 0,
+                unreadable: 0,
+                cancelled_external: 0,
+                errors: errors.to_vec(),
+            },
+        );
+    }
+
+    fn take_reset_report(&mut self) -> Option<ResetBatchReport> {
+        self.completed_reset_reports.pop_front()
+    }
+
+    fn set_linear_raw(&mut self, id: u64, linear: bool) {
+        self.set_linear_raw_impl(id, None, linear);
+    }
+
+    fn set_linear_raw_for_path(&mut self, id: u64, expected_path: &Path, linear: bool) {
+        self.set_linear_raw_impl(id, Some(expected_path), linear);
+    }
+
+    fn reload_open_origin(&mut self) {
+        let Some(id) = self.open.as_ref().map(|o| o.id) else { return };
+        if let Ok(Some(row)) = self.catalog.photo(id as i64) {
+            match self.read_origin(&row) {
+                Ok(Some(base)) => {
+                    self.edit.set_origin(base.settings);
+                    self.edit.pending_exposure = base.pending;
+                    self.edit.poll_exposure();
+                }
+                Ok(None) => self.edit.clear_origin(),
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn cancel_deferred_for_metadata(&mut self, ids: &[u64]) {
+        for &id in ids {
+            self.cancel_deferred_external(id);
+        }
+    }
+
+    fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
     fn flush(&mut self) -> Result<(), String> {
+        self.flush_budgeted(None)
+    }
+
+    fn flush_budgeted(&mut self, budget: Option<Duration>) -> Result<(), String> {
+        self.poll_resets(budget);
         let Some(id) = self.open.as_ref().map(|o| o.id) else { return Ok(()) };
         if !self.edit.has_journal() {
             return Ok(());
@@ -981,6 +2002,7 @@ impl Document for CatalogDocument {
         }
         self.edit.take_journal();
         self.commits.extend(self.edit.take_commits().into_iter().map(|c| (id, c)));
+        self.cancel_deferred(id);
         self.bump(id);
         Ok(())
     }
@@ -1006,6 +2028,274 @@ impl Document for CatalogDocument {
             return Ok(self.edit.settings().clone());
         }
         self.stored_settings(id)
+    }
+
+    fn set_deferred_sync(&mut self, id: u64, sync: Option<crate::state::DeferredSync>) {
+        if let Some(req) = self.deferred_resets.get_mut(&id) {
+            req.sync = crate::state::SyncScope::Deferred(sync);
+        }
+    }
+
+    fn reset_open(&mut self) -> Result<ResetOutcome, String> {
+        if self.edit.pending_exposure.is_some() {
+            self.edit.commit("보정 변경");
+            self.flush()?;
+            self.reset_photo(self.current_id(), "보정 변경")
+        } else {
+            let id = self.current_id();
+            if id != 0 {
+                self.cancel_deferred(id);
+            }
+            Ok(if self.edit.reset() { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
+        }
+    }
+
+    fn reset_open_slider(&mut self, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
+        let id = self.current_id();
+        if id == 0 {
+            return Ok(ResetOutcome::Unchanged);
+        }
+        self.edit.commit("보정 변경");
+        self.flush()?;
+        self.reset_slider(id, slider, label)
+    }
+
+    fn reset_photo(&mut self, id: u64, label: &str) -> Result<ResetOutcome, String> {
+        let current = self.open.as_ref().is_some_and(|p| p.id == id);
+        let live = if current { Some(&self.edit) } else { self.memory.get(&id) };
+        let start = if let Some(edit) = live {
+            edit.raw_origin()
+                .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
+        } else {
+            let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
+            self.read_origin_with(&row, origin::ProbePriority::Normal)?
+        };
+        if let Some(mut start) = start {
+            if let Some(probe) = start.pending.take() {
+                if let Some(ev) = probe.exposure() {
+                    start.settings.set("exposure", ev);
+                    if current {
+                        self.edit.poll_exposure();
+                    }
+                } else {
+                    let probe = if probe.is_pending() {
+                        probe
+                    } else {
+                        let priority =
+                            if current { origin::ProbePriority::High } else { origin::ProbePriority::Normal };
+                        let fresh = probe.reprobe(priority);
+                        if current {
+                            self.edit.pending_exposure = Some(fresh.clone());
+                        }
+                        fresh
+                    };
+                    start.pending = Some(probe);
+                    self.enqueue_deferred(id, start, DeferredTarget::Whole, label)?;
+                    return Ok(ResetOutcome::Waiting);
+                }
+            }
+            self.cancel_deferred(id);
+            // Own-camera settings bypass the fit used by copy/paste.
+            let changed = if current {
+                let changed = self.edit.reset_to(start.settings, label);
+                self.flush()?;
+                changed
+            } else {
+                self.edit_photo(id, &crate::state::full_reset_settings(start.settings), label)?
+            };
+            Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
+        } else {
+            self.cancel_deferred(id);
+            let changed = self.edit_photos_changed(&[id], &[grainy_core::defaults()], label)?;
+            Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+        }
+    }
+
+    fn reset_photo_keys(
+        &mut self,
+        id: u64,
+        keys: &[String],
+        panels: &[&'static str],
+        moved_panels: &[&'static str],
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        let current = self.open.as_ref().is_some_and(|p| p.id == id);
+        let live = if current { Some(&self.edit) } else { self.memory.get(&id) };
+        let start = if let Some(edit) = live {
+            edit.raw_origin()
+                .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
+        } else {
+            let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
+            self.read_origin_with(&row, origin::ProbePriority::Normal)?
+        };
+        let Some(mut start) = start else {
+            self.cancel_deferred(id);
+            let own = self.stored_settings_of(id)?;
+            let next = super::apply_reset_keys(&own, &grainy_core::defaults(), keys, panels);
+            let changed = self.edit_photos_changed(&[id], &[next], label)?;
+            return Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed });
+        };
+        let needs_exposure = keys.iter().any(|k| k == "exposure");
+        if needs_exposure {
+            if let Some(probe) = start.pending.take() {
+                if let Some(ev) = probe.exposure() {
+                    start.settings.set("exposure", ev);
+                    if current {
+                        self.edit.poll_exposure();
+                    }
+                } else {
+                    let immediate_keys: Vec<String> =
+                        keys.iter().filter(|k| k.as_str() != "exposure").cloned().collect();
+                    let mut immediate_panels =
+                        grainy_core::panel_keys::panels_of(immediate_keys.iter().map(String::as_str));
+                    for &panel in panels {
+                        if moved_panels.contains(&panel) && !immediate_panels.contains(&panel) {
+                            immediate_panels.push(panel);
+                        }
+                    }
+                    let deferred_panels = if panels.contains(&"basic") && !immediate_panels.contains(&"basic") {
+                        vec!["basic"]
+                    } else {
+                        Vec::new()
+                    };
+                    let mut immediate_changed = false;
+                    if !immediate_keys.is_empty() || !immediate_panels.is_empty() {
+                        let base_full = crate::state::full_reset_settings(start.settings.clone());
+                        let own = self.stored_settings_of(id)?;
+                        let next = super::apply_reset_keys(&own, &base_full, &immediate_keys, &immediate_panels);
+                        if !crate::state::settings_eq(&own, &next) {
+                            immediate_changed = if current {
+                                self.edit.replace(next, label);
+                                self.flush()?;
+                                true
+                            } else {
+                                self.edit_photo(id, &next, label)?
+                            };
+                        }
+                    }
+                    let probe = if probe.is_pending() {
+                        probe
+                    } else {
+                        let priority =
+                            if current { origin::ProbePriority::High } else { origin::ProbePriority::Normal };
+                        let fresh = probe.reprobe(priority);
+                        if current {
+                            self.edit.pending_exposure = Some(fresh.clone());
+                        }
+                        fresh
+                    };
+                    start.pending = Some(probe);
+                    self.enqueue_deferred(
+                        id,
+                        start,
+                        DeferredTarget::Partial { keys: vec!["exposure".into()], panels: deferred_panels },
+                        label,
+                    )?;
+                    return Ok(if immediate_changed { ResetOutcome::ChangedAndWaiting } else { ResetOutcome::Waiting });
+                }
+            }
+        }
+        self.cancel_deferred(id);
+        let base_full = crate::state::full_reset_settings(start.settings);
+        let own = self.stored_settings_of(id)?;
+        let next = super::apply_reset_keys(&own, &base_full, keys, panels);
+        if crate::state::settings_eq(&own, &next) {
+            return Ok(ResetOutcome::Unchanged);
+        }
+        let changed = if current {
+            self.edit.replace(next, label);
+            self.flush()?;
+            true
+        } else {
+            self.edit_photo(id, &next, label)?
+        };
+        Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
+    }
+
+    fn reset_slider_filtered(
+        &mut self,
+        id: u64,
+        slider: crate::state::SliderReset,
+        allowed: Option<&BTreeSet<String>>,
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        if let Some(allowed) = allowed {
+            if !allowed.contains(slider.key) {
+                return Ok(ResetOutcome::Unchanged);
+            }
+        }
+        let current = self.open.as_ref().is_some_and(|p| p.id == id);
+        let live = if current { Some(&self.edit) } else { self.memory.get(&id) };
+        let start = if let Some(edit) = live {
+            edit.raw_origin()
+                .map(|base| origin::Start { settings: base.clone(), pending: edit.pending_exposure.clone() })
+        } else {
+            let row = self.catalog.photo(id as i64).map_err(err)?.ok_or("photo not found")?;
+            self.read_origin_with(&row, origin::ProbePriority::Normal)?
+        };
+        if let Some(mut start) = start {
+            if slider.key == "exposure" {
+                if let Some(probe) = start.pending.take() {
+                    if let Some(ev) = probe.exposure() {
+                        start.settings.set("exposure", ev);
+                        if current {
+                            self.edit.poll_exposure();
+                        }
+                    } else {
+                        let probe = if probe.is_pending() {
+                            probe
+                        } else {
+                            let priority =
+                                if current { origin::ProbePriority::High } else { origin::ProbePriority::Normal };
+                            let fresh = probe.reprobe(priority);
+                            if current {
+                                self.edit.pending_exposure = Some(fresh.clone());
+                            }
+                            fresh
+                        };
+                        start.pending = Some(probe);
+                        self.enqueue_deferred(
+                            id,
+                            start,
+                            DeferredTarget::Slider { slider, allowed: allowed.cloned() },
+                            label,
+                        )?;
+                        return Ok(ResetOutcome::Waiting);
+                    }
+                }
+            }
+            self.cancel_deferred(id);
+            let changed = if current {
+                self.edit.commit("보정 변경");
+                slider.apply_allowed(&mut self.edit, allowed);
+                let changed = self.edit.commit(label);
+                if changed {
+                    self.edit.mark_last_commit_slider(slider);
+                }
+                self.flush()?;
+                changed
+            } else {
+                let mut edit = EditState::new(self.stored_settings(id)?);
+                edit.set_origin(start.settings);
+                slider.apply_allowed(&mut edit, allowed);
+                if edit.dirty() {
+                    self.edit_photo(id, edit.settings(), label)?
+                } else {
+                    false
+                }
+            };
+            Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
+        } else {
+            self.cancel_deferred(id);
+            let mut edit = EditState::new(self.stored_settings_of(id)?);
+            slider.apply_allowed(&mut edit, allowed);
+            if edit.dirty() {
+                let changed = self.edit_photos_changed(&[id], &[edit.settings().clone()], label)?;
+                Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+            } else {
+                Ok(ResetOutcome::Unchanged)
+            }
+        }
     }
 
     fn photo_info(&self, id: u64) -> Value {
@@ -1280,12 +2570,11 @@ impl Document for CatalogDocument {
     }
 
     fn store_metadata(&mut self, id: u64, metadata: &Value) -> Result<(), String> {
-        if self.read_only {
-            return Ok(());
-        }
-        let mut fields = Map::new();
-        fields.insert("metadata".into(), Value::String(grainy_catalog::json::dumps(metadata, true, false, false)));
-        self.catalog.update(id as i64, &fields).map_err(err)
+        self.store_metadata_impl(id, None, metadata)
+    }
+
+    fn store_metadata_for_path(&mut self, id: u64, expected_path: &Path, metadata: &Value) -> Result<(), String> {
+        self.store_metadata_impl(id, Some(expected_path), metadata)
     }
 
     fn metadata_catalog(&self) -> Option<&Catalog> {
@@ -1294,6 +2583,7 @@ impl Document for CatalogDocument {
 
     fn refresh_command_edits(&mut self, ids: &[u64]) -> Result<(), String> {
         for &id in ids {
+            self.cancel_deferred(id);
             self.bump(id);
         }
         let open = self.open.as_ref().map(|o| o.id);
@@ -1409,12 +2699,16 @@ pub mod import {
                 _ => Map::new(),
             };
             let format = path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+            let linear_raw = grainy_raw::raw_defaults::linear_raw(path);
             info.insert("format".into(), Value::String(format));
-            info.insert("linear_raw".into(), Value::Bool(grainy_raw::raw_defaults::linear_raw(path)));
-            let (settings, notes) =
-                grainy_raw::raw_defaults::resolve(&Value::Object(info), rules, Some(path), None).map_err(err)?;
+            info.insert("linear_raw".into(), Value::Bool(linear_raw));
+            let info = Value::Object(info);
+            let (settings, notes) = grainy_raw::raw_defaults::resolve(&info, rules, Some(path), None).map_err(err)?;
             let loaded = grainy_engine::files::library::import_source(path, &settings).map_err(err)?;
             let mut metadata = loaded.metadata;
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) {
+                metadata.insert("linear_raw".into(), Value::Bool(linear_raw));
+            }
             if !notes.is_empty() {
                 metadata.insert("raw_default_applied".into(), json!(notes));
             }
@@ -1466,24 +2760,16 @@ pub mod import {
             Ok(Self { path, settings, info, jpeg })
         }
 
-        fn add(&self, catalog: &Catalog) -> grainy_catalog::Result<i64> {
+        fn add(&self, catalog: &Catalog) -> grainy_catalog::Result<Option<i64>> {
             let path = self.path.to_string_lossy();
-            let Some(base) = &self.settings else {
-                return catalog.add(&path, None, Some(&self.info), false);
-            };
-            catalog.transaction(|| {
-                let (id, added) = catalog.add_with_status(&path, Some(base), Some(&self.info), false)?;
-                if added {
-                    let defaults = grainy_core::defaults();
-                    let delta: Map<_, _> = base
-                        .0
-                        .iter()
-                        .filter(|(key, v)| !crate::state::py_eq(defaults.value(key), v))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    catalog.save_preference(&format!("raw_import_origin:{id}"), &Value::Object(delta))?;
+            catalog.immediate(|| {
+                // Catalog::add performs no writes for a duplicate.
+                let previous = catalog.connection().total_changes();
+                let id = catalog.add(&path, self.settings.as_ref(), Some(&self.info), false)?;
+                if catalog.connection().total_changes() == previous {
+                    return Ok(None);
                 }
-                Ok(id)
+                Ok(Some(id))
             })
         }
 
@@ -1523,11 +2809,12 @@ pub mod import {
     fn finish_import(
         catalog: &Catalog,
         photos: &[ImportPhoto<'_>],
-        ids: &[i64],
+        ids: &[Option<i64>],
         report: &mut Report,
         sync: &mut Option<grainy_library::folder_sync::FolderSync>,
     ) {
-        for (photo, &id) in photos.iter().zip(ids) {
+        let added = || photos.iter().zip(ids).filter_map(|(photo, id)| Some((photo, (*id)?)));
+        for (photo, id) in added() {
             report.added.push(id);
             if let Some(sync) = sync.as_mut() {
                 let path = photo.path.to_string_lossy();
@@ -1538,7 +2825,7 @@ pub mod import {
         }
         let _store = grainy_core::timing::Span::new("library.import.store");
         let store = || {
-            for (photo, &id) in photos.iter().zip(ids) {
+            for (photo, id) in added() {
                 photo.store(catalog, id);
             }
         };
@@ -1667,25 +2954,9 @@ pub mod import {
 }
 
 #[cfg(test)]
-#[test]
-fn virtual_raw_copy_retains_import_defaults_after_source_removal() {
-    let scratch = tempfile::tempdir().unwrap();
-    let cat = Catalog::new(scratch.path().join("library")).unwrap();
-    let file = scratch.path().join("photo.dng");
-    let path = file.to_str().unwrap();
-    let mut base = grainy_core::defaults();
-    base.set("raw_kelvin", 4090.0);
-    let (id, added) = cat.add_with_status(path, Some(&base), None, false).unwrap();
-    assert!(added);
-    cat.save_preference(&format!("raw_import_origin:{id}"), &json!({"raw_kelvin":4090.0})).unwrap();
-    assert_eq!(cat.add_with_status(path, None, None, false).unwrap(), (id, false));
-    let copy = cat.virtual_copy(id).unwrap();
-    cat.remove_photos(&[id]).unwrap();
-    let mut doc = CatalogDocument::with_catalog(cat).unwrap();
-    let edit = doc.load(copy as u64).unwrap();
-    assert_eq!(edit.origin().f64("raw_kelvin"), 4090.0);
-    assert!(!edit.changed().contains_key("raw_kelvin"));
-}
+mod origin_tests;
+#[cfg(test)]
+mod reset_fix_tests;
 
 #[cfg(test)]
 #[test]

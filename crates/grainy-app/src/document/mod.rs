@@ -230,6 +230,63 @@ pub static NO_FOLDERS: FolderInputs = FolderInputs { rows: Vec::new(), roots: Ve
 /// A listing to read off the window's thread: run it, then give the result to [`CatalogDocument::apply_listing`].
 pub type ListingJob = Box<dyn FnOnce() -> Result<Listing, String> + Send>;
 
+/// Summary of a completed deferred reset batch, reported via [`Document::take_reset_report`].
+#[derive(Debug, Clone, Default)]
+pub struct ResetBatchReport {
+    pub label: String,
+    /// Deduplicated photo IDs that actually changed across immediate and deferred writes.
+    pub changed: Vec<u64>,
+    /// Count of waiting photos that finished normally (changed or unchanged; excludes cancelled/deleted).
+    pub finished: usize,
+    /// Count of waiting photos whose own read ran for the time limit without responding.
+    pub timed_out: usize,
+    /// Count of waiting photos whose read never started because no reader finished any read for the time limit.
+    pub not_started: usize,
+    pub missing: usize,
+    pub unreadable: usize,
+    pub cancelled_external: usize,
+    pub errors: Vec<String>,
+}
+
+/// What a per-photo reset (`Document::reset_photo` / `Document::reset_slider`) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetOutcome {
+    /// The photo's settings changed.
+    Changed,
+    /// The photo was already at its starting value.
+    Unchanged,
+    /// Waiting in the background for a legacy DNG header before resetting.
+    Waiting,
+    /// Non-exposure keys changed immediately; exposure is still waiting for the legacy DNG header.
+    ChangedAndWaiting,
+}
+
+impl ResetOutcome {
+    pub fn changed(self) -> bool {
+        matches!(self, Self::Changed | Self::ChangedAndWaiting)
+    }
+
+    pub fn waiting(self) -> bool {
+        matches!(self, Self::Waiting | Self::ChangedAndWaiting)
+    }
+}
+
+/// Replaces only `keys` and `panels` switches on `target` with `base`'s values, leaving every
+/// other setting and panel switch untouched.
+pub(crate) fn apply_reset_keys(target: &Settings, base: &Settings, keys: &[String], panels: &[&str]) -> Settings {
+    let mut value = target.0.clone();
+    for key in keys {
+        if let Some(v) = base.0.get(key) {
+            value.insert(key.clone(), v.clone());
+        } else if key == "ai_denoise" || grainy_core::settings::OPTIONAL_KEYS.contains(&key.as_str()) {
+            value.remove(key);
+        }
+    }
+    let off = grainy_core::panel_keys::carried(&value, &base.0, panels);
+    value.insert("panels_off".into(), Value::Array(off));
+    grainy_core::normalized(&value)
+}
+
 /// The list of photos, the selection, the open photo's edits, and where they are stored.
 pub trait Document {
     /// Session or catalogue.
@@ -335,6 +392,57 @@ pub trait Document {
     /// the stored settings. Returns the message of a failed write.
     fn flush(&mut self) -> Result<(), String>;
 
+    /// Like [`Document::flush`], limiting deferred background reset writes to `budget` per frame when set so
+    /// large bursts apply smoothly across frames.
+    fn flush_budgeted(&mut self, _budget: Option<std::time::Duration>) -> Result<(), String> {
+        self.flush()
+    }
+
+    /// A legacy RAW starting point or a requested reset is waiting for its file header.
+    fn pending_origin(&self) -> bool {
+        false
+    }
+
+    /// Registers a wakeup callback called when a background DNG probe finishes.
+    fn set_origin_waker(&mut self, _waker: crate::render::Waker) {}
+
+    /// Whether a pending DNG probe finished or a waiting reset reached its timeout or cancellation check.
+    fn origin_ready_to_poll(&self) -> bool {
+        false
+    }
+
+    /// Remaining time until the earliest waiting reset reaches its 10-second time limit, if any.
+    fn next_reset_deadline(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Attaches waiting photo resets to one shared batch so completion reports exact changed counts and errors.
+    fn track_reset_batch(&mut self, _label: &str, _changed: &[u64], _waiting: &[u64], _errors: &[String]) {}
+
+    /// Takes the next completed deferred reset batch report, if any.
+    fn take_reset_report(&mut self) -> Option<ResetBatchReport> {
+        None
+    }
+
+    /// Records whether a decoded original DNG is linear so a pending RAW starting point resolves immediately.
+    fn set_linear_raw(&mut self, _id: u64, _linear: bool) {}
+
+    /// Same as [`Document::set_linear_raw`], ignored if photo `id` no longer points to `expected_path`.
+    fn set_linear_raw_for_path(&mut self, id: u64, _expected_path: &Path, linear: bool) {
+        self.set_linear_raw(id, linear);
+    }
+
+    /// Reloads the open photo's calculated RAW origin after bulk metadata updates.
+    fn reload_open_origin(&mut self) {}
+
+    /// Cancels any waiting resets on `ids` after an external metadata refresh, reporting briefly.
+    fn cancel_deferred_for_metadata(&mut self, _ids: &[u64]) {}
+
+    /// Takes the last plain status notice from a background RAW-default check (for example, a missing DNG).
+    fn take_notice(&mut self) -> Option<String> {
+        None
+    }
+
     /// The History list of the open photo, newest first.
     fn history(&self) -> Vec<HistoryEntry> {
         self.history_rows().into_owned()
@@ -367,6 +475,73 @@ pub trait Document {
 
     /// The stored settings of photo `id` (`catalog.photo(id)['settings']`): the live ones for the open photo.
     fn stored_settings_of(&self, id: u64) -> Result<Settings, String>;
+
+    fn reset_open(&mut self) -> Result<ResetOutcome, String> {
+        Ok(if self.edit_mut().reset() { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
+    }
+
+    /// One per-photo undo step, using the document's import policy for this photo.
+    fn reset_photo(&mut self, id: u64, label: &str) -> Result<ResetOutcome, String> {
+        let changed = self.edit_photos_changed(&[id], &[grainy_core::defaults()], label)?;
+        Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+    }
+
+    /// Resets only `keys` and `panels` switches on `id` to `id`'s own starting point.
+    /// When `id` is a legacy DNG with unknown exposure and `"exposure"` is in `keys`, applies the
+    /// other keys and `moved_panels` immediately and waits only for `"exposure"`.
+    fn reset_photo_keys(
+        &mut self,
+        id: u64,
+        keys: &[String],
+        panels: &[&'static str],
+        _moved_panels: &[&'static str],
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        let own = self.stored_settings_of(id)?;
+        let next = apply_reset_keys(&own, &grainy_core::defaults(), keys, panels);
+        let changed = self.edit_photos_changed(&[id], &[next], label)?;
+        Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+    }
+
+    /// Records the request-time Auto Sync scope on a waiting open-photo reset.
+    fn set_deferred_sync(&mut self, _id: u64, _sync: Option<crate::state::DeferredSync>) {}
+
+    /// Resets one slider control on the open photo, deferring in the background if its RAW default is pending.
+    fn reset_open_slider(&mut self, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
+        let id = self.current_id();
+        if id == 0 {
+            return Ok(ResetOutcome::Unchanged);
+        }
+        self.reset_slider(id, slider, label)
+    }
+
+    /// Auto Sync of a double-click resolves the same component on each selected peer.
+    fn reset_slider(
+        &mut self,
+        id: u64,
+        slider: crate::state::SliderReset,
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        self.reset_slider_filtered(id, slider, None, label)
+    }
+
+    /// Resets one slider control on `id`, restricting linked values and panel switches to `allowed` when set.
+    fn reset_slider_filtered(
+        &mut self,
+        id: u64,
+        slider: crate::state::SliderReset,
+        allowed: Option<&std::collections::BTreeSet<String>>,
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        let mut edit = EditState::new(self.stored_settings_of(id)?);
+        slider.apply_allowed(&mut edit, allowed);
+        if edit.dirty() {
+            let changed = self.edit_photos_changed(&[id], &[edit.settings().clone()], label)?;
+            Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+        } else {
+            Ok(ResetOutcome::Unchanged)
+        }
+    }
 
     /// The stored `info` of photo `id` (`catalog.photo(id)['info']`); a photo without one has its file format.
     fn photo_info(&self, id: u64) -> Value {
@@ -544,6 +719,11 @@ pub trait Document {
     /// photo was loaded replaces the stored one.
     fn store_metadata(&mut self, _id: u64, _metadata: &Value) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Same as [`Document::store_metadata`], ignored if photo `id` no longer points to `expected_path`.
+    fn store_metadata_for_path(&mut self, id: u64, _expected_path: &Path, metadata: &Value) -> Result<(), String> {
+        self.store_metadata(id, metadata)
     }
 
     /// The catalogue behind the list, for the metadata panel and commands (work package 6): `None` for a session.

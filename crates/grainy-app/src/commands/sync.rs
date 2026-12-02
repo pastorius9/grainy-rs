@@ -23,6 +23,7 @@ use super::{always, photo_open, Command, Invocation};
 use crate::context::AppContext;
 use crate::dialogs::copy_items::{group, CopyItems};
 use crate::dialogs::import_errors::Notice;
+use crate::document::ResetOutcome;
 use crate::state::{py_eq, Commit};
 use crate::text::{tr, tr_with};
 
@@ -70,12 +71,15 @@ pub struct SyncState {
     pub copy_crop: bool,
     /// Auto Sync is on (`manager.auto_sync`).
     pub auto: bool,
+    /// Incremented whenever `auto` changes so waiting resets detect any off/on break in Auto Sync.
+    pub(crate) auto_epoch: u64,
+    last_observed_auto: bool,
     /// The photo that was open before the current one (`workflow.previous_id`).
     pub previous: Option<u64>,
     /// The open photo at the last frame.
     seen: u64,
     /// Auto Sync is writing (`manager.syncing`).
-    pub(super) syncing: bool,
+    pub(crate) syncing: bool,
     /// Labels of commits made with `manager.syncing=True` (spatial repairs that stay on their photo), each skipped
     /// once by Auto Sync.
     pub local_commits: Vec<String>,
@@ -87,6 +91,8 @@ impl Default for SyncState {
             copy_keys: default_copy_keys(),
             copy_crop: false,
             auto: false,
+            auto_epoch: 0,
+            last_observed_auto: false,
             previous: None,
             seen: 0,
             syncing: false,
@@ -102,6 +108,13 @@ impl SyncState {
         self.seen = 0;
         self.syncing = false;
         self.local_commits.clear();
+    }
+
+    fn sync_auto_epoch(&mut self) {
+        if self.auto != self.last_observed_auto {
+            self.auto_epoch += 1;
+            self.last_observed_auto = self.auto;
+        }
     }
 
     /// Port of `copy_crop_changed`: the crop keys join or leave the copy set.
@@ -247,6 +260,14 @@ fn synced_with_lenses(
 /// What one commit changed for Auto Sync (`after_commit`): the changed values of the copy set and the panels that
 /// follow them (the changed values' panels and the switched panels the copy set owns).
 pub fn auto_changes(commit: &Commit, keys: &BTreeSet<String>) -> (Map<String, Value>, Vec<&'static str>) {
+    let (changes, panels, _) = auto_changes_with_moved(commit, keys);
+    (changes, panels)
+}
+
+fn auto_changes_with_moved(
+    commit: &Commit,
+    keys: &BTreeSet<String>,
+) -> (Map<String, Value>, Vec<&'static str>, Vec<&'static str>) {
     let selected = grainy_core::settings::copy_keys_with_extensions(keys);
     let keys = &selected;
     let (previous, live) = (&commit.previous.0, &commit.settings.0);
@@ -272,12 +293,16 @@ pub fn auto_changes(commit: &Commit, keys: &BTreeSet<String>) -> (Map<String, Va
     let moved: BTreeSet<String> = off(previous).symmetric_difference(&off(live)).cloned().collect();
     let owned = panels_of(keys.iter().map(String::as_str));
     let mut panels = panels_of(changes.keys().map(String::as_str));
+    let mut moved_owned = Vec::new();
     for panel in owned {
-        if moved.contains(panel) && !panels.contains(&panel) {
-            panels.push(panel);
+        if moved.contains(panel) {
+            moved_owned.push(panel);
+            if !panels.contains(&panel) {
+                panels.push(panel);
+            }
         }
     }
-    (changes, panels)
+    (changes, panels, moved_owned)
 }
 
 /// Port of the values `after_commit` writes to one other photo.
@@ -400,13 +425,30 @@ fn selected(cx: &mut AppContext, _: &Invocation) {
 
 fn toggle_auto(cx: &mut AppContext, invocation: &Invocation) {
     let state = cx.state::<SyncState>();
-    state.auto = invocation.value.as_ref().and_then(Value::as_bool).unwrap_or(!state.auto);
+    state.sync_auto_epoch();
+    let next = invocation.value.as_ref().and_then(Value::as_bool).unwrap_or(!state.auto);
+    if next != state.auto {
+        state.auto = next;
+        state.auto_epoch += 1;
+        state.last_observed_auto = next;
+    }
     let on = state.auto;
     cx.status = if on {
         tr("Auto Sync: 현재 선택한 사진들에 변경 항목을 함께 적용합니다.")
     } else {
         tr("Auto Sync 해제")
     };
+}
+
+/// Captures the request-time Auto Sync snapshot when an open-photo reset has to wait for an older DNG.
+pub(crate) fn capture_deferred_sync(cx: &mut AppContext, open_id: u64) -> Option<crate::state::DeferredSync> {
+    let targets: BTreeSet<u64> = selected_ids(cx).into_iter().filter(|&i| i != open_id).collect();
+    let state = cx.state::<SyncState>();
+    state.sync_auto_epoch();
+    if !state.auto {
+        return None;
+    }
+    Some(crate::state::DeferredSync { targets, copy_keys: state.copy_keys.clone(), auto_epoch: state.auto_epoch })
 }
 
 /// Whether a command is a check mark in a menu (Auto Sync).
@@ -423,8 +465,9 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
     if OWN_LABELS.contains(&commit.label.as_str()) || id != cx.doc.current_id() {
         return Ok(());
     }
-    let keys = {
+    let (keys, deferred_targets) = {
         let state = cx.state::<SyncState>();
+        state.sync_auto_epoch();
         if let Some(i) = state.local_commits.iter().position(|l| *l == commit.label) {
             state.local_commits.remove(i);
             return Ok(());
@@ -432,16 +475,86 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
         if !state.auto || state.syncing {
             return Ok(());
         }
-        state.copy_keys.clone()
+        match &commit.sync_scope {
+            crate::state::SyncScope::Live => (state.copy_keys.clone(), None),
+            crate::state::SyncScope::Deferred(None) => return Ok(()),
+            crate::state::SyncScope::Deferred(Some(deferred)) => {
+                if state.auto_epoch != deferred.auto_epoch || deferred.targets.is_empty() {
+                    return Ok(());
+                }
+                let keys: BTreeSet<String> = deferred.copy_keys.intersection(&state.copy_keys).cloned().collect();
+                (keys, Some(deferred.targets.clone()))
+            }
+        }
     };
-    let (changes, panels) = auto_changes(commit, &keys);
-    if changes.is_empty() && panels.is_empty() {
+    // Non-reset Auto Sync: preserve the exact 97f5c1cd path (errors, messages, return value, counts, syncing flag).
+    if !commit.whole_reset && commit.slider_reset.is_none() {
+        let (changes, panels) = auto_changes(commit, &keys);
+        if changes.is_empty() && panels.is_empty() {
+            return Ok(());
+        }
+        cx.state::<SyncState>().syncing = true;
+        let mut changed = vec![id];
+        let result = (|| {
+            for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
+                let target = cx.doc.stored_settings_of(target_id)?;
+                let value = auto_synced_with_lenses(
+                    &changes,
+                    &panels,
+                    &commit.settings,
+                    &target,
+                    &cx.doc.photo_info(target_id),
+                    loaded_lenses(cx),
+                )?;
+                changed.extend(cx.doc.edit_photos_changed(&[target_id], &[value], "Auto Sync")?);
+            }
+            Ok(())
+        })();
+        if changed.len() > 1 {
+            super::edit::batch_status(cx, "Auto Sync", &changed);
+        }
+        cx.state::<SyncState>().syncing = false;
+        return result.map_err(
+            |error: String| if changed.len() > 1 { format!("{} · {}", tr(&error), cx.status()) } else { error },
+        );
+    }
+
+    let selected = grainy_core::settings::copy_keys_with_extensions(&keys);
+    let open_is_raw = cx.doc.index_of(id).is_some_and(|i| cx.doc.photos()[i].is_raw());
+    let (changes, panels, moved_panels) = auto_changes_with_moved(commit, &keys);
+    if commit.slider_reset.is_none() && changes.is_empty() && panels.is_empty() {
+        return Ok(());
+    }
+    let targets: Vec<u64> = selected_ids(cx)
+        .into_iter()
+        .filter(|i| *i != id && deferred_targets.as_ref().is_none_or(|allowed| allowed.contains(i)))
+        .collect();
+    if targets.is_empty() {
         return Ok(());
     }
     cx.state::<SyncState>().syncing = true;
     let mut changed = vec![id];
-    let result = (|| {
-        for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
+    let mut waiting = Vec::new();
+    let mut first_error: Option<String> = None;
+    let change_keys: Vec<String> = changes.keys().cloned().collect();
+    for target_id in targets {
+        let target_is_raw = cx.doc.index_of(target_id).is_some_and(|i| cx.doc.photos()[i].is_raw());
+        let outcome: Result<ResetOutcome, String> = (|| {
+            if commit.whole_reset && (open_is_raw || target_is_raw) {
+                return cx.doc.reset_photo_keys(target_id, &change_keys, &panels, &moved_panels, "Auto Sync");
+            }
+            if let Some(slider) = commit.slider_reset {
+                if open_is_raw || target_is_raw {
+                    return if selected.contains(slider.key) {
+                        cx.doc.reset_slider_filtered(target_id, slider, Some(&selected), "Auto Sync")
+                    } else {
+                        Ok(ResetOutcome::Unchanged)
+                    };
+                }
+            }
+            if changes.is_empty() && panels.is_empty() {
+                return Ok(ResetOutcome::Unchanged);
+            }
             let target = cx.doc.stored_settings_of(target_id)?;
             let value = auto_synced_with_lenses(
                 &changes,
@@ -451,15 +564,44 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
                 &cx.doc.photo_info(target_id),
                 loaded_lenses(cx),
             )?;
-            changed.extend(cx.doc.edit_photos_changed(&[target_id], &[value], "Auto Sync")?);
+            let wrote = cx.doc.edit_photos_changed(&[target_id], &[value], "Auto Sync")?;
+            Ok(if wrote.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+        })();
+        match outcome {
+            Ok(ResetOutcome::Changed) => changed.push(target_id),
+            Ok(ResetOutcome::Unchanged) => {}
+            Ok(ResetOutcome::Waiting) => waiting.push(target_id),
+            Ok(ResetOutcome::ChangedAndWaiting) => {
+                changed.push(target_id);
+                waiting.push(target_id);
+            }
+            Err(error) if error == "photo not found" => {}
+            Err(error) => {
+                first_error = Some(error);
+                break;
+            }
         }
-        Ok(())
-    })();
+    }
+    cx.state::<SyncState>().syncing = false;
+    if !waiting.is_empty() {
+        cx.doc.track_reset_batch("Auto Sync", &changed, &waiting, &[]);
+        if let Some(error) = first_error {
+            if changed.len() > 1 {
+                super::edit::batch_status(cx, "Auto Sync", &changed);
+                return Err(format!("{} · {}", tr(&error), cx.status()));
+            }
+            return Err(error);
+        }
+        super::edit::waiting_reset_status(cx, "Auto Sync", &changed, waiting.len(), &[]);
+        return Ok(());
+    }
     if changed.len() > 1 {
         super::edit::batch_status(cx, "Auto Sync", &changed);
     }
-    cx.state::<SyncState>().syncing = false;
-    result.map_err(|error: String| if changed.len() > 1 { format!("{} · {}", tr(&error), cx.status()) } else { error })
+    if let Some(error) = first_error {
+        return Err(if changed.len() > 1 { format!("{} · {}", tr(&error), cx.status()) } else { error });
+    }
+    Ok(())
 }
 
 /// Fit a native preset amount to the receiving photo using its current copy groups.
@@ -482,6 +624,7 @@ pub fn after_flush(cx: &mut AppContext) {
     let current = cx.doc.current_id();
     {
         let state = cx.state::<SyncState>();
+        state.sync_auto_epoch();
         if current != 0 && current != state.seen {
             if state.seen != 0 {
                 state.previous = Some(state.seen);
@@ -534,17 +677,44 @@ fn previous(cx: &mut AppContext, _: &Invocation) {
 pub fn reset_photos(cx: &mut AppContext) -> Result<usize, String> {
     commit_pending(cx);
     let ids = selected_ids(cx);
-    let defaults = grainy_core::defaults();
-    super::edit::edit_each(cx, &ids, "보정 초기화", |_, _, mut value| {
-        value.0.remove("ai_denoise");
-        for key in grainy_core::settings::OPTIONAL_KEYS {
-            value.0.remove(*key);
+    let mut changed = Vec::new();
+    let mut waiting = Vec::new();
+    let mut first_error: Option<String> = None;
+    for &id in &ids {
+        match cx.doc.reset_photo(id, "보정 초기화") {
+            Ok(ResetOutcome::Changed) => changed.push(id),
+            Ok(ResetOutcome::Unchanged) => {}
+            Ok(ResetOutcome::Waiting) => waiting.push(id),
+            Ok(ResetOutcome::ChangedAndWaiting) => {
+                changed.push(id);
+                waiting.push(id);
+            }
+            Err(error) if error == "photo not found" => {}
+            Err(error) => {
+                first_error = Some(error);
+                break;
+            }
         }
-        for (key, v) in &defaults.0 {
-            value.0.insert(key.clone(), v.clone());
+    }
+    if !waiting.is_empty() {
+        cx.doc.track_reset_batch("보정 초기화", &changed, &waiting, &[]);
+        if let Some(error) = first_error {
+            if changed.is_empty() {
+                return Err(error);
+            }
+            super::edit::batch_status(cx, "보정 초기화", &changed);
+            return Err(format!("{} · {}", tr(&error), cx.status()));
         }
-        Ok(value)
-    })?;
+        super::edit::waiting_reset_status(cx, "보정 초기화", &changed, waiting.len(), &[]);
+    } else if let Some(error) = first_error {
+        if changed.is_empty() {
+            return Err(error);
+        }
+        super::edit::batch_status(cx, "보정 초기화", &changed);
+        return Err(format!("{} · {}", tr(&error), cx.status()));
+    } else {
+        super::edit::batch_status(cx, "보정 초기화", &changed);
+    }
     cx.before = false;
     Ok(ids.len())
 }

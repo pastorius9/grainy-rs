@@ -550,6 +550,8 @@ struct Source {
     load_limit: usize,
     /// A completed neighbour resize, tied to this decoded source and exact fitted long side.
     prefetched_view: Option<Arc<PrefetchedView>>,
+    /// Linear-DNG classification read from the original file during background decode.
+    linear_raw: Option<bool>,
 }
 
 impl Source {
@@ -614,18 +616,20 @@ fn load(
     // Associate pixels with the file observed before decode, even if an editor saves mid-read.
     let key = LoadSettings::new(path, settings);
     let load_limit = if offline.is_some() { usize::MAX } else { max_size.unwrap_or(usize::MAX) };
+    let from_original = offline.is_none();
     let loaded = match offline {
         Some((directory, id)) => offline_photo(&directory, id, settings)?,
         None if max_size.is_none() => {
             let (photo, metadata) =
                 grainy_engine::files::load_full_preview(path, settings).map_err(|e| e.to_string())?;
-            return Ok(loaded_source(path, key, token, resolution, load_limit, photo, metadata));
+            return Ok(loaded_source(path, key, token, resolution, load_limit, photo, metadata, true));
         }
         None => load_photo(path, max_size, settings).map_err(|e| e.to_string())?,
     };
-    Ok(loaded_source(path, key, token, resolution, load_limit, Arc::new(loaded.photo), loaded.metadata))
+    Ok(loaded_source(path, key, token, resolution, load_limit, Arc::new(loaded.photo), loaded.metadata, from_original))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn loaded_source(
     path: &Path,
     load_settings: LoadSettings,
@@ -634,12 +638,27 @@ fn loaded_source(
     load_limit: usize,
     photo: Arc<Photo>,
     metadata: grainy_codecs::Metadata,
+    from_original: bool,
 ) -> Source {
     let (h, w, _) = photo.pixels().dim();
     let size = |key: &str, fallback: usize| {
         metadata.get(key).and_then(serde_json::Value::as_u64).map_or(fallback as u32, |v| v as u32)
     };
     let original = (size("width", w), size("height", h));
+    let is_offline = metadata.get("offline_preview").is_some_and(grainy_core::settings::truthy);
+    let linear_raw = if from_original && !is_offline && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"))
+    {
+        let fp = crate::document::catalog::origin::fingerprint_of_map(&metadata);
+        crate::document::catalog::origin::cached_dng_linear(path, fp).or_else(|| {
+            let kind = grainy_raw::raw_defaults::dng_linear_kind(path);
+            if let Some(linear) = kind {
+                crate::document::catalog::origin::remember_dng_linear(path, fp, linear);
+            }
+            kind
+        })
+    } else {
+        None
+    };
     Source {
         path: path.to_path_buf(),
         resolution,
@@ -649,6 +668,7 @@ fn loaded_source(
         original,
         load_limit,
         prefetched_view: None,
+        linear_raw,
     }
 }
 
@@ -786,6 +806,7 @@ impl PreviewState {
             original: parent.original,
             load_limit: long,
             prefetched_view: None,
+            linear_raw: parent.linear_raw,
         };
         self.reduced = Some((parent.token, long, source));
         Ok(())
@@ -837,6 +858,7 @@ impl PreviewState {
                 PREVIEW_SIZE,
                 Arc::new(loaded.photo),
                 loaded.metadata,
+                true,
             )
         } else if job.resolution == Resolution::Full && offline.is_none() {
             let slot = self.zoom_source.take();
@@ -848,7 +870,7 @@ impl PreviewState {
             match prepared {
                 Some((photo, metadata)) => {
                     grainy_core::timing::preview_event("prepared_hit", job.id);
-                    loaded_source(&job.path, key, self.tokens, job.resolution, usize::MAX, photo, metadata)
+                    loaded_source(&job.path, key, self.tokens, job.resolution, usize::MAX, photo, metadata, true)
                 }
                 None => {
                     grainy_core::timing::preview_event("foreground_decode", job.id);
@@ -1051,6 +1073,7 @@ impl PreviewState {
                 gpu: None,
                 tile_uv: None,
                 full_size: (shown.width, shown.height),
+                linear_raw: source.linear_raw,
             });
         }
         options.output = Output::Working;
@@ -1077,6 +1100,7 @@ impl PreviewState {
                         gpu: None,
                         tile_uv: None,
                         full_size: (width, height),
+                        linear_raw: source.linear_raw,
                     });
                 }
             }
@@ -1129,6 +1153,7 @@ impl PreviewState {
                     gpu: Some(preview),
                     tile_uv,
                     full_size,
+                    linear_raw: source.linear_raw,
                 });
             }
             Some(Ok(crate::gpu_worker::PreviewGpuOutput::Host(image))) => {
@@ -1207,6 +1232,7 @@ impl PreviewState {
             gpu: None,
             tile_uv: None,
             full_size: (converted.width, converted.height),
+            linear_raw: source.linear_raw,
         })
     }
 }
@@ -1232,6 +1258,7 @@ fn a_neighbours_prepared_fit_matches_only_its_exact_view_size() {
         PREVIEW_SIZE,
         original.clone(),
         Default::default(),
+        false,
     ));
     state.tokens = 1;
     state.sources[0].prefetched_view = Some(hint.clone());
@@ -1263,6 +1290,7 @@ fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
             original: (257, 193),
             load_limit: PREVIEW_SIZE,
             prefetched_view: None,
+            linear_raw: None,
         });
     }
     let profile = grainy_cms::profile("Display P3").unwrap();

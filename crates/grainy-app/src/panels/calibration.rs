@@ -122,15 +122,13 @@ pub fn profile_box(ui: &mut Ui, cx: &mut AppContext) {
     if cx.settings().bool("dcp_profile") {
         let spec = &crate::adjustments::DCP_AMOUNT;
         let value = cx.settings().f64(spec.key);
-        let origin = cx.edit_state().origin().f64(spec.key);
+        let origin = cx.edit_state().scalar_origin(spec);
         let event = crate::widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, true);
         if let Some(next) = event.set {
-            cx.doc.edit_mut().set(spec.key, next);
+            cx.doc.edit_mut().set_control(spec.key, next, event.reset);
             cx.before = false;
         }
-        if event.commit {
-            cx.doc.edit_mut().commit("DCP 프로파일");
-        }
+        cx.doc.edit_mut().finish_slider("DCP 프로파일", event, spec, crate::state::SliderPart::Scalar);
     }
 }
 
@@ -163,12 +161,9 @@ pub fn raw_white_balance(ui: &mut Ui, cx: &mut AppContext) {
     let key = (cx.document_generation, cx.doc.current_id(), cx.doc.edit().version(), camera.is_some());
     if cx.state::<WhiteDisplay>().key != Some(key) {
         let shown = raw::display_raw_white(cx.settings(), raw::source_info(cx.settings(), camera.as_ref()));
-        let mut base = cx.edit_state().origin().clone();
-        if base.str("raw_mode") == "legacy" && enabled {
-            base.set("raw_mode", "as_shot");
-        }
-        let origin =
-            raw::display_raw_white(&base, camera.as_ref()).unwrap_or((base.f64("raw_kelvin"), base.f64("raw_tint")));
+        let base = cx.edit_state().origin();
+        let origin = raw::display_raw_white(base, raw::source_info(base, camera.as_ref()))
+            .unwrap_or((base.f64("raw_kelvin"), base.f64("raw_tint")));
         *cx.state::<WhiteDisplay>() = WhiteDisplay { key: Some(key), shown, origin };
     }
     let shown = cx.state::<WhiteDisplay>().shown;
@@ -177,16 +172,24 @@ pub fn raw_white_balance(ui: &mut Ui, cx: &mut AppContext) {
         let value = if spec.key == "raw_kelvin" { displayed.0 } else { displayed.1 };
         let origin = cx.state::<WhiteDisplay>().origin;
         let base = if spec.key == "raw_kelvin" { origin.0 } else { origin.1 };
-        let event = widgets::meter(ui, spec.key, &tr(spec.label), spec, value, base, enabled);
-        if let Some(new) = event.set {
+        let camera_white = |mode: &str| matches!(mode, "as_shot" | "daylight" | "sample");
+        let awaiting_white =
+            camera.is_none() && (camera_white(&current) || camera_white(cx.edit_state().origin().str("raw_mode")));
+        let mut reference = cx.edit_state().meter_origin(spec, base);
+        if awaiting_white {
+            reference.start = value;
+        }
+        let event = widgets::meter(ui, spec.key, &tr(spec.label), spec, value, reference, enabled);
+        if event.reset && cx.edit_state().raw_origin().is_some() {
+            raw::reset_white_control(cx.doc.edit_mut(), spec.key);
+            cx.before = false;
+        } else if let Some(new) = event.set {
             // The other slider keeps what it shows (`control.slider.value()` of both).
             let (kelvin, tint) = if spec.key == "raw_kelvin" { (new, displayed.1) } else { (displayed.0, new) };
             raw::raw_temperature_changed(cx.doc.edit_mut(), kelvin, tint);
             cx.before = false;
         }
-        if event.commit {
-            cx.doc.edit_mut().commit("보정 변경");
-        }
+        cx.doc.edit_mut().finish_slider("보정 변경", event, spec, crate::state::SliderPart::White);
     }
 }
 
@@ -225,15 +228,13 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     crate::dialogs::creative::browser(cx, ui);
     let spec = &crate::adjustments::SHADOWS_TINT;
     let value = cx.settings().f64(spec.key);
-    let origin = cx.edit_state().origin().f64(spec.key);
+    let origin = cx.edit_state().scalar_origin(spec);
     let event = crate::widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, true);
     if let Some(next) = event.set {
-        cx.doc.edit_mut().set(spec.key, next);
+        cx.doc.edit_mut().set_control(spec.key, next, event.reset);
         cx.before = false;
     }
-    if event.commit {
-        cx.doc.edit_mut().commit("그림자 색조");
-    }
+    cx.doc.edit_mut().finish_slider("그림자 색조", event, spec, crate::state::SliderPart::Scalar);
     for (i, title) in ["빨강 원색 보정", "초록 원색 보정", "파랑 원색 보정"].iter().enumerate() {
         widgets::muted(ui, &tr(title));
         for (j, name) in ["색상", "채도"].iter().enumerate() {

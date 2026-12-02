@@ -60,6 +60,37 @@ pub fn shown_default(key: &str) -> f64 {
     }
 }
 
+/// Match the sampled colour when removing another point has shifted its index.
+pub(crate) fn import_point(edit: &EditState, index: usize) -> Option<&Value> {
+    let points = edit.raw_origin()?.value("point_colors").as_array()?;
+    let rgb = edit.settings().value("point_colors").get(index)?.get("rgb")?;
+    let same = |p: &&Value| p.get("rgb").is_some_and(|v| crate::state::display_eq(v, rgb));
+    if let Some(point) = points.get(index).filter(same) {
+        return Some(point);
+    }
+    let mut matches = points.iter().filter(same);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+pub(crate) fn restore_component(edit: &mut EditState, index: usize, key: &str) {
+    let Some(base) = import_point(edit, index) else { return };
+    let mut list = points(edit.settings());
+    let Some(point) = list[index].as_object_mut() else { return };
+    if let Some(value) = base.get(key) {
+        point.insert(key.to_owned(), value.clone());
+    } else {
+        point.remove(key);
+    }
+    // Moving a range upgrades a version-one point. Restore its original representation
+    // once all six controls are back, including the implicit lightness range of one.
+    let shown = |point: &Value, k: &str| point[k].as_f64().unwrap_or_else(|| shown_default(k));
+    if CONTROLS.iter().all(|(k, ..)| crate::state::same_number(shown(&list[index], k), shown(base, k))) {
+        list[index] = base.clone();
+    }
+    edit.set_control("point_colors", Value::Array(list), true);
+}
+
 // ---- the list of points ------------------------------------------------------------------------------------------
 
 /// The photo's point colours (`settings['point_colors']`).

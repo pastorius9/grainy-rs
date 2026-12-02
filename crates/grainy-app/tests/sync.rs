@@ -260,6 +260,15 @@ fn run_session(name: &str) {
     let session = &meta["sessions"][name];
     let (dir, mut cx) = golden_library(&format!("sync-{name}"));
     let path = dir.join("catalog.sqlite");
+    let adapt_raw_reset = |cx: &AppContext, mut expected: Value| {
+        // Python Grainy / 0.7.0 reset RAW photo 5 (`r2.nef`) to general defaults; RAW reset
+        // now restores its calculated RAW development while non-RAW photos stay identical.
+        let info = cx.doc.photo_info(5);
+        let path = Path::new("Z:\\GrainySync\\r2.nef");
+        let (raw_base, _) = grainy_raw::raw_defaults::resolve(&info, &[], Some(path), None).unwrap();
+        expected["photos"]["5"]["settings"] = sparse(&Value::Object(raw_base.0));
+        expected
+    };
     let mut steps = session["steps"].as_array().unwrap().iter();
     let mut chosen = false;
     for step in session["script"].as_array().unwrap() {
@@ -268,7 +277,11 @@ fn run_session(name: &str) {
             cx.doc.edit_mut().commit("보정 변경");
             frame(&mut cx);
             let label = a[1].as_str().unwrap();
-            equal(&project(&path), &session["checkpoints"][label], label);
+            let mut expected = session["checkpoints"][label].clone();
+            if matches!(label, "reset" | "reset_undo_open") {
+                expected = adapt_raw_reset(&cx, expected);
+            }
+            equal(&project(&path), &expected, label);
             println!("checkpoint {label}: the catalogue equals the oracle's");
             continue;
         }
@@ -301,7 +314,11 @@ fn run_session(name: &str) {
     }
     cx.doc.edit_mut().commit("보정 변경");
     frame(&mut cx);
-    equal(&project(&path), &session["final"], "final");
+    let mut final_expected = session["final"].clone();
+    if name == "main" {
+        final_expected = adapt_raw_reset(&cx, final_expected);
+    }
+    equal(&project(&path), &final_expected, "final");
 }
 
 #[test]

@@ -100,14 +100,14 @@ fn body(ui: &mut Ui, cx: &mut AppContext) {
     ];
     let active_color = cx.state::<TargetedAdjust>().hsl_color.min(7);
     let mut picked_swatch = None;
-    let settings_hsl = cx.settings().clone();
+    let edit = cx.edit_state();
     ui.horizontal(|ui| {
         let gap = 4.0;
         let each = ((width - gap * 7.0) / 8.0).max(16.0);
         ui.spacing_mut().item_spacing.x = gap;
         for (i, swatch) in swatches.into_iter().enumerate() {
             let (rect, resp) = ui.allocate_exact_size(eframe::egui::vec2(each, 16.0), eframe::egui::Sense::click());
-            let edited = shown_hsl(&settings_hsl, i).iter().any(|v| v.abs() > 0.01);
+            let edited = !crate::state::display_eq(&edit.settings().value("hsl")[i], &edit.origin().value("hsl")[i]);
             let painter = ui.painter();
             painter.circle_filled(rect.center(), 5.5, swatch);
             if i == active_color {
@@ -196,20 +196,29 @@ fn point_colors(ui: &mut Ui, cx: &mut AppContext, width: f32) {
 
     // The six sliders (`point_controls`).
     let (values, enabled) = cx.state::<PointColors>().shown(&settings);
+    let point_index = usize::try_from(cx.state::<PointColors>().index).ok();
     for (i, (key, label, ..)) in CONTROLS.iter().enumerate() {
         let spec = point_spec(i);
-        let event = widgets::adjustment_row(ui, &format!("point.{key}"), &tr(label), &spec, values[i], enabled);
+        let imported = point_index.and_then(|i| point_color::import_point(cx.edit_state(), i));
+        let start = imported.map_or_else(
+            || spec.reset_value(),
+            |point| point[*key].as_f64().unwrap_or_else(|| point_color::shown_default(key)),
+        );
+        let event = widgets::meter(ui, &format!("point.{key}"), &tr(label), &spec, values[i], start, enabled);
         if let Some(value) = event.set {
             // A slider emits only when its position moves.
-            if has_photo && spec.position(value) != spec.position(values[i]) {
+            if let Some(index) = point_index.filter(|_| has_photo && event.reset && imported.is_some()) {
+                point_color::restore_component(cx.doc.edit_mut(), index, key);
+                cx.set_before(false);
+            } else if has_photo && !crate::state::same_number(value, values[i]) {
                 let state = std::mem::take(cx.state::<PointColors>());
                 state.changed(cx.doc.edit_mut(), key, value);
                 *cx.state::<PointColors>() = state;
                 cx.set_before(false);
             }
         }
-        if event.commit && has_photo {
-            cx.doc.edit_mut().commit("보정 변경");
+        if let Some(index) = point_index.filter(|_| has_photo) {
+            cx.doc.edit_mut().finish_slider("보정 변경", event, &spec, crate::state::SliderPart::Point(index, key));
         }
     }
     if Button::new(&tr("선택 색상 제거")).width(width).show(ui).clicked() && has_photo {

@@ -246,11 +246,7 @@ pub fn payload_columns(
         result.push((
             "preferences",
             "value",
-            if all_preferences {
-                ""
-            } else {
-                " WHERE key LIKE 'undo:%' OR key GLOB 'raw_import_origin:*' OR key='raw_defaults_v1'"
-            },
+            if all_preferences { "" } else { " WHERE key LIKE 'undo:%' OR key='raw_defaults_v1'" },
         ));
     }
     Ok(result)

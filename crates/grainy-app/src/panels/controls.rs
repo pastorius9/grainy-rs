@@ -32,9 +32,16 @@ impl AppContext {
     /// One slider row on its settings key: live values while dragging, one undo step when released.
     pub fn slider(&mut self, ui: &mut Ui, spec: &Spec, enabled: bool) {
         let value = self.settings().f64(spec.key);
-        let origin = self.edit_state().origin().f64(spec.key);
+        let unknown_exposure = spec.key == "exposure" && self.edit_state().pending_exposure.is_some();
+        let origin = if unknown_exposure { value.into() } else { self.edit_state().scalar_origin(spec) };
         let event = widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, enabled);
-        self.apply_row(spec.key, event);
+        if unknown_exposure && event.reset {
+            let slider = crate::state::SliderReset::scalar(spec);
+            crate::commands::edit::reset_open_slider(self, slider, "보정 변경");
+            self.before = false;
+            return;
+        }
+        self.apply_slider(spec, event);
     }
 
     /// A slider on `key[index]` or `key[index][column]`.
@@ -51,7 +58,8 @@ impl AppContext {
         };
         let base = &self.edit_state().origin().value(spec.key)[index];
         let origin = column.map_or(base, |c| &base[c]).as_f64().unwrap_or_default();
-        let event = widgets::meter(ui, &id, &tr(label), spec, value, origin, true);
+        let event =
+            widgets::meter(ui, &id, &tr(label), spec, value, self.edit_state().meter_origin(spec, origin), true);
         if let Some(new) = event.set {
             let mut list = list.clone();
             let slot = match column {
@@ -60,13 +68,11 @@ impl AppContext {
             };
             if let Some(slot) = slot {
                 *slot = Value::from(new);
-                self.doc.edit_mut().set(spec.key, list);
+                self.doc.edit_mut().set_control(spec.key, list, event.reset);
                 self.before = false;
             }
         }
-        if event.commit {
-            self.doc.edit_mut().commit("보정 변경");
-        }
+        self.doc.edit_mut().finish_slider("보정 변경", event, spec, crate::state::SliderPart::List(index, column));
     }
 
     /// A check box on a boolean settings key: one undo step.

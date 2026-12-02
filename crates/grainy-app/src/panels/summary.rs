@@ -71,19 +71,23 @@ pub(super) fn for_photo(cx: &mut AppContext) -> Arc<Panels> {
     let key = (cx.document_generation, cx.doc.current_id(), cx.edit_state().version(), grainy_i18n::language());
     if cx.state::<Cache>().key != Some(key) {
         let mut panels = Panels::new();
-        for (key, value) in cx.edit_state().changed_values() {
-            let panel = match key.as_str() {
-                "negative" | "negative_range" | "negative_density" | "negative_base" | "negative_peak" | "raw_mode"
-                | "raw_kelvin" | "raw_tint" | "raw_neutral" | "dcp_profile" | "dcp_amount" => "basic",
-                "hdr" | "dcp_huesat" | "dcp_look" | "dcp_tone" | "dcp_exposure" | "embedded_gain_map" => "basic",
-                "working_space" | "creative_profile" | "profile_amount" => "calibration",
-                other => match super::owner(other) {
-                    Some(panel) => panel,
-                    None => continue,
-                },
-            };
+        let edit = cx.edit_state();
+        for (key, value) in edit.changed_values() {
+            if key == "panels_off" {
+                // Disabled panels already show their switch state in the header.
+                for (panel, _) in super::PANELS {
+                    if super::is_on(edit.settings(), panel) && !super::is_on(edit.origin(), panel) {
+                        panels.entry(panel).or_default().push(tr("패널 켜짐"));
+                    }
+                }
+                continue;
+            }
+            if key == "detail_version" && edit.changed_values().contains_key("tone_version") {
+                continue;
+            }
+            let Some(panel) = super::table::develop_owner(key) else { continue };
             let list = panels.entry(panel).or_default();
-            describe(list, key, value, cx.edit_state());
+            describe(list, key, value, edit);
         }
         *cx.state::<Cache>() = Cache { key: Some(key), panels: Arc::new(panels), headers: Default::default() };
     }
@@ -95,7 +99,7 @@ fn describe(out: &mut Vec<String>, key: &str, value: &Value, edit: &EditState) {
         let origin = edit.origin().value(key);
         for (i, color) in super::mixer::COLOURS.iter().enumerate() {
             for (j, label) in super::mixer::COLUMNS.iter().enumerate() {
-                if !crate::state::py_eq(&value[i][j], &origin[i][j]) {
+                if !crate::state::display_eq(&value[i][j], &origin[i][j]) {
                     let v = value[i][j].as_f64().unwrap_or_default();
                     out.push(format!("{} {} {v:+}", tr(color), tr(label)));
                 }
@@ -122,6 +126,7 @@ fn describe(out: &mut Vec<String>, key: &str, value: &Value, edit: &EditState) {
         "monochrome" => "흑백",
         "negative" | "negative_base" | "negative_peak" => "네거티브",
         "raw_mode" | "raw_neutral" | "kelvin_enabled" => "화이트 밸런스",
+        "tone_version" | "detail_version" => "프로세스 버전",
         "working_space" => "작업 색공간",
         "tone_mapping" => "톤 매핑",
         "ai_denoise" => "AI 노이즈 제거",

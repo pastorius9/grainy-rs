@@ -182,7 +182,11 @@ impl ToneCurve {
 
     /// Port of `mouseDoubleClickEvent`: back to the identity curve.
     pub fn double_click(&mut self) -> Vec<Signal> {
-        self.set_points(&DEFAULT_POINTS);
+        self.reset_to(&DEFAULT_POINTS)
+    }
+
+    fn reset_to(&mut self, origin: &[[f64; 2]]) -> Vec<Signal> {
+        self.set_points(origin);
         vec![Signal::Changed(self.points.clone()), Signal::Committed]
     }
 
@@ -245,7 +249,7 @@ pub struct CurveEditor {
 /// Draws the editor at the full width of `ui` showing `points` (unless a point is being dragged), feeds it this
 /// frame's pointer events and returns the signals in the order the widget emitted them.
 pub fn show(ui: &mut Ui, editor: &mut CurveEditor, points: &[[f64; 2]], hdr: bool) -> Vec<Signal> {
-    editor_ui(ui, editor, points, hdr, None, false)
+    editor_ui(ui, editor, points, hdr, None, None)
 }
 
 pub(crate) fn develop_editor(
@@ -254,8 +258,9 @@ pub(crate) fn develop_editor(
     points: &[[f64; 2]],
     hdr: bool,
     histogram: Option<&[u32; 128]>,
+    origin: &[[f64; 2]],
 ) -> Vec<Signal> {
-    editor_ui(ui, editor, points, hdr, histogram, true)
+    editor_ui(ui, editor, points, hdr, histogram, Some(origin))
 }
 
 fn editor_ui(
@@ -264,8 +269,9 @@ fn editor_ui(
     points: &[[f64; 2]],
     hdr: bool,
     histogram: Option<&[u32; 128]>,
-    numeric: bool,
+    origin: Option<&[[f64; 2]]>,
 ) -> Vec<Signal> {
+    let numeric = origin.is_some();
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), Sense::click_and_drag());
     let response = response.on_hover_text(tr("점을 위아래로 드래그해 톤을 조정합니다. 더블클릭: 초기화"));
@@ -310,7 +316,7 @@ fn editor_ui(
         signals.extend(model.release());
     }
     if response.double_clicked_by(PointerButton::Primary) && !modifiers.any() {
-        signals.extend(model.double_click());
+        signals.extend(model.reset_to(origin.unwrap_or(&DEFAULT_POINTS)));
         editor.selected = None;
     }
     paint(ui, rect, model, histogram, editor.selected.filter(|_| numeric));

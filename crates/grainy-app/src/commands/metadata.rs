@@ -334,6 +334,14 @@ pub fn filter_keyword(cx: &mut AppContext, path: &str) {
 /// The new stored metadata of every photo the file's EXIF could be read for, and how many could not
 /// (`refresh_metadata`'s `work`): the stored dictionary with the file's values over it. Videos are skipped.
 pub fn refresh_rows(catalog: &Catalog, cancelled: &dyn Fn() -> bool) -> Result<(Vec<(i64, Value)>, usize), String> {
+    let (rows, failures) = refresh_rows_with_paths(catalog, cancelled)?;
+    Ok((rows.into_iter().map(|(id, _, info)| (id, info)).collect(), failures))
+}
+
+type RefreshedRows = Vec<(i64, String, Value)>;
+
+fn refresh_rows_with_paths(catalog: &Catalog, cancelled: &dyn Fn() -> bool) -> Result<(RefreshedRows, usize), String> {
+    use crate::document::catalog::origin;
     let photos = catalog.photos().map_err(|e| e.to_string())?;
     let mut results = Vec::new();
     let mut failures = 0;
@@ -342,7 +350,8 @@ pub fn refresh_rows(catalog: &Catalog, cancelled: &dyn Fn() -> bool) -> Result<(
             break;
         }
         let path = photo["path"].as_str().unwrap_or("");
-        let ext = std::path::Path::new(path).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase()));
+        let path_ref = std::path::Path::new(path);
+        let ext = path_ref.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase()));
         if ext.is_some_and(|e| [".mp4", ".mov", ".avi", ".mkv", ".m4v"].contains(&e.as_str())) {
             continue;
         }
@@ -351,7 +360,21 @@ pub fn refresh_rows(catalog: &Catalog, cancelled: &dyn Fn() -> bool) -> Result<(
         match (stored, read) {
             (Ok(Value::Object(mut info)), Ok(read)) => {
                 info.extend(read);
-                results.push((photo["id"].as_i64().unwrap_or(0), Value::Object(info)));
+                if !origin::is_dng_path(path_ref) {
+                    info.shift_remove("linear_raw");
+                } else {
+                    origin::forget_dng_path(path_ref);
+                    match grainy_raw::raw_defaults::dng_linear_kind(path_ref) {
+                        Some(linear) => {
+                            origin::remember_dng_linear(path_ref, origin::file_fingerprint(path_ref), linear);
+                            info.insert("linear_raw".into(), Value::Bool(linear));
+                        }
+                        None => {
+                            info.shift_remove("linear_raw");
+                        }
+                    }
+                }
+                results.push((photo["id"].as_i64().unwrap_or(0), path.to_owned(), Value::Object(info)));
             }
             _ => failures += 1,
         }
@@ -373,6 +396,22 @@ pub fn store_rows(catalog: &Catalog, rows: &[(i64, Value)]) -> Result<usize, Str
         })
         .map_err(|e| e.to_string())?;
     Ok(rows.len())
+}
+
+fn store_rows_for_paths(catalog: &Catalog, rows: &[(i64, String, Value)]) -> Result<usize, String> {
+    let mut updated = 0usize;
+    catalog
+        .transaction(|| {
+            for (id, path, info) in rows {
+                updated += catalog.connection().execute(
+                    "UPDATE photos SET metadata=? WHERE id=? AND path=?",
+                    params![grainy_catalog::json::dumps(info, true, false, false), id, path],
+                )?;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(updated)
 }
 
 // ---- commands -------------------------------------------------------------------------------------------------
@@ -432,15 +471,15 @@ fn keywords(cx: &mut AppContext, invocation: &Invocation) {
 fn refresh(cx: &mut AppContext, _: &Invocation) {
     let Some(folder) = cx.doc.library_folder() else { return };
     let source = folder.clone();
-    cx.jobs.spawn(
+    cx.spawn_document_job(
         "metadata_refresh",
         tr("전체 EXIF 메타데이터 새로 읽기"),
         move |handle| {
             let catalog = Catalog::open_reader(&source).map_err(|e| e.to_string())?;
             handle.progress(0, 1, tr("전체 EXIF 메타데이터 새로 읽기"));
-            refresh_rows(&catalog, &|| handle.cancelled())
+            refresh_rows_with_paths(&catalog, &|| handle.cancelled())
         },
-        move |cx: &mut AppContext, result: Result<(Vec<(i64, Value)>, usize), String>| {
+        move |cx: &mut AppContext, result: Result<(RefreshedRows, usize), String>| {
             // Another library may be open by now.
             if cx.doc.library_folder().as_deref() != Some(folder.as_path()) {
                 return;
@@ -450,8 +489,11 @@ fn refresh(cx: &mut AppContext, _: &Invocation) {
                 Err(message) => return failed(cx, &message),
             };
             let Some(catalog) = cx.doc.metadata_catalog() else { return };
-            match store_rows(catalog, &rows) {
+            match store_rows_for_paths(catalog, &rows) {
                 Ok(count) => {
+                    let refreshed_ids: Vec<u64> = rows.iter().map(|(id, _, _)| *id as u64).collect();
+                    cx.doc.cancel_deferred_for_metadata(&refreshed_ids);
+                    cx.doc.reload_open_origin();
                     changed(cx);
                     cx.status = tr_with(
                         "메타데이터 {0}장 갱신 · 읽을 수 없음 {1}장",

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use grainy_core::{normalized, Settings};
 use serde_json::{Map, Value};
 
-use crate::document::{has_extension, Document, HistoryEntry, Kind, LabelField, PhotoEntry};
+use crate::document::{has_extension, Document, HistoryEntry, Kind, LabelField, PhotoEntry, ResetOutcome};
 use crate::state::{Commit, EditState};
 
 /// Whether a path is a photo file Grainy opens (`engine.IMAGE_EXTENSIONS`: RAW and ordinary images).
@@ -111,7 +111,11 @@ impl Session {
             }
             self.next_id += 1;
             self.photos.push(PhotoEntry::new(self.next_id, path));
-            self.edits.push(EditState::default());
+            let mut edit = EditState::default();
+            if self.photos.last().is_some_and(PhotoEntry::is_raw) {
+                edit.set_origin(edit.settings().clone());
+            }
+            self.edits.push(edit);
             added += 1;
         }
         if self.current.is_none() && !self.photos.is_empty() {
@@ -419,6 +423,79 @@ impl Document for Session {
         Ok(self.settings_of(index).clone())
     }
 
+    fn reset_photo(&mut self, id: u64, label: &str) -> Result<ResetOutcome, String> {
+        let index = self.index_of(id).ok_or("photo not found")?;
+        let is_current = self.current == Some(index);
+        let edit = self.edit_of_mut(index);
+        if let Some(base) = edit.raw_origin().cloned() {
+            let changed = edit.reset_to(base, label);
+            if !is_current {
+                edit.take_journal();
+                edit.take_commits();
+            }
+            Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
+        } else {
+            let changed = self.edit_photos_changed(&[id], &[grainy_core::defaults()], label)?;
+            Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+        }
+    }
+
+    fn reset_photo_keys(
+        &mut self,
+        id: u64,
+        keys: &[String],
+        panels: &[&'static str],
+        _moved_panels: &[&'static str],
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        let index = self.index_of(id).ok_or("photo not found")?;
+        let is_current = self.current == Some(index);
+        let is_raw = self.edit_of(index).raw_origin().is_some();
+        let base = self.edit_of(index).raw_origin().cloned().unwrap_or_else(grainy_core::defaults);
+        let base = crate::state::full_reset_settings(base);
+        let own = self.settings_of(index).clone();
+        let next = crate::document::apply_reset_keys(&own, &base, keys, panels);
+        if is_raw {
+            if crate::state::settings_eq(&own, &next) {
+                return Ok(ResetOutcome::Unchanged);
+            }
+            let edit = self.edit_of_mut(index);
+            edit.replace(next, label);
+            if !is_current {
+                edit.take_journal();
+                edit.take_commits();
+            }
+            Ok(ResetOutcome::Changed)
+        } else {
+            let changed = self.edit_photos_changed(&[id], &[next], label)?;
+            Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
+        }
+    }
+
+    fn reset_slider_filtered(
+        &mut self,
+        id: u64,
+        slider: crate::state::SliderReset,
+        allowed: Option<&BTreeSet<String>>,
+        label: &str,
+    ) -> Result<ResetOutcome, String> {
+        let index = self.index_of(id).ok_or("photo not found")?;
+        let is_current = self.current == Some(index);
+        let edit = self.edit_of_mut(index);
+        edit.commit("보정 변경");
+        slider.apply_allowed(edit, allowed);
+        let changed = edit.commit(label);
+        if is_current {
+            if changed {
+                edit.mark_last_commit_slider(slider);
+            }
+        } else {
+            edit.take_journal();
+            edit.take_commits();
+        }
+        Ok(if changed { ResetOutcome::Changed } else { ResetOutcome::Unchanged })
+    }
+
     fn edit_photos_changed(&mut self, ids: &[u64], settings: &[Settings], label: &str) -> Result<Vec<u64>, String> {
         if ids.len() != settings.len() {
             return Err("일괄 보정 대상이 올바르지 않습니다.".into());
@@ -426,12 +503,17 @@ impl Document for Session {
         let mut changed = Vec::new();
         for (&id, value) in ids.iter().zip(settings) {
             let index = self.index_of(id).ok_or("photo not found")?;
+            let is_current = self.current == Some(index);
             let value = crate::commands::sync::fitted(value, &Document::photo_info(self, id))?;
             let edit = self.edit_of_mut(index);
             if !crate::state::settings_eq(edit.settings(), &value) {
                 changed.push(id);
             }
             edit.replace(value, label);
+            if !is_current {
+                edit.take_journal();
+                edit.take_commits();
+            }
         }
         Ok(changed)
     }

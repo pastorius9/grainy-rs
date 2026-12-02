@@ -108,7 +108,7 @@ pub struct ColumnState {
     /// The tree (`refresh_folder_tree`).
     pub nodes: Vec<TreeNode>,
     scan: Scan,
-    activated: u64,
+    activated: Option<(u64, u64, std::path::PathBuf)>,
     metadata_sent: bool,
     prefetch_sent: bool,
     import_status: Option<String>,
@@ -520,10 +520,12 @@ fn import_growth(cx: &mut AppContext) {
 /// next to it are read ahead (`prefetch_neighbors`).
 fn after_load(cx: &mut AppContext) {
     let id = cx.doc.current_id();
+    let current_path = cx.doc.current().map(|p| p.path.clone());
     let loaded = cx.frame.as_ref().is_some_and(|f| f.photo == id);
+    let key = (id != 0).then(|| current_path.clone().map(|path| (cx.document_generation, id, path))).flatten();
     let st = cx.state::<ColumnState>();
-    if st.activated != id {
-        st.activated = id;
+    if st.activated != key {
+        st.activated = key;
         st.metadata_sent = false;
         st.prefetch_sent = false;
     }
@@ -536,23 +538,42 @@ fn after_load(cx: &mut AppContext) {
     if !importing && !std::mem::replace(&mut st.metadata_sent, true) && !cx.doc.read_only() {
         if let Some(index) = cx.doc.current_index() {
             let path = cx.doc.photos()[index].path.clone();
+            let expected_path = path.clone();
             let settings = cx.doc.settings_of(index);
             cx.spawn_document_job(
                 "metadata",
                 "",
                 move |_| {
                     grainy_engine::files::load_photo(&path, Some(64), &settings)
-                        .map(|loaded| loaded.metadata)
+                        .map(|mut loaded| {
+                            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) {
+                                let fp = crate::document::catalog::origin::fingerprint_of_map(&loaded.metadata);
+                                let kind =
+                                    crate::document::catalog::origin::cached_dng_linear(&path, fp).or_else(|| {
+                                        let found = grainy_raw::raw_defaults::dng_linear_kind(&path);
+                                        if let Some(linear) = found {
+                                            crate::document::catalog::origin::remember_dng_linear(&path, fp, linear);
+                                        }
+                                        found
+                                    });
+                                if let Some(linear) = kind {
+                                    loaded.metadata.insert("linear_raw".into(), Value::Bool(linear));
+                                }
+                            }
+                            loaded.metadata
+                        })
                         .map_err(|e| e.to_string())
                 },
                 move |cx: &mut AppContext, result: Result<Map<String, Value>, String>| {
-                    // `if version!=self.load_version: return`: the photo is still the open one.
-                    if cx.doc.current_id() != id {
+                    // `if version!=self.load_version: return`: same document, same id, and same file path.
+                    if cx.doc.current_id() != id || cx.doc.current().is_none_or(|photo| photo.path != expected_path) {
                         return;
                     }
                     match result {
                         Ok(info) => {
-                            if let Err(message) = cx.doc.store_metadata(id, &Value::Object(info)) {
+                            if let Err(message) =
+                                cx.doc.store_metadata_for_path(id, &expected_path, &Value::Object(info))
+                            {
                                 log::warn!("cannot store the metadata: {message}");
                             }
                         }

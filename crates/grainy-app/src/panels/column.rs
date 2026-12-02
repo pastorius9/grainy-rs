@@ -136,7 +136,7 @@ fn histogram_adjustments(ui: &mut Ui, cx: &mut AppContext, rect: Rect, hdr: bool
                         spec.value_at(spec.position(grab.value + fraction * (spec.high - spec.low)))
                     })
                     .filter(|v| *v != cx.settings().f64(key));
-                cx.apply_row(key, widgets::RowEvent { set: value, commit: stopped });
+                cx.apply_row(key, widgets::RowEvent { set: value, commit: stopped, ..Default::default() });
             }
         }
     }

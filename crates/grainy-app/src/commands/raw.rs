@@ -151,6 +151,18 @@ pub fn raw_temperature_changed(edit: &mut EditState, kelvin: f64, tint: f64) {
     edit.set("raw_neutral", Value::Null);
 }
 
+/// Custom-to-custom resets affect just one value. A camera white is selected by mode
+/// (and sometimes a sampled neutral), so restoring it requires its stored representation.
+pub(crate) fn reset_white_control(edit: &mut EditState, key: &str) {
+    if edit.origin().str("raw_mode") == "custom" && edit.settings().str("raw_mode") == "custom" {
+        edit.restore_field(key);
+    } else {
+        for field in ["raw_mode", "raw_neutral", "raw_kelvin", "raw_tint"] {
+            edit.restore_field(field);
+        }
+    }
+}
+
 /// Port of `StudioTools.display_raw_white`: in the camera modes the RAW sliders show the resolved camera white
 /// (temperature, tint), clipped to the sliders' ranges; `None` where they show the stored values.
 pub fn display_raw_white(settings: &Settings, info: Option<&CameraInfo>) -> Option<(f64, f64)> {
@@ -214,7 +226,7 @@ pub fn camera_matrix_from(text: &str) -> Result<Value, String> {
 #[derive(Default)]
 pub struct RawInfo {
     /// The photo it belongs to (id and path) and the calibration (`None` while reading or when it cannot be read).
-    key: Option<(u64, PathBuf)>,
+    key: Option<(u64, u64, PathBuf)>,
     info: Option<CameraInfo>,
 }
 
@@ -225,14 +237,14 @@ pub fn camera_info(cx: &mut AppContext) -> Option<CameraInfo> {
     if !is_raw_path(&photo.path) {
         return None;
     }
-    let key = (photo.id, photo.path.clone());
+    let key = (cx.document_generation, photo.id, photo.path.clone());
     let state = cx.state::<RawInfo>();
     if state.key.as_ref() == Some(&key) {
         return state.info.clone();
     }
     state.key = Some(key.clone());
     state.info = None;
-    let path = key.1.clone();
+    let path = key.2.clone();
     let mut settings = cx.settings().clone();
     settings.set("raw_mode", "as_shot");
     settings.set("negative", false);
@@ -251,7 +263,7 @@ pub fn camera_info(cx: &mut AppContext) -> Option<CameraInfo> {
             }
             match result {
                 Ok(info) => state.info = Some(info),
-                Err(message) => log::info!("camera calibration of photo {} not read: {message}", key.0),
+                Err(message) => log::info!("camera calibration of photo {} not read: {message}", key.1),
             }
         },
     );

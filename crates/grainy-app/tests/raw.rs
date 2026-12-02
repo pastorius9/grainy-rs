@@ -751,7 +751,7 @@ fn raw_harness<'a>(tag: &str, window: HarnessBuilder<GrainyApp>) -> (Harness<'a,
 }
 
 #[test]
-fn raw_meter_resets_to_the_open_cameras_white() {
+fn raw_meter_restores_the_imported_white_balance_mode() {
     let _turn = common::language_lock();
     let (mut h, _dir) = raw_harness("meter-origin", builder().with_step_dt(0.02));
     h.state_mut().set_mode(grainy_app::Mode::Develop);
@@ -760,7 +760,8 @@ fn raw_meter_resets_to_the_open_cameras_white() {
     let imported = h.state().edit_state().origin();
     assert_eq!(imported.f64("exposure"), h.state().settings().f64("exposure"));
     assert!(!h.state().edit_state().changed().contains_key("exposure"));
-    let mut base = imported.clone();
+    let original = imported.clone();
+    let mut base = original.clone();
     if base.str("raw_mode") == "legacy" {
         base.set("raw_mode", "as_shot");
     }
@@ -779,8 +780,13 @@ fn raw_meter_resets_to_the_open_cameras_white() {
         h.step();
     }
     let spec = grainy_app::adjustments::spec("raw_kelvin").unwrap();
-    assert_eq!(h.state().settings().f64("raw_kelvin"), spec.value_at(spec.position(kelvin)));
-    assert_eq!(h.state().settings().f64("raw_tint"), 25.0);
+    // The first Viewfinder build wrote the resolved camera temperature to a custom WB
+    // and kept the edited tint. Preserve that fixture value while checking the import reset.
+    assert_eq!(spec.value_at(spec.position(kelvin)), 4200.0);
+    for key in ["raw_mode", "raw_neutral", "raw_kelvin", "raw_tint"] {
+        assert_eq!(h.state().settings().value(key), original.value(key), "{key}");
+    }
+    assert!(h.state().edit_state().changed().is_empty());
 }
 
 /// The panel, the profile browser and the RAW defaults box on a RAW photo, end to end through the commands.
