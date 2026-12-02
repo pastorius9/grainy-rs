@@ -37,13 +37,7 @@ impl AppContext {
         let event = widgets::meter(ui, spec.key, &crate::text::tr(spec.label), spec, value, origin, enabled);
         if unknown_exposure && event.reset {
             let slider = crate::state::SliderReset::scalar(spec);
-            match self.doc.reset_open_slider(slider, "보정 변경") {
-                Ok(crate::document::ResetOutcome::Waiting) => {
-                    crate::commands::edit::waiting_reset_status(self, "보정 변경", &[], 1, &[]);
-                }
-                Ok(_) => {}
-                Err(message) => self.set_status(message),
-            }
+            crate::commands::edit::reset_open_slider(self, slider, "보정 변경");
             self.before = false;
             return;
         }

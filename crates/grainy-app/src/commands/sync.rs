@@ -71,6 +71,9 @@ pub struct SyncState {
     pub copy_crop: bool,
     /// Auto Sync is on (`manager.auto_sync`).
     pub auto: bool,
+    /// Incremented whenever `auto` changes so waiting resets detect any off/on break in Auto Sync.
+    pub(crate) auto_epoch: u64,
+    last_observed_auto: bool,
     /// The photo that was open before the current one (`workflow.previous_id`).
     pub previous: Option<u64>,
     /// The open photo at the last frame.
@@ -88,6 +91,8 @@ impl Default for SyncState {
             copy_keys: default_copy_keys(),
             copy_crop: false,
             auto: false,
+            auto_epoch: 0,
+            last_observed_auto: false,
             previous: None,
             seen: 0,
             syncing: false,
@@ -103,6 +108,13 @@ impl SyncState {
         self.seen = 0;
         self.syncing = false;
         self.local_commits.clear();
+    }
+
+    fn sync_auto_epoch(&mut self) {
+        if self.auto != self.last_observed_auto {
+            self.auto_epoch += 1;
+            self.last_observed_auto = self.auto;
+        }
     }
 
     /// Port of `copy_crop_changed`: the crop keys join or leave the copy set.
@@ -413,13 +425,34 @@ fn selected(cx: &mut AppContext, _: &Invocation) {
 
 fn toggle_auto(cx: &mut AppContext, invocation: &Invocation) {
     let state = cx.state::<SyncState>();
-    state.auto = invocation.value.as_ref().and_then(Value::as_bool).unwrap_or(!state.auto);
+    state.sync_auto_epoch();
+    let next = invocation.value.as_ref().and_then(Value::as_bool).unwrap_or(!state.auto);
+    if next != state.auto {
+        state.auto = next;
+        state.auto_epoch += 1;
+        state.last_observed_auto = next;
+    }
     let on = state.auto;
     cx.status = if on {
         tr("Auto Sync: 현재 선택한 사진들에 변경 항목을 함께 적용합니다.")
     } else {
         tr("Auto Sync 해제")
     };
+}
+
+/// Captures the request-time Auto Sync snapshot when an open-photo reset has to wait for an older DNG.
+pub(crate) fn capture_deferred_sync(cx: &mut AppContext, open_id: u64) -> Option<crate::state::DeferredSync> {
+    let targets: BTreeSet<u64> = selected_ids(cx).into_iter().filter(|&i| i != open_id).collect();
+    let state = cx.state::<SyncState>();
+    state.sync_auto_epoch();
+    if !state.auto {
+        return None;
+    }
+    Some(crate::state::DeferredSync {
+        targets,
+        copy_keys: state.copy_keys.clone(),
+        auto_epoch: state.auto_epoch,
+    })
 }
 
 /// Whether a command is a check mark in a menu (Auto Sync).
@@ -436,8 +469,9 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
     if OWN_LABELS.contains(&commit.label.as_str()) || id != cx.doc.current_id() {
         return Ok(());
     }
-    let keys = {
+    let (keys, deferred_targets) = {
         let state = cx.state::<SyncState>();
+        state.sync_auto_epoch();
         if let Some(i) = state.local_commits.iter().position(|l| *l == commit.label) {
             state.local_commits.remove(i);
             return Ok(());
@@ -445,7 +479,17 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
         if !state.auto || state.syncing {
             return Ok(());
         }
-        state.copy_keys.clone()
+        match &commit.sync_scope {
+            crate::state::SyncScope::Live => (state.copy_keys.clone(), None),
+            crate::state::SyncScope::Deferred(None) => return Ok(()),
+            crate::state::SyncScope::Deferred(Some(deferred)) => {
+                if state.auto_epoch != deferred.auto_epoch || deferred.targets.is_empty() {
+                    return Ok(());
+                }
+                let keys: BTreeSet<String> = deferred.copy_keys.intersection(&state.copy_keys).cloned().collect();
+                (keys, Some(deferred.targets.clone()))
+            }
+        }
     };
     // Non-reset Auto Sync: preserve the exact 97f5c1cd path (errors, messages, return value, counts, syncing flag).
     if !commit.whole_reset && commit.slider_reset.is_none() {
@@ -484,12 +528,19 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
     if commit.slider_reset.is_none() && changes.is_empty() && panels.is_empty() {
         return Ok(());
     }
+    let targets: Vec<u64> = selected_ids(cx)
+        .into_iter()
+        .filter(|i| *i != id && deferred_targets.as_ref().is_none_or(|allowed| allowed.contains(i)))
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
     cx.state::<SyncState>().syncing = true;
     let mut changed = vec![id];
     let mut waiting = Vec::new();
     let mut first_error: Option<String> = None;
     let change_keys: Vec<String> = changes.keys().cloned().collect();
-    for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
+    for target_id in targets {
         let target_is_raw = cx.doc.index_of(target_id).is_some_and(|i| cx.doc.photos()[i].is_raw());
         let outcome: Result<ResetOutcome, String> = (|| {
             if commit.whole_reset && (open_is_raw || target_is_raw) {
@@ -576,6 +627,7 @@ pub fn after_flush(cx: &mut AppContext) {
     let current = cx.doc.current_id();
     {
         let state = cx.state::<SyncState>();
+        state.sync_auto_epoch();
         if current != 0 && current != state.seen {
             if state.seen != 0 {
                 state.previous = Some(state.seen);

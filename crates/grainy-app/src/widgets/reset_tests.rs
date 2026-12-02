@@ -483,6 +483,7 @@ fn non_raw_auto_sync_slider_double_click_matches_070_scalar_list_point_and_panel
             label: "보정 변경".into(),
             whole_reset: false,
             slider_reset: None,
+            sync_scope: crate::state::SyncScope::Live,
             previous: open_before,
             settings: open_after.clone(),
         };

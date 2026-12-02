@@ -499,6 +499,9 @@ pub trait Document {
         Ok(if changed.is_empty() { ResetOutcome::Unchanged } else { ResetOutcome::Changed })
     }
 
+    /// Records the request-time Auto Sync scope on a waiting open-photo reset.
+    fn set_deferred_sync(&mut self, _id: u64, _sync: Option<crate::state::DeferredSync>) {}
+
     /// Resets one slider control on the open photo, deferring in the background if its RAW default is pending.
     fn reset_open_slider(&mut self, slider: crate::state::SliderReset, label: &str) -> Result<ResetOutcome, String> {
         let id = self.current_id();

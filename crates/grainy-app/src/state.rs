@@ -93,12 +93,35 @@ pub enum Change {
     Restored { settings: Settings },
 }
 
+/// Auto Sync scope captured when a waiting open-photo reset is requested.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeferredSync {
+    /// Other photos selected at request time that have remained continuously selected.
+    pub targets: std::collections::BTreeSet<u64>,
+    /// Copy keys selected at request time.
+    pub copy_keys: std::collections::BTreeSet<String>,
+    /// `SyncState::auto_epoch` at request time (must match with `auto == true` when finishing).
+    pub auto_epoch: u64,
+}
+
+/// How Auto Sync scopes a [`Commit`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum SyncScope {
+    /// Normal live commit (uses current Auto Sync state and selection).
+    #[default]
+    Live,
+    /// Deferred open-photo reset commit: syncs only within the surviving request-time snapshot
+    /// (`None` means Auto Sync was off or broken, so no other photo may be synced).
+    Deferred(Option<DeferredSync>),
+}
+
 /// One commit as `LibraryManager.after_commit(previous)` sees it: the settings before and after.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Commit {
     pub label: String,
     pub(crate) whole_reset: bool,
     pub(crate) slider_reset: Option<SliderReset>,
+    pub(crate) sync_scope: SyncScope,
     /// `last_saved` before the commit.
     pub previous: Settings,
     pub settings: Settings,
@@ -288,6 +311,7 @@ impl EditState {
         self.commits.push(Commit {
             whole_reset: false,
             slider_reset: None,
+            sync_scope: SyncScope::Live,
             label: label.to_owned(),
             previous: self.last_saved.clone(),
             settings: self.settings.clone(),
@@ -478,6 +502,12 @@ impl EditState {
     pub fn origin(&self) -> &Settings {
         static DEFAULTS: OnceLock<Settings> = OnceLock::new();
         self.origin.as_deref().unwrap_or_else(|| DEFAULTS.get_or_init(grainy_core::defaults))
+    }
+
+    pub(crate) fn mark_last_commit_sync(&mut self, scope: SyncScope) {
+        if let Some(last) = self.commits.last_mut() {
+            last.sync_scope = scope;
+        }
     }
 
     pub(crate) fn raw_origin(&self) -> Option<&Settings> {

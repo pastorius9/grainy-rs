@@ -1758,3 +1758,400 @@ fn p4_poll_resets_stops_on_library_error_reports_once_and_single_photo_errors_ke
         cx_b.status()
     );
 }
+
+/// Helper for Point 5 tests: runs either `develop.reset` (`초기화`) or a real `egui_kittest`
+/// exposure-slider double-click through `AppContext::slider`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum P5ResetMode {
+    Whole,
+    SliderDoubleClick,
+}
+
+fn p5_trigger_reset(cx: &mut AppContext, mode: P5ResetMode) {
+    match mode {
+        P5ResetMode::Whole => {
+            assert!(cx.run("develop.reset"));
+        }
+        P5ResetMode::SliderDoubleClick => {
+            use eframe::egui::Id;
+            let spec = crate::adjustments::spec("exposure").unwrap();
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(360., 80.))
+                .with_step_dt(0.02)
+                .with_context_setup(|ctx| {
+                    crate::fonts::install(ctx);
+                    crate::theme::apply(ctx);
+                })
+                .build_ui_state(
+                    |ui, state: &mut &mut AppContext| {
+                        state.slider(ui, spec, true);
+                    },
+                    cx,
+                );
+            h.run_steps(2);
+            // Double-click at the current exposure handle position so click 1 does not drag the value.
+            let current_ev = h.state().settings().f64("exposure");
+            let slider_rect = h.ctx.read_response(Id::unique(("adjustment", "exposure")).with("slider")).unwrap().rect;
+            let track = slider_rect.shrink2(egui::vec2(4.0, 0.0));
+            let frac = ((current_ev - spec.low) / (spec.high - spec.low)) as f32;
+            let pt = egui::pos2(track.left() + track.width() * frac, slider_rect.center().y);
+            h.event(egui::Event::PointerMoved(pt));
+            for _ in 0..2 {
+                h.event(egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run_steps(1);
+                h.event(egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run_steps(1);
+            }
+        }
+    }
+}
+
+/// Builds a 3-photo library `[0: legacy DNG (waiting probe), 1: NEF (known), 2: NEF (known)]` with
+/// distinct edits in 빛 (`exposure`, `contrast`), 디테일 (`sharpen`), and 색상 (`saturation`).
+fn p5_fixture() -> (tempfile::TempDir, AppContext, [u64; 3], Arc<(Mutex<bool>, Condvar)>) {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let dng_path = temp.path().join("open_legacy.dng");
+    let nef1_path = temp.path().join("peer1.nef");
+    let nef2_path = temp.path().join("peer2.nef");
+
+    let dng_info = json!({"format": "DNG", "raw_default_applied": ["RAW 기본 현상"]});
+    let nef_info = json!({"format": "NEF", "iso": 400, "raw_default_applied": ["RAW 기본 현상"]});
+
+    let mut dng_edits = grainy_core::defaults();
+    dng_edits.set("exposure", -2.0);
+    dng_edits.set("contrast", 35);
+    dng_edits.set("sharpen", 85);
+    dng_edits.set("saturation", 25);
+    dng_edits.set("blacks", -30);
+    dng_edits.set("noise_color", 25);
+
+    let (mut nef1_edits, _) = grainy_raw::raw_defaults::resolve(&nef_info, &[], Some(&nef1_path), None).unwrap();
+    nef1_edits.set("exposure", 2.75);
+    nef1_edits.set("contrast", 40);
+    nef1_edits.set("sharpen", 90);
+    nef1_edits.set("saturation", 30);
+
+    let (mut nef2_edits, _) = grainy_raw::raw_defaults::resolve(&nef_info, &[], Some(&nef2_path), None).unwrap();
+    nef2_edits.set("exposure", -1.25);
+    nef2_edits.set("contrast", -20);
+    nef2_edits.set("sharpen", 15);
+    nef2_edits.set("saturation", -15);
+
+    let id0 = catalog.add(dng_path.to_str().unwrap(), Some(&dng_edits), Some(&dng_info), false).unwrap() as u64;
+    let id1 = catalog.add(nef1_path.to_str().unwrap(), Some(&nef1_edits), Some(&nef_info), false).unwrap() as u64;
+    let id2 = catalog.add(nef2_path.to_str().unwrap(), Some(&nef2_edits), Some(&nef_info), false).unwrap() as u64;
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let pool = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_| {
+            let (m, cv) = &*gate;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            origin::DngKind::Known(true)
+        })
+    });
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.set_probe_pool(pool);
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.doc.select(0);
+    cx.flush();
+    (temp, cx, [id0, id1, id2], gate)
+}
+
+fn p5_release_and_flush(cx: &mut AppContext, gate: &Arc<(Mutex<bool>, Condvar)>) {
+    {
+        let (m, cv) = &**gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while cx.doc.pending_origin() && Instant::now() < wait_end {
+        if cx.doc.origin_ready_to_poll() {
+            cx.flush();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    cx.flush();
+    assert!(!cx.doc.pending_origin());
+}
+
+fn p5_assert_open_reset(cx: &AppContext, id0: u64, before0: &Settings, mode: P5ResetMode) {
+    let after0 = cx.doc.stored_settings_of(id0).unwrap();
+    match mode {
+        P5ResetMode::Whole => {
+            assert_eq!(after0.f64("exposure"), 0.75);
+            assert_eq!(after0.i64("contrast"), 0);
+            assert_eq!(after0.i64("sharpen"), 60);
+            assert_eq!(after0.i64("saturation"), 0);
+        }
+        P5ResetMode::SliderDoubleClick => {
+            let mut expected = before0.clone();
+            expected.set("exposure", 0.75);
+            assert!(
+                crate::state::settings_eq(&after0, &expected),
+                "open photo slider reset changed unexpected keys: got={after0:?} expected={expected:?}"
+            );
+        }
+    }
+}
+
+/// Point 5: A waiting open-photo reset (`초기화` and exposure slider double-click) must sync ONLY
+/// to photos selected at request AND still continuously selected at finish, ONLY if Auto Sync was
+/// on at both times without a break, and ONLY with the intersection of copy groups at request & end.
+#[test]
+fn p5_waiting_open_reset_and_slider_double_click_respect_request_time_auto_sync_scope() {
+    use crate::commands::sync::SyncState;
+    use crate::dialogs::copy_items::keys_of;
+    use crate::state::settings_eq;
+
+    let _lang = lang_lock();
+    grainy_i18n::set_language(grainy_i18n::Language::Korean);
+
+    for mode in [P5ResetMode::Whole, P5ResetMode::SliderDoubleClick] {
+        // 1) Select other photos while waiting -> newly selected photo 2 must NOT change!
+        {
+            let (_t, mut cx, [id0, id1, id2], gate) = p5_fixture();
+            let before0 = cx.doc.stored_settings_of(id0).unwrap();
+            let before1 = cx.doc.stored_settings_of(id1).unwrap();
+            let before2 = cx.doc.stored_settings_of(id2).unwrap();
+            cx.doc.toggle_selected(1); // {0, 1}
+            assert!(cx.run("sync.auto")); // Auto Sync ON
+            p5_trigger_reset(&mut cx, mode);
+            assert!(cx.doc.pending_origin(), "{mode:?}: reset should be waiting");
+            cx.doc.toggle_selected(2); // now {0, 1, 2} while waiting!
+            p5_release_and_flush(&mut cx, &gate);
+            p5_assert_open_reset(&cx, id0, &before0, mode);
+            assert!(!settings_eq(&cx.doc.stored_settings_of(id1).unwrap(), &before1), "{mode:?}: peer1 should sync");
+            assert_eq!(cx.doc.stored_settings_of(id1).unwrap().f64("exposure"), 1.5);
+            assert!(
+                settings_eq(&cx.doc.stored_settings_of(id2).unwrap(), &before2),
+                "{mode:?}: newly selected peer2 must NOT change"
+            );
+            assert!(cx.status().contains("Auto Sync · 2장 변경"), "{mode:?}: status={}", cx.status());
+        }
+
+        // 2) Remove one photo while waiting -> removed photo 2 must NOT change, photo 1 still syncs!
+        {
+            let (_t, mut cx, [id0, id1, id2], gate) = p5_fixture();
+            let before0 = cx.doc.stored_settings_of(id0).unwrap();
+            let before2 = cx.doc.stored_settings_of(id2).unwrap();
+            cx.doc.select_all(); // {0, 1, 2}
+            assert!(cx.run("sync.auto"));
+            p5_trigger_reset(&mut cx, mode);
+            cx.doc.toggle_selected(2); // remove photo 2 -> {0, 1}
+            p5_release_and_flush(&mut cx, &gate);
+            p5_assert_open_reset(&cx, id0, &before0, mode);
+            assert_eq!(cx.doc.stored_settings_of(id1).unwrap().f64("exposure"), 1.5);
+            assert!(
+                settings_eq(&cx.doc.stored_settings_of(id2).unwrap(), &before2),
+                "{mode:?}: removed peer2 must NOT change"
+            );
+            assert!(cx.status().contains("Auto Sync · 2장 변경"), "{mode:?}: status={}", cx.status());
+        }
+
+        // 3) Remove all and select them again while waiting -> NEITHER peer1 nor peer2 changes!
+        {
+            let (_t, mut cx, [id0, id1, id2], gate) = p5_fixture();
+            let before0 = cx.doc.stored_settings_of(id0).unwrap();
+            let before1 = cx.doc.stored_settings_of(id1).unwrap();
+            let before2 = cx.doc.stored_settings_of(id2).unwrap();
+            cx.doc.select_all(); // {0, 1, 2}
+            assert!(cx.run("sync.auto"));
+            p5_trigger_reset(&mut cx, mode);
+            cx.doc.deselect_others(); // remove all peers -> {0}
+            cx.doc.select_all(); // select them again -> {0, 1, 2}
+            p5_release_and_flush(&mut cx, &gate);
+            p5_assert_open_reset(&cx, id0, &before0, mode);
+            assert!(
+                settings_eq(&cx.doc.stored_settings_of(id1).unwrap(), &before1),
+                "{mode:?}: peer1 must NOT sync after deselect_others + re-select"
+            );
+            assert!(
+                settings_eq(&cx.doc.stored_settings_of(id2).unwrap(), &before2),
+                "{mode:?}: peer2 must NOT sync after deselect_others + re-select"
+            );
+            assert_eq!(cx.status(), "보정 변경 · 1장 변경", "{mode:?}: status={}", cx.status());
+        }
+
+        // 4) Turn Auto Sync ON while waiting -> must NOT sync!
+        {
+            let (_t, mut cx, [id0, id1, id2], gate) = p5_fixture();
+            let before0 = cx.doc.stored_settings_of(id0).unwrap();
+            let before1 = cx.doc.stored_settings_of(id1).unwrap();
+            let before2 = cx.doc.stored_settings_of(id2).unwrap();
+            cx.doc.select_all(); // Auto Sync is OFF
+            p5_trigger_reset(&mut cx, mode);
+            assert!(cx.run("sync.auto")); // turn ON while waiting!
+            p5_release_and_flush(&mut cx, &gate);
+            p5_assert_open_reset(&cx, id0, &before0, mode);
+            assert!(settings_eq(&cx.doc.stored_settings_of(id1).unwrap(), &before1), "{mode:?}: peer1 must NOT sync");
+            assert!(settings_eq(&cx.doc.stored_settings_of(id2).unwrap(), &before2), "{mode:?}: peer2 must NOT sync");
+            assert_eq!(cx.status(), "보정 변경 · 1장 변경", "{mode:?}: status={}", cx.status());
+        }
+
+        // 5) Turn Auto Sync OFF while waiting -> must NOT sync!
+        {
+            let (_t, mut cx, [id0, id1, _], gate) = p5_fixture();
+            let before0 = cx.doc.stored_settings_of(id0).unwrap();
+            let before1 = cx.doc.stored_settings_of(id1).unwrap();
+            cx.doc.toggle_selected(1);
+            assert!(cx.run("sync.auto")); // ON
+            p5_trigger_reset(&mut cx, mode);
+            assert!(cx.run("sync.auto")); // OFF while waiting!
+            p5_release_and_flush(&mut cx, &gate);
+            p5_assert_open_reset(&cx, id0, &before0, mode);
+            assert!(settings_eq(&cx.doc.stored_settings_of(id1).unwrap(), &before1), "{mode:?}: peer1 must NOT sync");
+            assert_eq!(cx.status(), "보정 변경 · 1장 변경", "{mode:?}: status={}", cx.status());
+        }
+
+        // 6) Turn Auto Sync OFF and ON again while waiting -> break in Auto Sync -> must NOT sync!
+        {
+            let (_t, mut cx, [id0, id1, _], gate) = p5_fixture();
+            let before0 = cx.doc.stored_settings_of(id0).unwrap();
+            let before1 = cx.doc.stored_settings_of(id1).unwrap();
+            cx.doc.toggle_selected(1);
+            assert!(cx.run("sync.auto")); // ON
+            p5_trigger_reset(&mut cx, mode);
+            assert!(cx.run("sync.auto")); // OFF
+            assert!(cx.run("sync.auto")); // ON again
+            p5_release_and_flush(&mut cx, &gate);
+            p5_assert_open_reset(&cx, id0, &before0, mode);
+            assert!(
+                settings_eq(&cx.doc.stored_settings_of(id1).unwrap(), &before1),
+                "{mode:?}: peer1 must NOT sync after Auto Sync toggled off and back on"
+            );
+            assert_eq!(cx.status(), "보정 변경 · 1장 변경", "{mode:?}: status={}", cx.status());
+        }
+
+        // 7) Change copy groups while waiting -> use ONLY intersection of groups selected at request and at end!
+        {
+            let (_t, mut cx, [id0, id1, _], gate) = p5_fixture();
+            let before0 = cx.doc.stored_settings_of(id0).unwrap();
+            let before1 = cx.doc.stored_settings_of(id1).unwrap();
+            cx.doc.toggle_selected(1);
+            assert!(cx.run("sync.auto"));
+            // At request: {빛, 디테일} (NOT 색상).
+            cx.state::<SyncState>().copy_keys = keys_of(&[("빛", true), ("디테일", true)]);
+            p5_trigger_reset(&mut cx, mode);
+            // While waiting: change to {디테일, 색상} (removed 빛, added 색상). Intersection = {디테일} only!
+            cx.state::<SyncState>().copy_keys = keys_of(&[("디테일", true), ("색상", true)]);
+            p5_release_and_flush(&mut cx, &gate);
+            p5_assert_open_reset(&cx, id0, &before0, mode);
+            let after1 = cx.doc.stored_settings_of(id1).unwrap();
+            match mode {
+                P5ResetMode::Whole => {
+                    // Only `sharpen` (in 디테일) resets to NEF's 60; 빛 (`exposure`, `contrast`) and 색상 (`saturation`) stay unchanged!
+                    let mut expected1 = before1.clone();
+                    expected1.set("sharpen", 60);
+                    assert!(
+                        settings_eq(&after1, &expected1),
+                        "Whole reset copy-group intersection mismatch: got={after1:?} expected={expected1:?}"
+                    );
+                    assert!(cx.status().contains("Auto Sync · 2장 변경"), "status={}", cx.status());
+                }
+                P5ResetMode::SliderDoubleClick => {
+                    // `exposure` is in 빛 (removed before finish) -> peer1 must be 100% unchanged!
+                    assert!(
+                        settings_eq(&after1, &before1),
+                        "Slider reset must NOT sync when exposure group removed while waiting: got={after1:?}"
+                    );
+                    assert_eq!(cx.status(), "보정 변경 · 1장 변경", "status={}", cx.status());
+                }
+            }
+        }
+        // 7b) For SliderDoubleClick: exposure group OFF at request, turned ON while waiting -> must NOT sync!
+        if mode == P5ResetMode::SliderDoubleClick {
+            let (_t, mut cx, [id0, id1, _], gate) = p5_fixture();
+            let before0 = cx.doc.stored_settings_of(id0).unwrap();
+            let before1 = cx.doc.stored_settings_of(id1).unwrap();
+            cx.doc.toggle_selected(1);
+            assert!(cx.run("sync.auto"));
+            cx.state::<SyncState>().copy_keys = keys_of(&[("디테일", true)]);
+            p5_trigger_reset(&mut cx, mode);
+            cx.state::<SyncState>().copy_keys = keys_of(&[("빛", true), ("디테일", true)]);
+            p5_release_and_flush(&mut cx, &gate);
+            p5_assert_open_reset(&cx, id0, &before0, mode);
+            assert!(
+                settings_eq(&cx.doc.stored_settings_of(id1).unwrap(), &before1),
+                "Slider reset must NOT sync when exposure group was added only after request"
+            );
+            assert_eq!(cx.status(), "보정 변경 · 1장 변경", "status={}", cx.status());
+        }
+
+        // 8) Switch to another photo and back while waiting (with normal edit in between!) ->
+        //    normal edit works normally; returning & re-selecting does NOT sync old waiting reset!
+        {
+            let (_t, mut cx, [id0, id1, id2], gate) = p5_fixture();
+            let before0 = cx.doc.stored_settings_of(id0).unwrap();
+            cx.doc.toggle_selected(1); // {0, 1}
+            assert!(cx.run("sync.auto"));
+            p5_trigger_reset(&mut cx, mode);
+            // Switch to photo 1, select {1, 2}, make a normal edit -> must sync normally to photo 2!
+            cx.select_photo(1);
+            cx.doc.toggle_selected(2);
+            cx.doc.edit_mut().set("contrast", 55);
+            cx.doc.edit_mut().commit("보정 변경");
+            cx.flush();
+            assert_eq!(cx.doc.stored_settings_of(id1).unwrap().i64("contrast"), 55);
+            assert_eq!(cx.doc.stored_settings_of(id2).unwrap().i64("contrast"), 55);
+            let snap1 = cx.doc.stored_settings_of(id1).unwrap();
+            let snap2 = cx.doc.stored_settings_of(id2).unwrap();
+            // Switch back to photo 0 and re-select photo 1.
+            cx.select_photo(0);
+            cx.doc.toggle_selected(1);
+            p5_release_and_flush(&mut cx, &gate);
+            p5_assert_open_reset(&cx, id0, &before0, mode);
+            assert!(
+                settings_eq(&cx.doc.stored_settings_of(id1).unwrap(), &snap1),
+                "{mode:?}: peer1 must NOT change after switching away and back"
+            );
+            assert!(
+                settings_eq(&cx.doc.stored_settings_of(id2).unwrap(), &snap2),
+                "{mode:?}: peer2 must NOT change after switching away and back"
+            );
+            assert_eq!(cx.status(), "보정 변경 · 1장 변경", "{mode:?}: status={}", cx.status());
+        }
+
+        // 9) A later reset of the same photo uses its own NEW request snapshot!
+        {
+            let (_t, mut cx, [id0, id1, id2], gate) = p5_fixture();
+            let before0 = cx.doc.stored_settings_of(id0).unwrap();
+            let before1 = cx.doc.stored_settings_of(id1).unwrap();
+            // First request: Auto Sync OFF, only {0, 1} selected.
+            cx.doc.toggle_selected(1);
+            p5_trigger_reset(&mut cx, mode);
+            // Change selection to {0, 2}, turn Auto Sync ON, and request a SECOND reset on photo 0!
+            cx.doc.deselect_others();
+            cx.doc.toggle_selected(2);
+            assert!(cx.run("sync.auto"));
+            p5_trigger_reset(&mut cx, mode);
+            p5_release_and_flush(&mut cx, &gate);
+            p5_assert_open_reset(&cx, id0, &before0, mode);
+            assert!(
+                settings_eq(&cx.doc.stored_settings_of(id1).unwrap(), &before1),
+                "{mode:?}: first request's peer1 must NOT change"
+            );
+            assert_eq!(
+                cx.doc.stored_settings_of(id2).unwrap().f64("exposure"),
+                1.5,
+                "{mode:?}: second request's peer2 MUST sync"
+            );
+            assert!(cx.status().contains("Auto Sync · 2장 변경"), "{mode:?}: status={}", cx.status());
+        }
+    }
+}

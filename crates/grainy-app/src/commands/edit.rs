@@ -37,9 +37,27 @@ fn paste(cx: &mut AppContext, _: &Invocation) {
 
 /// Port of `reset_edits` (without its confirmation).
 fn reset(cx: &mut AppContext, _: &Invocation) {
+    let id = cx.doc.current_id();
+    let sync = super::sync::capture_deferred_sync(cx, id);
     match cx.doc.reset_open() {
         Ok(crate::document::ResetOutcome::Waiting) => {
+            cx.doc.set_deferred_sync(id, sync);
             waiting_reset_status(cx, "보정 변경", &[], 1, &[]);
+        }
+        Ok(_) => {}
+        Err(message) => cx.set_status(message),
+    }
+}
+
+/// Resets one slider control on the open photo (e.g. exposure double-click), capturing the
+/// request-time Auto Sync scope if the reset has to wait for an older DNG's original file.
+pub(crate) fn reset_open_slider(cx: &mut AppContext, slider: crate::state::SliderReset, label: &str) {
+    let id = cx.doc.current_id();
+    let sync = super::sync::capture_deferred_sync(cx, id);
+    match cx.doc.reset_open_slider(slider, label) {
+        Ok(crate::document::ResetOutcome::Waiting) => {
+            cx.doc.set_deferred_sync(id, sync);
+            waiting_reset_status(cx, label, &[], 1, &[]);
         }
         Ok(_) => {}
         Err(message) => cx.set_status(message),

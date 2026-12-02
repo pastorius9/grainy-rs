@@ -433,7 +433,7 @@ fn pending_legacy_dng_exposure_slider_reset_waits_and_auto_syncs_peers() {
     cx.state::<crate::commands::sync::SyncState>().auto = true;
 
     let spec = adjustments::spec("exposure").unwrap();
-    cx.doc.reset_open_slider(SliderReset::scalar(spec), "보정 변경").unwrap();
+    crate::commands::edit::reset_open_slider(&mut cx, SliderReset::scalar(spec), "보정 변경");
     assert!(cx.doc.pending_origin());
     assert_eq!(cx.settings().f64("exposure"), -1.5);
     assert_eq!(cx.doc.stored_settings_of(nef_id).unwrap().f64("exposure"), 3.0);
@@ -2226,6 +2226,7 @@ fn p6_auto_sync_whole_reset_mixed_both_directions_jpeg_only_and_loose_files() {
         label: "보정 변경".into(),
         whole_reset: true,
         slider_reset: None,
+        sync_scope: crate::state::SyncScope::Live,
         previous: j1,
         settings: grainy_core::defaults(),
     };

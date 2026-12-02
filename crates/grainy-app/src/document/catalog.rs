@@ -239,6 +239,7 @@ struct DeferredReset {
     requested_at: Instant,
     batch_id: u64,
     label: String,
+    sync: crate::state::SyncScope,
 }
 
 struct ResetBatch {
@@ -820,9 +821,22 @@ impl CatalogDocument {
                 requested_at,
                 batch_id,
                 label: label.to_owned(),
+                sync: crate::state::SyncScope::Deferred(None),
             },
         );
         Ok(())
+    }
+
+    fn prune_deferred_sync(&mut self) {
+        let current = self.current_id();
+        if current == 0 {
+            return;
+        }
+        if let Some(req) = self.deferred_resets.get_mut(&current) {
+            if let crate::state::SyncScope::Deferred(Some(sync)) = &mut req.sync {
+                sync.targets.retain(|id| self.selection.contains(id));
+            }
+        }
     }
 
     pub(super) fn cancel_deferred(&mut self, id: u64) {
@@ -1278,6 +1292,7 @@ impl CatalogDocument {
                     match applied {
                         Ok(OpenApply::Changed) => {
                             next_edit.take_journal();
+                            next_edit.mark_last_commit_sync(request.sync);
                             self.commits.extend(next_edit.take_commits().into_iter().map(|c| (id, c)));
                             self.edit = next_edit;
                             self.refresh_history();
@@ -1372,7 +1387,12 @@ impl CatalogDocument {
                     }
                 })();
                 let outcome = match applied {
-                    Ok(true) => BatchOutcome::Changed,
+                    Ok(true) => {
+                        if self.current_id() == id {
+                            self.edit.mark_last_commit_sync(request.sync);
+                        }
+                        BatchOutcome::Changed
+                    }
                     Ok(false) => BatchOutcome::Unchanged,
                     Err(error) if error == "photo not found" => BatchOutcome::Deleted,
                     Err(error) => BatchOutcome::Error(error),
@@ -1611,10 +1631,17 @@ impl Document for CatalogDocument {
         if self.open.as_ref().is_some_and(|o| o.id == entry.id) {
             self.selection = BTreeSet::from([entry.id]);
             self.selection_anchor = Some(entry.id);
+            self.prune_deferred_sync();
             return false;
         }
+        let leaving = self.current_id();
         if !self.leave_current() {
             return false;
+        }
+        if leaving != 0 {
+            if let Some(req) = self.deferred_resets.get_mut(&leaving) {
+                req.sync = crate::state::SyncScope::Deferred(None);
+            }
         }
         self.selection = BTreeSet::from([entry.id]);
         self.selection_anchor = Some(entry.id);
@@ -1653,6 +1680,7 @@ impl Document for CatalogDocument {
             self.selection.insert(id);
         }
         self.selection_anchor = Some(id);
+        self.prune_deferred_sync();
     }
 
     fn select_range(&mut self, index: usize, additive: bool) {
@@ -1678,16 +1706,19 @@ impl Document for CatalogDocument {
         for photo in &self.listing.photos[lo..=hi] {
             self.selection.insert(photo.id);
         }
+        self.prune_deferred_sync();
     }
 
     fn select_all(&mut self) {
         self.selection = self.listing.photos.iter().map(|p| p.id).collect();
+        self.prune_deferred_sync();
     }
 
     fn deselect_others(&mut self) {
         let current_id = self.current_id();
         self.selection = if current_id != 0 { BTreeSet::from([current_id]) } else { BTreeSet::new() };
         self.selection_anchor = (current_id != 0).then_some(current_id);
+        self.prune_deferred_sync();
     }
 
     fn is_selected(&self, id: u64) -> bool {
@@ -1941,6 +1972,12 @@ impl Document for CatalogDocument {
             return Ok(self.edit.settings().clone());
         }
         self.stored_settings(id)
+    }
+
+    fn set_deferred_sync(&mut self, id: u64, sync: Option<crate::state::DeferredSync>) {
+        if let Some(req) = self.deferred_resets.get_mut(&id) {
+            req.sync = crate::state::SyncScope::Deferred(sync);
+        }
     }
 
     fn reset_open(&mut self) -> Result<ResetOutcome, String> {

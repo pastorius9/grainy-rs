@@ -668,6 +668,7 @@ fn sync_native_targets(
         label: String::new(),
         whole_reset: false,
         slider_reset: None,
+        sync_scope: crate::state::SyncScope::Live,
         previous: applied.base.clone(),
         settings: applied.target.clone(),
     };
