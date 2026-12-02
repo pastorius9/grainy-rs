@@ -694,13 +694,14 @@ impl DngExposure {
             if task.result.set(res).is_ok() {
                 task.wake_all();
             }
-            return;
         }
         #[cfg(test)]
-        if let Some(slot) = &self.legacy_slot {
-            if slot.set(DngKind::Known(linear)).is_ok() {
-                if let Some(waker) = &self.waker {
-                    waker();
+        if self.task.is_none() {
+            if let Some(slot) = &self.legacy_slot {
+                if slot.set(DngKind::Known(linear)).is_ok() {
+                    if let Some(waker) = &self.waker {
+                        waker();
+                    }
                 }
             }
         }

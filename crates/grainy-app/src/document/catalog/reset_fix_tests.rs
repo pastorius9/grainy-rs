@@ -92,8 +92,10 @@ impl Renderer for ControlledRenderer {
 }
 
 fn step_app(ctx: &egui::Context, app: &mut GrainyApp) -> Duration {
-    let mut input = egui::RawInput::default();
-    input.screen_rect = Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0)));
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0))),
+        ..Default::default()
+    };
     let mut output = ctx.run_ui(input, |ui| app.show(ui));
     output.textures_delta.clear();
     output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
@@ -380,7 +382,7 @@ fn p2_300_waiting_dngs_all_reset_past_10s_and_open_light_goes_first() {
                 origin::DngKind::Known(true)
             } else {
                 let idx: usize = name.trim_start_matches("batch_").trim_end_matches(".dng").parse().unwrap_or(0);
-                origin::DngKind::Known(idx % 2 == 0)
+                origin::DngKind::Known(idx.is_multiple_of(2))
             }
         })
     };
@@ -896,8 +898,7 @@ fn p2_1000_results_at_once_chunked_under_100ms_and_lifecycle_safe() {
     assert!(app2.cx.doc.pending_origin(), "still-waiting reset stays waiting across photo switch");
 
     // 2) Export selected jpg_id while `wait_id` is still waiting -> does not block and exports cleanly!
-    let mut opts = crate::export::ExportOptions::default();
-    opts.folder = export_dir.to_string_lossy().into_owned();
+    let opts = crate::export::ExportOptions { folder: export_dir.to_string_lossy().into_owned(), ..Default::default() };
     app2.cx.start_export(opts);
     let t = Instant::now() + Duration::from_secs(10);
     while app2.cx.exporting() && Instant::now() < t {
@@ -1021,8 +1022,14 @@ fn p3_relinked_folder_moved_again_is_still_recovered_automatically() {
 
     let lib_dir = temp.path().join("library");
     let catalog = Catalog::new(&lib_dir).unwrap();
-    let report =
-        import::import_files(&catalog, &[p1, p2, p3], &[v1.clone()], &AtomicBool::new(false), &|_, _, _| {}).unwrap();
+    let report = import::import_files(
+        &catalog,
+        &[p1, p2, p3],
+        std::slice::from_ref(&v1),
+        &AtomicBool::new(false),
+        &|_, _, _| {},
+    )
+    .unwrap();
     assert_eq!(report.added.len(), 3);
 
     // Move v1 -> v2 and relink via ApplyRelinks.
@@ -1814,9 +1821,11 @@ fn p5_trigger_reset(cx: &mut AppContext, mode: P5ResetMode) {
     }
 }
 
+type ProbeGate = Arc<(Mutex<bool>, Condvar)>;
+
 /// Builds a 3-photo library `[0: legacy DNG (waiting probe), 1: NEF (known), 2: NEF (known)]` with
 /// distinct edits in 빛 (`exposure`, `contrast`), 디테일 (`sharpen`), and 색상 (`saturation`).
-fn p5_fixture() -> (tempfile::TempDir, AppContext, [u64; 3], Arc<(Mutex<bool>, Condvar)>) {
+fn p5_fixture() -> (tempfile::TempDir, AppContext, [u64; 3], ProbeGate) {
     let temp = tempfile::tempdir().unwrap();
     let catalog = Catalog::new(temp.path().join("library")).unwrap();
     let dng_path = temp.path().join("open_legacy.dng");
