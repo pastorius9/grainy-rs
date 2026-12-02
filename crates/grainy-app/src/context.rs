@@ -1007,15 +1007,16 @@ impl AppContext {
     }
 
     fn flush_with_budget(&mut self, budget: Option<std::time::Duration>) {
-        if let Err(message) = self.doc.flush_budgeted(budget) {
-            self.status = tr_with("처리하지 못했습니다: {0}", &[&message]);
-        }
+        let flush_err = self.doc.flush_budgeted(budget).err();
         while let Some(report) = self.doc.take_reset_report() {
             crate::commands::edit::finish_reset_report(self, report);
         }
         if let Some(notice) = self.doc.take_notice() {
             self.status = notice;
             crate::commands::edit::keep_batch_notice(self);
+        }
+        if let Some(message) = flush_err {
+            self.status = tr_with("처리하지 못했습니다: {0}", &[&message]);
         }
         crate::commands::sync::after_flush(self);
     }

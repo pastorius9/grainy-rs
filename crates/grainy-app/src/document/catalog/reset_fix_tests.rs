@@ -1,8 +1,14 @@
 use super::*;
 use crate::app::GrainyApp;
+use crate::context::AppContext;
 use crate::render::{Frame, Preview, PreviewJob, Renderer, Reply, TestCard, Thumbnail, ThumbnailJob};
 use eframe::egui;
 use std::sync::{Condvar, Mutex};
+
+fn lang_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// A deterministic test renderer that can pause preview replies so tests can inspect frames while a
 /// preview is in flight or just bound, through the real `GrainyApp::show` loop.
@@ -553,6 +559,7 @@ fn p2_stuck_drive_does_not_block_working_drive_and_never_started_message_is_true
 #[test]
 fn p2_all_readers_stuck_and_never_started_messages_ko_and_en() {
     use grainy_i18n::Language;
+    let _lang = lang_lock();
     let prev_lang = grainy_i18n::language();
     for lang in [Language::Korean, Language::English] {
         grainy_i18n::set_language(lang);
@@ -1331,4 +1338,423 @@ fn p3_metadata_refresh_and_store_metadata_match_070_rules() {
     );
     assert_eq!(stored["raw_default_applied"], json!(["RAW 기본 현상"]));
     assert_eq!(stored["linear_raw"], json!(true));
+}
+
+/// Point 4: A write-locked SQLite library must stop immediately on the first library error in
+/// `reset_photos` and `auto_sync` (wait time must not scale with N photos), report the exact
+/// `97f5c1cd` error text and dialog, and keep already-waiting resets alive with counts intact.
+#[test]
+fn p4_locked_library_does_not_scale_with_photo_count_and_keeps_waiting_resets() {
+    let _lang = lang_lock();
+    grainy_i18n::set_language(grainy_i18n::Language::Korean);
+
+    let temp = tempfile::tempdir().unwrap();
+    let lib_dir = temp.path().join("library");
+    let catalog = Catalog::new(&lib_dir).unwrap();
+    // Short busy_timeout (120ms) so 1 lock attempt is ~120ms while 20 attempts would be ~2,400ms.
+    catalog.connection().busy_timeout(Duration::from_millis(120)).unwrap();
+
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -1.5);
+    edited.set("contrast", 10);
+    let legacy_dng_info = json!({"format": "DNG", "raw_default_applied": ["RAW 기본 현상"]});
+
+    // Two waiting legacy DNGs followed by 20 JPEGs.
+    let dng1 = temp.path().join("wait1.dng");
+    let dng2 = temp.path().join("wait2.dng");
+    let dng1_id = catalog.add(dng1.to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
+    let dng2_id = catalog.add(dng2.to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
+    let mut jpg_ids = Vec::new();
+    for i in 0..20 {
+        let p = temp.path().join(format!("pic_{i:02}.jpg"));
+        let id = catalog.add(p.to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
+        jpg_ids.push(id);
+    }
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let pool = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate = Arc::clone(&gate);
+        Arc::new(move |_| {
+            let (m, cv) = &*gate;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            origin::DngKind::Known(true)
+        })
+    });
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.set_probe_pool(pool);
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.doc.select(2); // first JPEG open so we can also test JPEG-only Auto Sync first
+    cx.doc.select_all();
+    cx.flush();
+
+    // Open a second connection holding an active SQLite write transaction.
+    let locker = grainy_catalog::rusqlite::Connection::open(lib_dir.join("catalog.sqlite")).unwrap();
+
+    // Subtest A: reset_photos on [2 waiting DNGs + 20 JPEGs] under a write lock must stop on the
+    // FIRST JPEG lock error (~1 busy_timeout, NOT 20 * 120ms = 2400ms!), return Err, and keep both
+    // waiting DNGs alive!
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let t0 = Instant::now();
+    let res = crate::commands::sync::reset_photos(&mut cx);
+    let elapsed_reset = t0.elapsed();
+    locker.execute_batch("ROLLBACK").unwrap();
+
+    assert!(res.is_err(), "reset_photos must return Err on write-locked library, got {res:?}");
+    assert!(
+        elapsed_reset < Duration::from_millis(900),
+        "reset_photos retried across all 20 locked photos ({elapsed_reset:?}); must stop on first library error"
+    );
+    assert!(cx.doc.pending_origin(), "already-waiting DNGs must keep waiting after later library error");
+
+    // Release probe gate -> the 2 waiting DNGs finish and report cleanly!
+    {
+        let (m, cv) = &*gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while cx.doc.pending_origin() && Instant::now() < wait_end {
+        if cx.doc.origin_ready_to_poll() {
+            cx.flush();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!cx.doc.pending_origin());
+    assert_eq!(cx.doc.stored_settings_of(dng1_id).unwrap().f64("exposure"), 0.75);
+    assert_eq!(cx.doc.stored_settings_of(dng2_id).unwrap().f64("exposure"), 0.75);
+    assert!(cx.status().contains("2장 변경"), "waiting DNGs must report final count: {}", cx.status());
+
+    // Subtest B: Normal Auto Sync edit across 20 locked JPEGs must stop at first error (~120ms, NOT
+    // 20 * 120ms), open the sync_error dialog, set 97f5c1cd error status, and clear `syncing`.
+    cx.doc.select(2);
+    cx.doc.select_range(21, false);
+    cx.flush();
+    cx.state::<crate::commands::sync::SyncState>().auto = true;
+    cx.doc.edit_mut().set("contrast", 42);
+    cx.doc.edit_mut().commit("보정 변경");
+    // Flush the open photo while unlocked, then lock before `after_flush` runs Auto Sync on targets.
+    cx.doc.flush().unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let t1 = Instant::now();
+    crate::commands::sync::after_flush(&mut cx);
+    let elapsed_sync = t1.elapsed();
+    locker.execute_batch("ROLLBACK").unwrap();
+
+    assert!(
+        elapsed_sync < Duration::from_millis(900),
+        "auto_sync retried across all 19 locked targets ({elapsed_sync:?}); must stop on first library error"
+    );
+    assert!(!cx.state::<crate::commands::sync::SyncState>().syncing);
+    assert!(
+        cx.status().starts_with("처리하지 못했습니다:"),
+        "normal Auto Sync error must match 97f5c1cd status: {}",
+        cx.status()
+    );
+    assert!(
+        cx.dialogs.iter().any(|d| d.id() == "sync_error"),
+        "normal Auto Sync error must open sync_error dialog as in 97f5c1cd"
+    );
+    cx.dialogs.clear();
+
+    // Subtest C: Already-changed photo + waiting DNG + error on later photo -> stops immediately,
+    // reports error WITH already-changed count, and keeps already-changed count when waiting DNG finishes!
+    let temp_c = tempfile::tempdir().unwrap();
+    let cat_c = Catalog::new(temp_c.path().join("lib_c")).unwrap();
+    let c_jpg1 = cat_c.add(temp_c.path().join("c1.jpg").to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
+    let c_dng = cat_c
+        .add(temp_c.path().join("c2.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false)
+        .unwrap() as u64;
+    let c_bad = cat_c.add(temp_c.path().join("c3.jpg").to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
+    let c_after =
+        cat_c.add(temp_c.path().join("c4.jpg").to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
+    cat_c
+        .connection()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_c3 BEFORE UPDATE ON photos WHEN NEW.id = {c_bad} \
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;"
+        ))
+        .unwrap();
+    let gate_c = Arc::new((Mutex::new(false), Condvar::new()));
+    let pool_c = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate_c = Arc::clone(&gate_c);
+        Arc::new(move |_| {
+            let (m, cv) = &*gate_c;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            origin::DngKind::Known(true)
+        })
+    });
+    let mut doc_c = CatalogDocument::with_catalog(cat_c).unwrap();
+    doc_c.set_probe_pool(pool_c);
+    doc_c.refresh_now().unwrap();
+    let mut cx_c = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc_c));
+    cx_c.doc.select(0);
+    cx_c.doc.select_all();
+    cx_c.flush();
+
+    let err_msg = crate::commands::sync::reset_photos(&mut cx_c).expect_err("must stop and return Err on c_bad");
+    assert!(err_msg.contains("disk full") && err_msg.contains("보정 초기화 · 1장 변경"), "got: {err_msg}");
+    assert_eq!(cx_c.doc.stored_settings_of(c_jpg1).unwrap().f64("exposure"), 0.0, "c1 changed before error");
+    assert_eq!(cx_c.doc.stored_settings_of(c_after).unwrap().f64("exposure"), -1.5, "c4 must not be attempted");
+    assert!(cx_c.doc.pending_origin(), "c2 DNG must keep waiting");
+
+    {
+        let (m, cv) = &*gate_c;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while cx_c.doc.pending_origin() && Instant::now() < wait_end {
+        if cx_c.doc.origin_ready_to_poll() {
+            cx_c.flush();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(cx_c.doc.stored_settings_of(c_dng).unwrap().f64("exposure"), 0.75);
+    assert!(
+        cx_c.status().contains("보정 초기화 · 2장 변경"),
+        "already-changed c1 must not be lost from final count: {}",
+        cx_c.status()
+    );
+}
+
+/// Point 4: Normal Auto Sync edits must behave identically to `97f5c1cd` (including stopping on a
+/// deleted photo with exact error text and dialog), while JPEG-only resets skip deleted photos and
+/// match `97f5c1cd` on every other error.
+#[test]
+fn p4_normal_auto_sync_and_jpeg_only_reset_match_97f5c1cd_exactly() {
+    let _lang = lang_lock();
+    grainy_i18n::set_language(grainy_i18n::Language::Korean);
+
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", 1.25);
+    edited.set("contrast", 15);
+    let j1 = catalog.add(temp.path().join("j1.jpg").to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
+    let j2 = catalog.add(temp.path().join("j2.jpg").to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
+    let j3 = catalog.add(temp.path().join("j3.jpg").to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
+    let j4 = catalog.add(temp.path().join("j4.jpg").to_str().unwrap(), Some(&edited), None, false).unwrap() as u64;
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.doc.select(0);
+    cx.doc.select_all();
+    cx.flush();
+    cx.state::<crate::commands::sync::SyncState>().auto = true;
+
+    // Delete j3 directly in SQLite (simulating external deletion while listed).
+    cx.doc.metadata_catalog().unwrap().remove_photos(&[j3 as i64]).unwrap();
+
+    // 1) Normal Auto Sync edit MUST NOT skip deleted photo (exact 97f5c1cd behavior)!
+    cx.doc.edit_mut().set("contrast", 40);
+    cx.doc.edit_mut().commit("보정 변경");
+    cx.flush();
+    assert_eq!(cx.doc.stored_settings_of(j1).unwrap().i64("contrast"), 40);
+    assert_eq!(cx.doc.stored_settings_of(j2).unwrap().i64("contrast"), 40);
+    assert_eq!(
+        cx.doc.stored_settings_of(j4).unwrap().i64("contrast"),
+        15,
+        "normal Auto Sync must stop at deleted j3 (exact 97f5c1cd behavior)"
+    );
+    assert_eq!(
+        cx.status(),
+        "처리하지 못했습니다: photo not found · Auto Sync · 2장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 각 사진의 보정 기록에서 복원하세요."
+    );
+    assert!(cx.dialogs.iter().any(|d| d.id() == "sync_error"));
+    assert!(!cx.state::<crate::commands::sync::SyncState>().syncing);
+    cx.dialogs.clear();
+
+    // 2) JPEG-only reset_photos skips deleted j3 and resets j1, j2, j4 with exact 97f5c1cd status!
+    let count = crate::commands::sync::reset_photos(&mut cx).unwrap();
+    assert_eq!(count, 4);
+    assert_eq!(cx.doc.stored_settings_of(j1).unwrap().f64("exposure"), 0.0);
+    assert_eq!(cx.doc.stored_settings_of(j2).unwrap().f64("exposure"), 0.0);
+    assert_eq!(cx.doc.stored_settings_of(j4).unwrap().f64("exposure"), 0.0);
+    assert_eq!(
+        cx.status(),
+        "보정 초기화 · 3장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 각 사진의 보정 기록에서 복원하세요."
+    );
+
+    // 3) JPEG-only reset_photos with a non-deleted error matches 97f5c1cd text & Err return!
+    let mut dirty = grainy_core::defaults();
+    dirty.set("exposure", 2.0);
+    cx.doc.edit_photos_changed(&[j1, j2, j4], &[dirty.clone(), dirty.clone(), dirty], "테스트").unwrap();
+    cx.doc
+        .metadata_catalog()
+        .unwrap()
+        .connection()
+        .execute_batch(&format!(
+            "CREATE TRIGGER fail_j4 BEFORE UPDATE ON photos WHEN NEW.id = {j4} \
+             BEGIN SELECT RAISE(ABORT, 'write denied'); END;"
+        ))
+        .unwrap();
+    let err = crate::commands::sync::reset_photos(&mut cx).expect_err("must fail on j4");
+    assert_eq!(
+        err,
+        "write denied · 보정 초기화 · 2장 변경 · 실행 취소는 열린 사진에만 적용됩니다. 다른 사진은 각 사진의 보정 기록에서 복원하세요."
+    );
+    assert_eq!(cx.doc.stored_settings_of(j4).unwrap().f64("exposure"), 2.0);
+}
+
+/// Point 4: `poll_resets` must stop SQLite attempts on the first library error in that call,
+/// leave all unapplied finished photos unchanged, report the error once with exact counts, keep
+/// single-photo errors (deleted/missing/unreadable) isolated, and keep `flush` working afterwards.
+#[test]
+fn p4_poll_resets_stops_on_library_error_reports_once_and_single_photo_errors_keep_going() {
+    let _lang = lang_lock();
+    grainy_i18n::set_language(grainy_i18n::Language::Korean);
+
+    // Subtest A: 40 finished DNGs (including the open photo!) hitting a write-locked library in `flush()`.
+    let temp = tempfile::tempdir().unwrap();
+    let lib_dir = temp.path().join("library");
+    let catalog = Catalog::new(&lib_dir).unwrap();
+    catalog.connection().busy_timeout(Duration::from_millis(120)).unwrap();
+
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -1.5);
+    let legacy_dng_info = json!({"format": "DNG", "raw_default_applied": ["RAW 기본 현상"]});
+    let mut ids = Vec::new();
+    for i in 0..40 {
+        let p = temp.path().join(format!("locked_{i:02}.dng"));
+        let id = catalog.add(p.to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
+        ids.push(id);
+    }
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let finished = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pool = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate = Arc::clone(&gate);
+        let finished = Arc::clone(&finished);
+        Arc::new(move |_| {
+            let (m, cv) = &*gate;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            drop(open);
+            finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            origin::DngKind::Known(true)
+        })
+    });
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.set_probe_pool(pool);
+    doc.refresh_now().unwrap();
+    let mut cx = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc));
+    cx.doc.select(0);
+    cx.doc.select_all();
+    cx.flush();
+    assert_eq!(crate::commands::sync::reset_photos(&mut cx).unwrap(), 40);
+
+    // Let all 40 probes finish.
+    {
+        let (m, cv) = &*gate;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while finished.load(std::sync::atomic::Ordering::SeqCst) < 40 && Instant::now() < wait_end {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), 40);
+
+    // Lock the database for writing, then call full `cx.flush()`.
+    let locker = grainy_catalog::rusqlite::Connection::open(lib_dir.join("catalog.sqlite")).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let t0 = Instant::now();
+    cx.flush();
+    let elapsed = t0.elapsed();
+    locker.execute_batch("ROLLBACK").unwrap();
+
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "poll_resets retried SQLite across multiple chunks/photos ({elapsed:?}); must stop on first library error"
+    );
+    assert!(!cx.doc.pending_origin(), "finished entries must be handled and cleared without retrying");
+    for &id in &ids {
+        assert_eq!(
+            cx.doc.stored_settings_of(id).unwrap().f64("exposure"),
+            -1.5,
+            "photo {id} must remain unchanged after library lock error"
+        );
+    }
+    assert_eq!(cx.settings().f64("exposure"), -1.5, "open photo must remain unchanged on library lock error");
+    assert!(
+        cx.status().contains("오류 40장") && cx.status().contains("0장 변경"),
+        "must report error once with exact photo counts: {}",
+        cx.status()
+    );
+
+    // `flush` must still work cleanly once the lock is released!
+    cx.doc.edit_mut().set("contrast", 33);
+    cx.doc.edit_mut().commit("보정 변경");
+    cx.flush();
+    assert_eq!(cx.doc.stored_settings_of(ids[0]).unwrap().i64("contrast"), 33);
+
+    // Subtest B: Single-photo errors (deleted, missing, unreadable) never stop the others!
+    let temp_b = tempfile::tempdir().unwrap();
+    let cat_b = Catalog::new(temp_b.path().join("lib_b")).unwrap();
+    let g1 = cat_b.add(temp_b.path().join("good1.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
+    let del = cat_b.add(temp_b.path().join("deleted.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
+    let mis = cat_b.add(temp_b.path().join("missing.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
+    let bad = cat_b.add(temp_b.path().join("unreadable.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
+    let g2 = cat_b.add(temp_b.path().join("good2.dng").to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
+
+    let gate_b = Arc::new((Mutex::new(false), Condvar::new()));
+    let pool_b = origin::DngProbePool::with_prober(4, 64, origin::system_clock(), {
+        let gate_b = Arc::clone(&gate_b);
+        Arc::new(move |path| {
+            let (m, cv) = &*gate_b;
+            let mut open = m.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            match name {
+                "missing.dng" => origin::DngKind::Missing,
+                "unreadable.dng" => origin::DngKind::Unreadable,
+                _ => origin::DngKind::Known(true),
+            }
+        })
+    });
+    let mut doc_b = CatalogDocument::with_catalog(cat_b).unwrap();
+    doc_b.set_probe_pool(pool_b);
+    doc_b.refresh_now().unwrap();
+    let mut cx_b = AppContext::new(&egui::Context::default(), Box::new(TestCard::default()), Box::new(doc_b));
+    cx_b.doc.select(0);
+    cx_b.doc.select_all();
+    cx_b.flush();
+    assert_eq!(crate::commands::sync::reset_photos(&mut cx_b).unwrap(), 5);
+    cx_b.doc.metadata_catalog().unwrap().remove_photos(&[del as i64]).unwrap();
+
+    {
+        let (m, cv) = &*gate_b;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while cx_b.doc.pending_origin() && Instant::now() < wait_end {
+        if cx_b.doc.origin_ready_to_poll() {
+            cx_b.flush();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(cx_b.doc.stored_settings_of(g1).unwrap().f64("exposure"), 0.75);
+    assert_eq!(cx_b.doc.stored_settings_of(g2).unwrap().f64("exposure"), 0.75);
+    assert_eq!(cx_b.doc.stored_settings_of(mis).unwrap().f64("exposure"), -1.5);
+    assert_eq!(cx_b.doc.stored_settings_of(bad).unwrap().f64("exposure"), -1.5);
+    assert!(
+        cx_b.status().contains("2장 변경") && cx_b.status().contains("원본 없음 1장") && cx_b.status().contains("읽기 실패 1장"),
+        "status={}",
+        cx_b.status()
+    );
 }

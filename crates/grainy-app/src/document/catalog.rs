@@ -1118,17 +1118,29 @@ impl CatalogDocument {
         const WRITE_CHUNK: usize = 25;
         let frame_start = Instant::now();
         let mut processed_any = false;
+        let mut library_error: Option<String> = None;
         let mut idx = 0;
 
+        enum OpenApply {
+            Changed,
+            Unchanged,
+            Deleted,
+            Cancelled,
+        }
+
         while idx < ready.len() {
-            if processed_any && budget.is_some_and(|limit| frame_start.elapsed() >= limit) {
+            if library_error.is_none() && processed_any && budget.is_some_and(|limit| frame_start.elapsed() >= limit) {
                 break;
             }
             // Group up to WRITE_CHUNK consecutive ready non-open writable Known items into one SQLite transaction,
             // preserving one complete history row + `undo:{id}` stack per photo.
             let mut tx_batch: Vec<(u64, DeferredReset, f64)> = Vec::new();
             while idx < ready.len() && tx_batch.len() < WRITE_CHUNK {
-                if processed_any && tx_batch.is_empty() && budget.is_some_and(|limit| frame_start.elapsed() >= limit) {
+                if library_error.is_none()
+                    && processed_any
+                    && tx_batch.is_empty()
+                    && budget.is_some_and(|limit| frame_start.elapsed() >= limit)
+                {
                     break;
                 }
                 let id = ready[idx];
@@ -1169,49 +1181,132 @@ impl CatalogDocument {
                     self.finish_batch_entry(batch_id, id, outcome);
                     continue;
                 };
-                if !self.read_only && self.current_id() != id {
-                    tx_batch.push((id, request, ev));
-                    continue;
-                }
-                // Open photo or read-only library: handle individually.
                 if !self.read_only {
-                    let row = match self.catalog.photo(id as i64) {
-                        Ok(Some(row)) => row,
-                        Ok(None) => {
-                            self.finish_batch_entry(batch_id, id, BatchOutcome::Deleted);
-                            continue;
-                        }
-                        Err(error) => {
-                            self.finish_batch_entry(batch_id, id, BatchOutcome::Error(err(error)));
-                            continue;
-                        }
-                    };
-                    let row_path = Path::new(row["path"].as_str().unwrap_or_default());
-                    let row_fp = origin::fingerprint_of(&row["info"]);
-                    if row_path != request.path || row_fp != request.fingerprint {
-                        self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
+                    if let Some(ref error) = library_error {
+                        // A library-level error already occurred in this call: stop SQLite attempts and
+                        // leave remaining finished photos unchanged.
+                        self.finish_batch_entry(batch_id, id, BatchOutcome::Error(error.clone()));
                         continue;
                     }
-                    if let (Some(expected_fp), Some(observed_fp)) =
-                        (origin::fingerprint_for_path(&row["info"], row_path), probe.observed_fingerprint())
-                    {
-                        if observed_fp != expected_fp {
-                            self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
-                            continue;
-                        }
+                    if self.current_id() != id {
+                        tx_batch.push((id, request, ev));
+                        continue;
                     }
-                    match self.reset_token(id) {
-                        Ok(tok) if tok == request.token => {}
-                        Ok(_) => {
+                    // Writable open photo: compute on a clone and commit atomically inside `immediate`
+                    // so a library write-lock error leaves `self.edit` unchanged and avoids retrying.
+                    let observed_fp = probe.observed_fingerprint();
+                    let mut base = request.start.settings;
+                    base.set("exposure", ev);
+                    let mut next_edit = self.edit.clone();
+                    let changed = match request.target {
+                        DeferredTarget::Whole => {
+                            next_edit.set_origin(base.clone());
+                            next_edit.pending_exposure = None;
+                            next_edit.reset_to(base, &request.label)
+                        }
+                        DeferredTarget::Partial { keys, panels } => {
+                            let base_full = crate::state::full_reset_settings(base.clone());
+                            next_edit.set_origin(base);
+                            next_edit.pending_exposure = None;
+                            let next = super::apply_reset_keys(next_edit.settings(), &base_full, &keys, &panels);
+                            if !crate::state::settings_eq(next_edit.settings(), &next) {
+                                next_edit.replace(next, &request.label);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        DeferredTarget::Slider { slider, allowed } => {
+                            next_edit.set_origin(base);
+                            next_edit.pending_exposure = None;
+                            slider.apply_allowed(&mut next_edit, allowed.as_ref());
+                            if next_edit.commit(&request.label) {
+                                next_edit.mark_last_commit_slider(slider);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    let verify_and_write = || -> grainy_catalog::Result<OpenApply> {
+                        let Some(row) = self.catalog.photo(id as i64)? else {
+                            return Ok(OpenApply::Deleted);
+                        };
+                        let row_path = Path::new(row["path"].as_str().unwrap_or_default());
+                        let row_fp = origin::fingerprint_of(&row["info"]);
+                        if row_path != request.path || row_fp != request.fingerprint {
+                            return Ok(OpenApply::Cancelled);
+                        }
+                        if let (Some(expected_fp), Some(observed_fp)) =
+                            (origin::fingerprint_for_path(&row["info"], row_path), observed_fp)
+                        {
+                            if observed_fp != expected_fp {
+                                return Ok(OpenApply::Cancelled);
+                            }
+                        }
+                        let token: Option<String> = {
+                            use rusqlite::OptionalExtension;
+                            self.catalog
+                                .connection()
+                                .query_row("SELECT token FROM preview_state WHERE photo_id=?", [id as i64], |r| {
+                                    r.get(0)
+                                })
+                                .optional()?
+                        };
+                        if token != request.token {
+                            return Ok(OpenApply::Cancelled);
+                        }
+                        if !changed || !next_edit.has_journal() {
+                            return Ok(OpenApply::Unchanged);
+                        }
+                        for change in next_edit.journal() {
+                            match change {
+                                Change::Committed { label, settings } => {
+                                    self.catalog.edit(id as i64, settings, label)?
+                                }
+                                Change::Restored { settings } => self.catalog.set_settings(id as i64, settings)?,
+                            }
+                        }
+                        self.save_undo_for(id, &next_edit)?;
+                        Ok(OpenApply::Changed)
+                    };
+                    let applied = if changed && next_edit.has_journal() {
+                        self.catalog.immediate(verify_and_write)
+                    } else {
+                        verify_and_write()
+                    };
+                    match applied {
+                        Ok(OpenApply::Changed) => {
+                            next_edit.take_journal();
+                            self.commits.extend(next_edit.take_commits().into_iter().map(|c| (id, c)));
+                            self.edit = next_edit;
+                            self.refresh_history();
+                            self.bump(id);
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Changed);
+                            if budget.is_some() {
+                                break;
+                            }
+                        }
+                        Ok(OpenApply::Unchanged) => {
+                            self.edit = next_edit;
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Unchanged);
+                        }
+                        Ok(OpenApply::Deleted) => {
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Deleted);
+                        }
+                        Ok(OpenApply::Cancelled) => {
                             self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
-                            continue;
                         }
                         Err(error) => {
-                            self.finish_batch_entry(batch_id, id, BatchOutcome::Error(error));
-                            continue;
+                            let message = err(error);
+                            library_error = Some(message.clone());
+                            self.finish_batch_entry(batch_id, id, BatchOutcome::Error(message));
                         }
                     }
-                } else if self.current_id() != id {
+                    continue;
+                }
+                // Read-only library: in-memory only.
+                if self.current_id() != id {
                     if let Some(mem) = self.memory.get(&id) {
                         if !crate::state::settings_eq(mem.settings(), &request.expected_settings) {
                             self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
@@ -1283,12 +1378,15 @@ impl CatalogDocument {
                     Err(error) => BatchOutcome::Error(error),
                 };
                 self.finish_batch_entry(batch_id, id, outcome);
-                if budget.is_some() && self.current_id() == id && self.edit.has_journal() {
-                    break;
-                }
             }
 
             if tx_batch.is_empty() {
+                continue;
+            }
+            if let Some(ref error) = library_error {
+                for (id, request, _) in tx_batch {
+                    self.finish_batch_entry(request.batch_id, id, BatchOutcome::Error(error.clone()));
+                }
                 continue;
             }
             // Write the chunk of non-open photos inside ONE immediate SQLite transaction while keeping each photo
@@ -1367,6 +1465,7 @@ impl CatalogDocument {
                 }
                 Err(error) => {
                     let message = err(error);
+                    library_error = Some(message.clone());
                     for (id, request, _) in tx_batch {
                         self.finish_batch_entry(request.batch_id, id, BatchOutcome::Error(message.clone()));
                     }
@@ -1408,7 +1507,11 @@ impl CatalogDocument {
 
     /// Port of `save_undo`.
     fn save_undo(&self, id: u64) -> grainy_catalog::Result<()> {
-        let (undo, redo) = self.edit.stored_stacks();
+        self.save_undo_for(id, &self.edit)
+    }
+
+    fn save_undo_for(&self, id: u64, edit: &EditState) -> grainy_catalog::Result<()> {
+        let (undo, redo) = edit.stored_stacks();
         let value = json!({
             "undo": undo.iter().map(stored).collect::<Vec<_>>(),
             "redo": redo.iter().map(stored).collect::<Vec<_>>(),

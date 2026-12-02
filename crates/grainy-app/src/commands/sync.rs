@@ -76,7 +76,7 @@ pub struct SyncState {
     /// The open photo at the last frame.
     seen: u64,
     /// Auto Sync is writing (`manager.syncing`).
-    pub(super) syncing: bool,
+    pub(crate) syncing: bool,
     /// Labels of commits made with `manager.syncing=True` (spatial repairs that stay on their photo), each skipped
     /// once by Auto Sync.
     pub local_commits: Vec<String>,
@@ -447,6 +447,37 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
         }
         state.copy_keys.clone()
     };
+    // Non-reset Auto Sync: preserve the exact 97f5c1cd path (errors, messages, return value, counts, syncing flag).
+    if !commit.whole_reset && commit.slider_reset.is_none() {
+        let (changes, panels) = auto_changes(commit, &keys);
+        if changes.is_empty() && panels.is_empty() {
+            return Ok(());
+        }
+        cx.state::<SyncState>().syncing = true;
+        let mut changed = vec![id];
+        let result = (|| {
+            for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
+                let target = cx.doc.stored_settings_of(target_id)?;
+                let value = auto_synced_with_lenses(
+                    &changes,
+                    &panels,
+                    &commit.settings,
+                    &target,
+                    &cx.doc.photo_info(target_id),
+                    loaded_lenses(cx),
+                )?;
+                changed.extend(cx.doc.edit_photos_changed(&[target_id], &[value], "Auto Sync")?);
+            }
+            Ok(())
+        })();
+        if changed.len() > 1 {
+            super::edit::batch_status(cx, "Auto Sync", &changed);
+        }
+        cx.state::<SyncState>().syncing = false;
+        return result
+            .map_err(|error: String| if changed.len() > 1 { format!("{} · {}", tr(&error), cx.status()) } else { error });
+    }
+
     let selected = grainy_core::settings::copy_keys_with_extensions(&keys);
     let open_is_raw = cx.doc.index_of(id).is_some_and(|i| cx.doc.photos()[i].is_raw());
     let (changes, panels, moved_panels) = auto_changes_with_moved(commit, &keys);
@@ -456,7 +487,7 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
     cx.state::<SyncState>().syncing = true;
     let mut changed = vec![id];
     let mut waiting = Vec::new();
-    let mut errors = Vec::new();
+    let mut first_error: Option<String> = None;
     let change_keys: Vec<String> = changes.keys().cloned().collect();
     for target_id in selected_ids(cx).into_iter().filter(|i| *i != id) {
         let target_is_raw = cx.doc.index_of(target_id).is_some_and(|i| cx.doc.photos()[i].is_raw());
@@ -497,26 +528,30 @@ fn auto_sync(cx: &mut AppContext, id: u64, commit: &Commit) -> Result<(), String
                 waiting.push(target_id);
             }
             Err(error) if error == "photo not found" => {}
-            Err(error) => errors.push(error),
+            Err(error) => {
+                first_error = Some(error);
+                break;
+            }
         }
     }
     cx.state::<SyncState>().syncing = false;
     if !waiting.is_empty() {
-        cx.doc.track_reset_batch("Auto Sync", &changed, &waiting, &errors);
-        super::edit::waiting_reset_status(cx, "Auto Sync", &changed, waiting.len(), &errors);
-    } else if !errors.is_empty() {
-        super::edit::finish_reset_report(
-            cx,
-            crate::document::ResetBatchReport {
-                label: "Auto Sync".into(),
-                changed,
-                finished: 1,
-                errors,
-                ..Default::default()
-            },
-        );
-    } else if changed.len() > 1 {
+        cx.doc.track_reset_batch("Auto Sync", &changed, &waiting, &[]);
+        if let Some(error) = first_error {
+            if changed.len() > 1 {
+                super::edit::batch_status(cx, "Auto Sync", &changed);
+                return Err(format!("{} · {}", tr(&error), cx.status()));
+            }
+            return Err(error);
+        }
+        super::edit::waiting_reset_status(cx, "Auto Sync", &changed, waiting.len(), &[]);
+        return Ok(());
+    }
+    if changed.len() > 1 {
         super::edit::batch_status(cx, "Auto Sync", &changed);
+    }
+    if let Some(error) = first_error {
+        return Err(if changed.len() > 1 { format!("{} · {}", tr(&error), cx.status()) } else { error });
     }
     Ok(())
 }
@@ -595,7 +630,7 @@ pub fn reset_photos(cx: &mut AppContext) -> Result<usize, String> {
     let ids = selected_ids(cx);
     let mut changed = Vec::new();
     let mut waiting = Vec::new();
-    let mut errors = Vec::new();
+    let mut first_error: Option<String> = None;
     for &id in &ids {
         match cx.doc.reset_photo(id, "보정 초기화") {
             Ok(ResetOutcome::Changed) => changed.push(id),
@@ -606,23 +641,28 @@ pub fn reset_photos(cx: &mut AppContext) -> Result<usize, String> {
                 waiting.push(id);
             }
             Err(error) if error == "photo not found" => {}
-            Err(error) => errors.push(error),
+            Err(error) => {
+                first_error = Some(error);
+                break;
+            }
         }
     }
     if !waiting.is_empty() {
-        cx.doc.track_reset_batch("보정 초기화", &changed, &waiting, &errors);
-        super::edit::waiting_reset_status(cx, "보정 초기화", &changed, waiting.len(), &errors);
-    } else if !errors.is_empty() {
-        super::edit::finish_reset_report(
-            cx,
-            crate::document::ResetBatchReport {
-                label: "보정 초기화".into(),
-                changed,
-                finished: 1,
-                errors,
-                ..Default::default()
-            },
-        );
+        cx.doc.track_reset_batch("보정 초기화", &changed, &waiting, &[]);
+        if let Some(error) = first_error {
+            if changed.is_empty() {
+                return Err(error);
+            }
+            super::edit::batch_status(cx, "보정 초기화", &changed);
+            return Err(format!("{} · {}", tr(&error), cx.status()));
+        }
+        super::edit::waiting_reset_status(cx, "보정 초기화", &changed, waiting.len(), &[]);
+    } else if let Some(error) = first_error {
+        if changed.is_empty() {
+            return Err(error);
+        }
+        super::edit::batch_status(cx, "보정 초기화", &changed);
+        return Err(format!("{} · {}", tr(&error), cx.status()));
     } else {
         super::edit::batch_status(cx, "보정 초기화", &changed);
     }
