@@ -62,6 +62,25 @@ pub(crate) fn fingerprint_of(info: &Value) -> Option<Fingerprint> {
     fingerprint_of_map(info.as_object()?)
 }
 
+/// Returns the stored `(size, mtime_ns)` fingerprint only when its recorded `path` (if any) matches
+/// `path`. After a relink, the stored `file_fingerprint` keeps the original path (as in 0.7.0 for
+/// offline previews and folder recovery), so callers probing or caching the new path must not treat
+/// the old path's fingerprint as belonging to `path`.
+pub(crate) fn fingerprint_for_path_map(info: &Map<String, Value>, path: &Path) -> Option<Fingerprint> {
+    let fp = info.get("file_fingerprint")?;
+    if let Some(recorded) = fp.get("path").and_then(Value::as_str) {
+        let p = grainy_catalog::folders::Platform::native();
+        if p.path_key(recorded) != p.path_key(&path.to_string_lossy()) {
+            return None;
+        }
+    }
+    Some((fp.get("size")?.as_u64()?, fp.get("mtime_ns")?.as_u64()?))
+}
+
+pub(crate) fn fingerprint_for_path(info: &Value, path: &Path) -> Option<Fingerprint> {
+    fingerprint_for_path_map(info.as_object()?, path)
+}
+
 /// Reads the current on-disk `(size, mtime_ns)` fingerprint. Must ONLY be called on background threads.
 pub(crate) fn file_fingerprint(path: &Path) -> Option<Fingerprint> {
     let meta = std::fs::metadata(path).ok()?;
@@ -87,7 +106,31 @@ pub(crate) fn cached_dng_linear(path: &Path, fingerprint: Option<Fingerprint>) -
 /// Drops any cached linear/mosaic entries recorded for `path` (e.g. after file replacement or relink).
 pub(crate) fn forget_dng_path(path: &Path) {
     let mut cache = dng_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.retain(|(p, _), _| p != path);
+    if cache.is_empty() {
+        return;
+    }
+    let key = grainy_catalog::folders::Platform::native().path_key(&path.to_string_lossy());
+    cache.retain(|(p, _), _| grainy_catalog::folders::Platform::native().path_key(&p.to_string_lossy()) != key);
+}
+
+/// Drops any cached linear/mosaic entries matching any path in `paths` under a single lock acquisition.
+pub(crate) fn forget_dng_paths(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut cache = dng_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.is_empty() {
+        return;
+    }
+    let p = grainy_catalog::folders::Platform::native();
+    let keys: std::collections::HashSet<String> = paths.iter().map(|path| p.path_key(&path.to_string_lossy())).collect();
+    cache.retain(|(cached, _), _| !keys.contains(&p.path_key(&cached.to_string_lossy())));
+}
+
+/// Clears all cached linear/mosaic entries (e.g. when restoring a catalog backup).
+pub(crate) fn clear_dng_cache() {
+    let mut cache = dng_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.clear();
 }
 
 pub(crate) fn is_dng_path(path: &Path) -> bool {
@@ -95,7 +138,8 @@ pub(crate) fn is_dng_path(path: &Path) -> bool {
 }
 
 /// Whether `incoming` metadata describes the exact same underlying file as `existing` metadata.
-/// A changed `file_fingerprint` (size or mtime) or changed file `format` means the file was replaced or relinked.
+/// A changed `file_fingerprint` (path, size or mtime) or changed file `format` means the file was
+/// replaced or relinked.
 pub(crate) fn same_file_metadata(existing: &Map<String, Value>, incoming: &Map<String, Value>) -> bool {
     let old_fp = fingerprint_of_map(existing);
     let new_fp = fingerprint_of_map(incoming);
@@ -103,6 +147,15 @@ pub(crate) fn same_file_metadata(existing: &Map<String, Value>, incoming: &Map<S
         (Some(a), Some(b)) if a != b => return false,
         (Some(_), None) | (None, Some(_)) => return false,
         _ => {}
+    }
+    if let (Some(old_path), Some(new_path)) = (
+        existing.get("file_fingerprint").and_then(|v| v.get("path")).and_then(Value::as_str),
+        incoming.get("file_fingerprint").and_then(|v| v.get("path")).and_then(Value::as_str),
+    ) {
+        let p = grainy_catalog::folders::Platform::native();
+        if p.path_key(old_path) != p.path_key(new_path) {
+            return false;
+        }
     }
     !matches!(
         (existing.get("format").and_then(Value::as_str), incoming.get("format").and_then(Value::as_str)),
@@ -764,7 +817,7 @@ pub(super) fn read_with(
         return Ok(Some(Start { settings: mosaic, pending: None }));
     }
 
-    let fingerprint = fingerprint_of(info);
+    let fingerprint = fingerprint_for_path(info, path);
     if let Some(is_linear) = cached_dng_linear(path, fingerprint) {
         return Ok(Some(Start { settings: if is_linear { linear } else { mosaic }, pending: None }));
     }

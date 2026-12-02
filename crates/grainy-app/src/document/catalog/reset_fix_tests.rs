@@ -935,3 +935,400 @@ fn p2_1000_results_at_once_chunked_under_100ms_and_lifecycle_safe() {
         cv.notify_all();
     }
 }
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/rawload/_files").join(name)
+}
+
+fn raw_metadata_text(catalog: &Catalog, id: u64) -> String {
+    catalog.connection().query_row("SELECT metadata FROM photos WHERE id=?", [id as i64], |r| r.get(0)).unwrap()
+}
+
+/// Point 3: A linear DNG with a real offline preview (`previews/<id>.npz`) must still open its
+/// offline preview after `Relink` and after `ApplyRelinks` when the original becomes unavailable.
+#[test]
+fn p3_relinked_linear_dng_keeps_offline_preview_working() {
+    use crate::document::catalog::files::FileOp;
+    use grainy_library::folder_locations::Plan;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir_a = temp.path().join("dir_a");
+    let dir_b = temp.path().join("dir_b");
+    let dir_c = temp.path().join("dir_c");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&dir_c).unwrap();
+
+    let dng1_a = dir_a.join("shot1.dng");
+    let dng2_a = dir_a.join("shot2.dng");
+    std::fs::copy(fixture("linear.dng"), &dng1_a).unwrap();
+    std::fs::copy(fixture("linear.dng"), &dng2_a).unwrap();
+
+    let lib_dir = temp.path().join("library");
+    let catalog = Catalog::new(&lib_dir).unwrap();
+    let report =
+        import::import_files(&catalog, &[dng1_a.clone(), dng2_a.clone()], &[], &AtomicBool::new(false), &|_, _, _| {})
+            .unwrap();
+    assert_eq!(report.added.len(), 2);
+    let id1 = report.added[0] as u64;
+    let id2 = report.added[1] as u64;
+
+    // Create real offline previews for both linear DNGs.
+    let previews_dir = lib_dir.join("previews");
+    std::fs::create_dir_all(&previews_dir).unwrap();
+    for id in [id1, id2] {
+        let row = catalog.photo(id as i64).unwrap().unwrap();
+        crate::commands::files::write_packet(&previews_dir, &row).unwrap();
+    }
+
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+
+    // Relink shot1 via FileOp::Relink -> remove original -> offline preview must still open.
+    let dng1_b = dir_b.join("shot1.dng");
+    std::fs::rename(&dng1_a, &dng1_b).unwrap();
+    doc.file_op(FileOp::Relink { id: id1, path: dng1_b.to_string_lossy().into_owned() }).unwrap();
+    doc.refresh_now().unwrap();
+    std::fs::remove_file(&dng1_b).unwrap();
+    let settings1 = doc.stored_settings_of(id1).unwrap();
+    let loaded1 = crate::worker::offline_photo(&lib_dir, id1 as i64, &settings1)
+        .expect("offline preview must still open after Relink when original is unavailable");
+    assert_eq!(loaded1.metadata["offline_preview"], json!(true));
+
+    // Relink shot2 via FileOp::ApplyRelinks -> remove original -> offline preview must still open.
+    let dng2_c = dir_c.join("shot2.dng");
+    std::fs::rename(&dng2_a, &dng2_c).unwrap();
+    let plan = Plan {
+        source: dir_a.to_string_lossy().into_owned(),
+        destination: dir_c.to_string_lossy().into_owned(),
+        updates: vec![(dng2_c.to_string_lossy().into_owned(), id2 as i64)],
+        found: 1,
+        missing: 0,
+    };
+    doc.file_op(FileOp::ApplyRelinks { plans: vec![plan] }).unwrap();
+    doc.refresh_now().unwrap();
+    std::fs::remove_file(&dng2_c).unwrap();
+    let settings2 = doc.stored_settings_of(id2).unwrap();
+    let loaded2 = crate::worker::offline_photo(&lib_dir, id2 as i64, &settings2)
+        .expect("offline preview must still open after ApplyRelinks when original is unavailable");
+    assert_eq!(loaded2.metadata["offline_preview"], json!(true));
+}
+
+/// Point 3: After relinking a moved folder, moving the folder again must still recover it automatically
+/// using the preserved `file_fingerprint` (as in `97f5c1cd`).
+#[test]
+fn p3_relinked_folder_moved_again_is_still_recovered_automatically() {
+    use crate::document::catalog::files::FileOp;
+    use grainy_library::folder_locations::relink_plan;
+    use grainy_library::folder_recovery::recover_folders;
+
+    let temp = tempfile::tempdir().unwrap();
+    let v1 = temp.path().join("shoot_v1");
+    let v2 = temp.path().join("shoot_v2");
+    let v3 = temp.path().join("shoot_v3");
+    std::fs::create_dir_all(&v1).unwrap();
+
+    let p1 = v1.join("a.dng");
+    let p2 = v1.join("b.jpg");
+    let p3 = v1.join("c.jpg");
+    std::fs::copy(fixture("linear.dng"), &p1).unwrap();
+    image::RgbImage::from_pixel(24, 16, image::Rgb([10, 40, 80])).save(&p2).unwrap();
+    image::RgbImage::from_pixel(32, 20, image::Rgb([200, 120, 60])).save(&p3).unwrap();
+
+    let lib_dir = temp.path().join("library");
+    let catalog = Catalog::new(&lib_dir).unwrap();
+    let report = import::import_files(&catalog, &[p1, p2, p3], &[v1.clone()], &AtomicBool::new(false), &|_, _, _| {})
+        .unwrap();
+    assert_eq!(report.added.len(), 3);
+
+    // Move v1 -> v2 and relink via ApplyRelinks.
+    std::fs::rename(&v1, &v2).unwrap();
+    let plan = relink_plan(&catalog, &v1.to_string_lossy(), &v2.to_string_lossy()).unwrap();
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    doc.file_op(FileOp::ApplyRelinks { plans: vec![plan] }).unwrap();
+    doc.refresh_now().unwrap();
+    // Simulate moved folder with no saved directory identity or updated thumbnails at v2.
+    doc.save_preference("folder_identities", &json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(lib_dir.join("thumbnails"));
+
+    // Move v2 -> v3 and run automatic folder recovery.
+    std::fs::rename(&v2, &v3).unwrap();
+    let recovery = recover_folders(&lib_dir, None, None, &crate::folders::AppThumbnails).unwrap();
+    assert_eq!(
+        recovery.plans.len(),
+        1,
+        "folder moved again after relink must still be recovered automatically: unresolved={:?}",
+        recovery.unresolved
+    );
+    assert!(
+        grainy_catalog::folders::Platform::native().path_key(&recovery.plans[0].plan.destination)
+            == grainy_catalog::folders::Platform::native().path_key(&v3.to_string_lossy()),
+        "got destination {:?}",
+        recovery.plans[0].plan.destination
+    );
+    assert_eq!(recovery.plans[0].proof, "file_stats", "folder recovery must match via preserved file_fingerprint");
+}
+
+/// Point 3: After `Relink`, `ApplyRelinks`, `MoveFiles`, and `MoveFolder`, stored metadata JSON is
+/// byte-for-byte identical to `97f5c1cd` for legacy DNG (no `linear_raw`), NEF, and JPEG, and
+/// removes ONLY `linear_raw` from `.dng` rows that have it (in Python/catalog JSON formatting).
+/// Also verifies a relinked DNG cannot reuse cached old `linear_raw` and still resets cleanly
+/// when its mtime differs from the preserved old `file_fingerprint`.
+#[test]
+fn p3_relink_and_moves_match_070_metadata_bytes_and_strip_only_dng_linear_raw() {
+    use crate::document::catalog::files::FileOp;
+    use grainy_library::folder_locations::relink_plan;
+
+    let temp = tempfile::tempdir().unwrap();
+    let src_dir = temp.path().join("src");
+    let dst_dir = temp.path().join("dst");
+    let moved_dir = temp.path().join("moved");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let dng_path = src_dir.join("with_linear.dng");
+    let legacy_dng_path = src_dir.join("legacy.dng");
+    let nef_path = src_dir.join("shot.nef");
+    let jpg_path = src_dir.join("shot.jpg");
+    std::fs::copy(fixture("linear.dng"), &dng_path).unwrap();
+    std::fs::copy(fixture("linear.dng"), &legacy_dng_path).unwrap();
+    std::fs::copy(fixture("junk.nef"), &nef_path).unwrap();
+    image::RgbImage::from_pixel(16, 16, image::Rgb([90, 100, 110])).save(&jpg_path).unwrap();
+
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let dng_info = json!({
+        "format": "DNG",
+        "make": "Leica",
+        "iso": 100.0,
+        "linear_raw": true,
+        "preview_color_space": "Display P3",
+        "raw_default_applied": ["RAW 기본 현상"],
+        "file_fingerprint": {"path": dng_path.to_string_lossy(), "size": 31264, "mtime_ns": 111111}
+    });
+    let legacy_dng_info = json!({
+        "format": "DNG",
+        "make": "Leica",
+        "iso": 100.0,
+        "preview_color_space": "sRGB",
+        "raw_default_applied": ["RAW 기본 현상"],
+        "file_fingerprint": {"path": legacy_dng_path.to_string_lossy(), "size": 31264, "mtime_ns": 222222}
+    });
+    let nef_info = json!({
+        "format": "NEF",
+        "make": "NIKON CORPORATION",
+        "iso": 400.0,
+        "preview_color_space": "Display P3",
+        "raw_default_applied": ["RAW 기본 현상"],
+        "file_fingerprint": {"path": nef_path.to_string_lossy(), "size": 5120, "mtime_ns": 333333}
+    });
+    let jpg_info = json!({
+        "format": "JPEG",
+        "width": 16,
+        "height": 16,
+        "file_fingerprint": {"path": jpg_path.to_string_lossy(), "size": 700, "mtime_ns": 444444}
+    });
+
+    let mut edited = grainy_core::defaults();
+    edited.set("exposure", -2.0);
+    let dng_id = catalog.add(dng_path.to_str().unwrap(), Some(&edited), Some(&dng_info), false).unwrap() as u64;
+    let legacy_id =
+        catalog.add(legacy_dng_path.to_str().unwrap(), Some(&edited), Some(&legacy_dng_info), false).unwrap() as u64;
+    let nef_id = catalog.add(nef_path.to_str().unwrap(), Some(&edited), Some(&nef_info), false).unwrap() as u64;
+    let jpg_id = catalog.add(jpg_path.to_str().unwrap(), Some(&edited), Some(&jpg_info), false).unwrap() as u64;
+
+    let legacy_bytes_before = raw_metadata_text(&catalog, legacy_id);
+    let nef_bytes_before = raw_metadata_text(&catalog, nef_id);
+    let jpg_bytes_before = raw_metadata_text(&catalog, jpg_id);
+    let mut expected_dng_map = dng_info.as_object().unwrap().clone();
+    expected_dng_map.shift_remove("linear_raw");
+    let expected_dng_bytes = grainy_catalog::json::dumps(&Value::Object(expected_dng_map), true, false, false);
+
+    // 1) Test ApplyRelinks across all 4 rows (relinking DNG to a real mosaic DNG with different mtime!).
+    let dng_dst = dst_dir.join("with_linear.dng");
+    let legacy_dst = dst_dir.join("legacy.dng");
+    let nef_dst = dst_dir.join("shot.nef");
+    let jpg_dst = dst_dir.join("shot.jpg");
+    std::fs::copy(fixture("bayer0.dng"), &dng_dst).unwrap(); // mosaic DNG at new path!
+    std::fs::copy(&legacy_dng_path, &legacy_dst).unwrap();
+    std::fs::copy(&nef_path, &nef_dst).unwrap();
+    std::fs::copy(&jpg_path, &jpg_dst).unwrap();
+
+    // Poison cache for both old and new paths to make sure relink clears cached linear_raw.
+    origin::remember_dng_linear(&dng_path, origin::fingerprint_of(&dng_info), true);
+    origin::remember_dng_linear(&dng_dst, origin::fingerprint_of(&dng_info), true);
+
+    let plan = relink_plan(&catalog, &src_dir.to_string_lossy(), &dst_dir.to_string_lossy()).unwrap();
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    doc.file_op(FileOp::ApplyRelinks { plans: vec![plan] }).unwrap();
+    doc.refresh_now().unwrap();
+
+    let cat = doc.metadata_catalog().unwrap();
+    assert_eq!(raw_metadata_text(cat, dng_id), expected_dng_bytes, "DNG must strip ONLY linear_raw");
+    assert_eq!(raw_metadata_text(cat, legacy_id), legacy_bytes_before, "legacy DNG without linear_raw must be byte-identical");
+    assert_eq!(raw_metadata_text(cat, nef_id), nef_bytes_before, "NEF metadata must be byte-identical");
+    assert_eq!(raw_metadata_text(cat, jpg_id), jpg_bytes_before, "JPEG metadata must be byte-identical");
+    assert_eq!(origin::cached_dng_linear(&dng_dst, origin::fingerprint_of(&dng_info)), None);
+
+    // Resetting the relinked DNG (now pointing to bayer0.dng mosaic with different mtime than preserved
+    // old file_fingerprint) must probe the new file and reset to mosaic 1.5, NOT cancel or use stale 0.75!
+    let outcome = doc.reset_photo(dng_id, "보정 초기화").unwrap();
+    assert_eq!(outcome, ResetOutcome::Waiting);
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while doc.pending_origin() && Instant::now() < wait_end {
+        if doc.origin_ready_to_poll() {
+            doc.flush().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!doc.pending_origin());
+    assert_eq!(
+        doc.stored_settings_of(dng_id).unwrap().f64("exposure"),
+        1.5,
+        "relinked DNG must reset to new mosaic file's 1.5 even though old file_fingerprint was preserved"
+    );
+
+    // 2) Test FileOp::Relink on NEF, JPEG, and DNG (re-insert linear_raw first on dng_id).
+    {
+        let cat = doc.metadata_catalog().unwrap();
+        cat.connection()
+            .execute(
+                "UPDATE photos SET metadata=?1 WHERE id=?2",
+                grainy_catalog::rusqlite::params![
+                    grainy_catalog::json::dumps(&dng_info, true, false, false),
+                    dng_id as i64
+                ],
+            )
+            .unwrap();
+    }
+    let relink_dng = dst_dir.join("relinked_one.dng");
+    let relink_nef = dst_dir.join("relinked_one.nef");
+    let relink_jpg = dst_dir.join("relinked_one.jpg");
+    std::fs::copy(&dng_dst, &relink_dng).unwrap();
+    std::fs::copy(&nef_dst, &relink_nef).unwrap();
+    std::fs::copy(&jpg_dst, &relink_jpg).unwrap();
+
+    doc.file_op(FileOp::Relink { id: dng_id, path: relink_dng.to_string_lossy().into_owned() }).unwrap();
+    doc.file_op(FileOp::Relink { id: nef_id, path: relink_nef.to_string_lossy().into_owned() }).unwrap();
+    doc.file_op(FileOp::Relink { id: jpg_id, path: relink_jpg.to_string_lossy().into_owned() }).unwrap();
+    doc.refresh_now().unwrap();
+    let cat = doc.metadata_catalog().unwrap();
+    assert_eq!(raw_metadata_text(cat, dng_id), expected_dng_bytes, "Relink DNG must strip ONLY linear_raw");
+    assert_eq!(raw_metadata_text(cat, nef_id), nef_bytes_before, "Relink NEF must be byte-identical");
+    assert_eq!(raw_metadata_text(cat, jpg_id), jpg_bytes_before, "Relink JPEG must be byte-identical");
+
+    // 3) Test FileOp::MoveFiles and FileOp::MoveFolder also strip linear_raw from DNGs and keep NEF/JPEG identical!
+    {
+        let cat = doc.metadata_catalog().unwrap();
+        cat.connection()
+            .execute(
+                "UPDATE photos SET metadata=?1 WHERE id=?2",
+                grainy_catalog::rusqlite::params![
+                    grainy_catalog::json::dumps(&dng_info, true, false, false),
+                    dng_id as i64
+                ],
+            )
+            .unwrap();
+    }
+    let renamed_dng = dst_dir.join("renamed_one.dng");
+    doc.file_op(FileOp::MoveFiles {
+        mapping: vec![(relink_dng.to_string_lossy().into_owned(), renamed_dng.to_string_lossy().into_owned())],
+    })
+    .unwrap();
+    doc.refresh_now().unwrap();
+    assert_eq!(
+        raw_metadata_text(doc.metadata_catalog().unwrap(), dng_id),
+        expected_dng_bytes,
+        "MoveFiles must strip ONLY linear_raw from DNG"
+    );
+
+    {
+        let cat = doc.metadata_catalog().unwrap();
+        cat.connection()
+            .execute(
+                "UPDATE photos SET metadata=?1 WHERE id=?2",
+                grainy_catalog::rusqlite::params![
+                    grainy_catalog::json::dumps(&dng_info, true, false, false),
+                    dng_id as i64
+                ],
+            )
+            .unwrap();
+    }
+    doc.file_op(FileOp::MoveFolder {
+        source: dst_dir.to_string_lossy().into_owned(),
+        destination: moved_dir.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    doc.refresh_now().unwrap();
+    let cat = doc.metadata_catalog().unwrap();
+    assert_eq!(raw_metadata_text(cat, dng_id), expected_dng_bytes, "MoveFolder must strip ONLY linear_raw from DNG");
+    assert_eq!(raw_metadata_text(cat, nef_id), nef_bytes_before, "MoveFolder NEF must be byte-identical");
+    assert_eq!(raw_metadata_text(cat, jpg_id), jpg_bytes_before, "MoveFolder JPEG must be byte-identical");
+}
+
+/// Point 3: `commands/metadata.rs::refresh_rows` keeps everything 0.7.0 keeps (including
+/// `preview_color_space` and `file_fingerprint`) and re-reads `linear_raw` for every DNG (removing
+/// it if unreadable); `store_metadata` matches 0.7.0 by NOT keeping `preview_color_space` while
+/// keeping `raw_default_applied` and same-file `linear_raw`.
+#[test]
+fn p3_metadata_refresh_and_store_metadata_match_070_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let dng_a = temp.path().join("linear_recheck.dng");
+    let dng_b = temp.path().join("non_dng_header.dng");
+    std::fs::copy(fixture("linear.dng"), &dng_a).unwrap();
+    // Valid JPEG bytes at a `.dng` path: `read_metadata` succeeds, `dng_linear_kind` returns None.
+    image::RgbImage::from_pixel(16, 16, image::Rgb([50, 60, 70])).save_with_format(&dng_b, image::ImageFormat::Jpeg).unwrap();
+
+    let catalog = Catalog::new(temp.path().join("library")).unwrap();
+    let fp_a = grainy_catalog::preview::signature(&dng_a).unwrap();
+    let fp_b = grainy_catalog::preview::signature(&dng_b).unwrap();
+    let info_a = json!({
+        "format": "DNG",
+        "linear_raw": false, // deliberately stale even though file is linear.dng!
+        "preview_color_space": "Display P3",
+        "raw_default_applied": ["RAW 기본 현상"],
+        "file_fingerprint": fp_a
+    });
+    let info_b = json!({
+        "format": "DNG",
+        "linear_raw": true,
+        "preview_color_space": "sRGB",
+        "raw_default_applied": ["RAW 기본 현상"],
+        "file_fingerprint": fp_b
+    });
+    let id_a = catalog.add(dng_a.to_str().unwrap(), None, Some(&info_a), false).unwrap() as u64;
+    let id_b = catalog.add(dng_b.to_str().unwrap(), None, Some(&info_b), false).unwrap() as u64;
+
+    // 1) refresh_rows must keep preview_color_space & file_fingerprint, re-read linear_raw for dng_a (false -> true),
+    //    and remove stale linear_raw for dng_b when dng_linear_kind returns None.
+    let (rows, failures) = crate::commands::metadata::refresh_rows(&catalog, &|| false).unwrap();
+    assert_eq!(failures, 0);
+    crate::commands::metadata::store_rows(&catalog, &rows).unwrap();
+    let after_a = catalog.photo(id_a as i64).unwrap().unwrap()["info"].clone();
+    let after_b = catalog.photo(id_b as i64).unwrap().unwrap()["info"].clone();
+    assert_eq!(after_a["preview_color_space"], json!("Display P3"), "refresh_rows must keep preview_color_space: {after_a}");
+    assert_eq!(after_a["file_fingerprint"], fp_a, "refresh_rows must keep file_fingerprint");
+    assert_eq!(after_a["raw_default_applied"], json!(["RAW 기본 현상"]));
+    assert_eq!(after_a["linear_raw"], json!(true), "refresh_rows must re-read linear_raw for every DNG");
+    assert_eq!(after_b["preview_color_space"], json!("sRGB"), "refresh_rows must keep preview_color_space on dng_b");
+    assert!(after_b.get("linear_raw").is_none(), "refresh_rows must remove unreadable linear_raw: {after_b}");
+
+    // 2) store_metadata (after opening a photo) must NOT keep preview_color_space (matching 0.7.0),
+    //    while still keeping raw_default_applied and same-file linear_raw.
+    let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
+    doc.refresh_now().unwrap();
+    let incoming = json!({
+        "format": "DNG",
+        "make": "Leica",
+        "file_fingerprint": fp_a
+    });
+    doc.store_metadata(id_a, &incoming).unwrap();
+    let stored = doc.photo_info(id_a);
+    assert!(
+        stored.get("preview_color_space").is_none(),
+        "store_metadata must match 0.7.0 and not keep preview_color_space: {stored}"
+    );
+    assert_eq!(stored["raw_default_applied"], json!(["RAW 기본 현상"]));
+    assert_eq!(stored["linear_raw"], json!(true));
+}

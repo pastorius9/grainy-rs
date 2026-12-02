@@ -359,28 +359,20 @@ fn refresh_rows_with_paths(catalog: &Catalog, cancelled: &dyn Fn() -> bool) -> R
         let read = grainy_codecs::read_metadata(path);
         match (stored, read) {
             (Ok(Value::Object(mut info)), Ok(read)) => {
-                let same_file = origin::same_file_metadata(&info, &read);
-                let is_dng = origin::is_dng_path(path_ref);
-                let is_raw = crate::commands::raw::is_raw_path(path_ref);
-                if !same_file {
-                    origin::forget_dng_path(path_ref);
-                }
                 info.extend(read);
-                if !is_dng {
-                    info.remove("linear_raw");
-                } else if !same_file || !info.contains_key("linear_raw") {
+                if !origin::is_dng_path(path_ref) {
+                    info.shift_remove("linear_raw");
+                } else {
+                    origin::forget_dng_path(path_ref);
                     match grainy_raw::raw_defaults::dng_linear_kind(path_ref) {
                         Some(linear) => {
-                            origin::remember_dng_linear(path_ref, origin::fingerprint_of_map(&info), linear);
+                            origin::remember_dng_linear(path_ref, origin::file_fingerprint(path_ref), linear);
                             info.insert("linear_raw".into(), Value::Bool(linear));
                         }
                         None => {
-                            info.remove("linear_raw");
+                            info.shift_remove("linear_raw");
                         }
                     }
-                }
-                if !same_file || !is_raw {
-                    info.remove("preview_color_space");
                 }
                 results.push((photo["id"].as_i64().unwrap_or(0), path.to_owned(), Value::Object(info)));
             }

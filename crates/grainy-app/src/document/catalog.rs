@@ -301,6 +301,7 @@ pub struct CatalogDocument {
     reset_batches: HashMap<u64, ResetBatch>,
     next_batch_id: u64,
     completed_reset_reports: VecDeque<ResetBatchReport>,
+    stale_linear_raw: HashSet<u64>,
     notice: Option<String>,
     selection: BTreeSet<u64>,
     selection_anchor: Option<u64>,
@@ -548,6 +549,7 @@ impl CatalogDocument {
             reset_batches: HashMap::new(),
             next_batch_id: 1,
             completed_reset_reports: VecDeque::new(),
+            stale_linear_raw: HashSet::new(),
             notice: None,
             selection: BTreeSet::new(),
             selection_anchor: None,
@@ -731,6 +733,21 @@ impl CatalogDocument {
     }
 
     fn read_origin_with(&self, row: &Value, priority: origin::ProbePriority) -> Result<Option<origin::Start>, String> {
+        let id = row["id"].as_u64().unwrap_or(0);
+        if id != 0 && self.stale_linear_raw.contains(&id) {
+            let mut sanitized = row.clone();
+            if let Some(map) = sanitized.get_mut("info").and_then(Value::as_object_mut) {
+                map.shift_remove("linear_raw");
+            }
+            return origin::read_with(
+                &self.catalog,
+                &sanitized,
+                &self.probe_pool,
+                &self.mono_clock,
+                self.origin_waker.clone(),
+                priority,
+            );
+        }
         origin::read_with(&self.catalog, row, &self.probe_pool, &self.mono_clock, self.origin_waker.clone(), priority)
     }
 
@@ -856,7 +873,7 @@ impl CatalogDocument {
             _ => Map::new(),
         };
         if !is_dng {
-            merged.remove("linear_raw");
+            merged.shift_remove("linear_raw");
         }
         let existing = row["info"].as_object();
         let same_file = existing.is_some_and(|old| origin::same_file_metadata(old, &merged));
@@ -866,14 +883,9 @@ impl CatalogDocument {
                     merged.insert("raw_default_applied".into(), value.clone());
                 }
             }
-            if same_file && is_dng && !merged.contains_key("linear_raw") {
+            if same_file && is_dng && !self.stale_linear_raw.contains(&id) && !merged.contains_key("linear_raw") {
                 if let Some(value) = old.get("linear_raw") {
                     merged.insert("linear_raw".into(), value.clone());
-                }
-            }
-            if same_file && is_raw && !merged.contains_key("preview_color_space") {
-                if let Some(value) = old.get("preview_color_space") {
-                    merged.insert("preview_color_space".into(), value.clone());
                 }
             }
         }
@@ -892,6 +904,7 @@ impl CatalogDocument {
             fields
                 .insert("metadata".into(), Value::String(grainy_catalog::json::dumps(&merged_val, true, false, false)));
             self.catalog.update(id as i64, &fields).map_err(err)?;
+            self.stale_linear_raw.remove(&id);
         }
         if self.open.as_ref().is_some_and(|o| o.id == id && o.path == row_path) {
             if !self.read_only {
@@ -1180,7 +1193,7 @@ impl CatalogDocument {
                         continue;
                     }
                     if let (Some(expected_fp), Some(observed_fp)) =
-                        (request.fingerprint, probe.observed_fingerprint())
+                        (origin::fingerprint_for_path(&row["info"], row_path), probe.observed_fingerprint())
                     {
                         if observed_fp != expected_fp {
                             self.finish_batch_entry(batch_id, id, BatchOutcome::Cancelled);
@@ -1294,7 +1307,7 @@ impl CatalogDocument {
                         continue;
                     }
                     if let (Some(expected_fp), Some(observed_fp)) = (
-                        request.fingerprint,
+                        origin::fingerprint_for_path(&row["info"], row_path),
                         request.start.pending.as_ref().and_then(origin::DngExposure::observed_fingerprint),
                     ) {
                         if observed_fp != expected_fp {

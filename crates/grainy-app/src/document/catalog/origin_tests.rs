@@ -1705,7 +1705,7 @@ fn p5_repro_replaced_or_relinked_file_drops_stale_linear_raw_and_preview_color_s
         "open EditState must update from linear (0.75) to mosaic (1.5)"
     );
 
-    // Case B: Relink a linear DNG to a JPEG -> linear_raw & preview_color_space dropped, open RAW origin cleared!
+    // Case B: Relink a linear DNG to a JPEG -> linear_raw dropped, file_fingerprint & preview_color_space kept (0.7.0 parity), open RAW origin cleared!
     let dng2 = temp.path().join("photo2.dng");
     std::fs::copy(linear_fixture(), &dng2).unwrap();
     let id2 =
@@ -1722,8 +1722,12 @@ fn p5_repro_replaced_or_relinked_file_drops_stale_linear_raw_and_preview_color_s
     assert_eq!(stored_b["raw_default_applied"], json!(["RAW 기본 현상"]));
     assert!(stored_b.get("linear_raw").is_none(), "stale linear_raw survived FileOp::Relink to JPEG: {stored_b}");
     assert!(
-        stored_b.get("preview_color_space").is_none(),
-        "stale preview_color_space survived FileOp::Relink to JPEG: {stored_b}"
+        stored_b.get("file_fingerprint").is_some(),
+        "file_fingerprint must be preserved on FileOp::Relink (0.7.0 parity): {stored_b}"
+    );
+    assert!(
+        stored_b.get("preview_color_space").is_some(),
+        "preview_color_space must be preserved on FileOp::Relink (0.7.0 parity): {stored_b}"
     );
     assert!(doc.edit().raw_origin().is_none(), "stale RAW origin survived relink to JPEG");
 
@@ -1742,7 +1746,7 @@ fn p5_repro_replaced_or_relinked_file_drops_stale_linear_raw_and_preview_color_s
     assert!(doc.photo_info(id2b).get("linear_raw").is_none());
     assert_eq!(doc.edit().origin().f64("exposure"), 1.5, "relinked NEF must not inherit linear DNG 0.75 EV");
 
-    // Case C: commands::metadata::refresh_rows after linear DNG relinked to JPEG drops linear_raw & preview_color_space!
+    // Case C: commands::metadata::refresh_rows after linear DNG relinked to JPEG drops linear_raw while keeping 0.7.0 keys!
     let dng3 = temp.path().join("photo3.dng");
     std::fs::copy(linear_fixture(), &dng3).unwrap();
     let id3 =
@@ -1758,8 +1762,8 @@ fn p5_repro_replaced_or_relinked_file_drops_stale_linear_raw_and_preview_color_s
         "refresh_rows kept stale linear_raw after relink to JPEG: {refreshed_meta}"
     );
     assert!(
-        refreshed_meta.get("preview_color_space").is_none(),
-        "refresh_rows kept stale preview_color_space after relink to JPEG: {refreshed_meta}"
+        refreshed_meta.get("preview_color_space").is_some(),
+        "refresh_rows must preserve preview_color_space as in 0.7.0: {refreshed_meta}"
     );
 }
 
@@ -2352,7 +2356,8 @@ fn p6_apply_relinks_and_real_mosaic_dng_replacement_drop_stale_linear_raw() {
     let stored = doc.photo_info(id);
     assert_eq!(stored["raw_default_applied"], json!(["RAW 기본 현상"]));
     assert!(stored.get("linear_raw").is_none(), "ApplyRelinks kept stale linear_raw: {stored}");
-    assert!(stored.get("preview_color_space").is_none(), "ApplyRelinks kept stale preview_color_space: {stored}");
+    assert!(stored.get("preview_color_space").is_some(), "ApplyRelinks must keep preview_color_space (0.7.0 parity): {stored}");
+    assert!(stored.get("file_fingerprint").is_some(), "ApplyRelinks must keep file_fingerprint (0.7.0 parity): {stored}");
     assert!(doc.edit().raw_origin().is_none());
 
     // If a real mosaic DNG sample is available (GRAINY_RESET_SAMPLES), verify replacing a linear DNG
