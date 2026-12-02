@@ -1168,7 +1168,7 @@ fn t10_finished_check_wins_over_waiting_same_original_full_request() {
         path: path.clone(),
         key: key.clone(),
         cancelled: Arc::new(AtomicBool::new(false)),
-        outcome: Arc::new(OnceLock::from(VerifyOutcome::Ready(verified))),
+        outcome: Arc::new(OnceLock::from(VerifyOutcome::Ready(Box::new(verified)))),
         handle: None,
     });
 

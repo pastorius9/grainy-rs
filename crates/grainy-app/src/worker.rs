@@ -154,6 +154,10 @@ type LoadFullHook = Arc<dyn Fn(&Path, &Settings, u64, Resolution) -> Result<Sour
 #[cfg(test)]
 type SpawnVerifyHook =
     Arc<dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>> + Send + Sync>;
+#[cfg(test)]
+type PathHook = Arc<dyn Fn(&Path) + Send + Sync>;
+#[cfg(test)]
+type WaitHook = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
 struct TestOps {
@@ -162,9 +166,9 @@ struct TestOps {
     load_fit: Option<LoadFitHook>,
     load_full: Option<LoadFullHook>,
     spawn_verify: Option<SpawnVerifyHook>,
-    on_publish: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
-    on_wait_enter: Option<Arc<dyn Fn() + Send + Sync>>,
-    on_verify_accept: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    on_publish: Option<PathHook>,
+    on_wait_enter: Option<WaitHook>,
+    on_verify_accept: Option<PathHook>,
     zoom_delay: Duration,
     allow_cpu_zoom: bool,
     decode_busy: Option<Arc<AtomicBool>>,
@@ -1224,7 +1228,7 @@ fn verifier_gate(shared: &Shared) -> GateRef {
 
 #[derive(Clone)]
 enum VerifyOutcome {
-    Ready(VerifiedFull),
+    Ready(Box<VerifiedFull>),
     Rejected,
 }
 
@@ -1423,7 +1427,7 @@ fn spawn_verifier(
         .ok()
         .flatten();
         guard.pending = Some(match verified {
-            Some(v) => VerifyOutcome::Ready(v),
+            Some(v) => VerifyOutcome::Ready(Box::new(v)),
             None => VerifyOutcome::Rejected,
         });
     };
@@ -1570,7 +1574,7 @@ impl PreviewState {
                                 if let Some(hook) = &shared.test_ops.on_publish {
                                     hook(&job.path);
                                 }
-                                let (photo, metadata) = verified.publish();
+                                let (photo, metadata) = (*verified).publish();
                                 return PreparedDecision::Ready { photo, metadata, newer_full_waiting };
                             }
                             Some(VerifyOutcome::Rejected) | None => {
@@ -1901,7 +1905,7 @@ impl PreviewState {
             let mut cache = std::mem::take(&mut self.monitor);
             let (source, bounds) = rayon::join(|| self.source(job), || cache.table(profile).map(|_| ()));
             self.monitor = cache;
-            bounds.and_then(|()| source)
+            bounds.and(source)
         } else {
             self.source(job)
         } {
