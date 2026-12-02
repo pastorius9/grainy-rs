@@ -1010,7 +1010,7 @@ fn p3_relinked_folder_moved_again_is_still_recovered_automatically() {
     use grainy_library::folder_locations::relink_plan;
     use grainy_library::folder_recovery::recover_folders;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = super::origin_tests::canonical_tempdir();
     let v1 = temp.path().join("shoot_v1");
     let v2 = temp.path().join("shoot_v2");
     let v3 = temp.path().join("shoot_v3");
@@ -1074,7 +1074,7 @@ fn p3_relink_and_moves_match_070_metadata_bytes_and_strip_only_dng_linear_raw() 
     use crate::document::catalog::files::FileOp;
     use grainy_library::folder_locations::relink_plan;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = super::origin_tests::canonical_tempdir();
     let src_dir = temp.path().join("src");
     let dst_dir = temp.path().join("dst");
     let moved_dir = temp.path().join("moved");
@@ -2629,7 +2629,7 @@ fn p6_photo_changed_render_counts_and_no_stale_frame_or_skipped_render() {
 /// cancelling one keeps the other resetting, and a preview decode of one resolves the other.
 #[test]
 fn p6_virtual_copy_sharing_same_file_shares_probe_and_handles_cancel_and_decode() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = super::origin_tests::canonical_tempdir();
     let shared = temp.path().join("shared_vc.dng");
     std::fs::copy(fixture("linear.dng"), &shared).unwrap();
 

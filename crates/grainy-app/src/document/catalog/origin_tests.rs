@@ -5,6 +5,15 @@ fn linear_fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../golden/rawload/_files/linear.dng")
 }
 
+/// A temp folder under the canonical spelling of the system temp folder. The catalog stores canonical paths
+/// (long names on Windows, `/private/var` on macOS), so a test that builds cache keys or fingerprints by hand
+/// from `temp.path()` must use the same spelling: CI runners hand out `C:\Users\RUNNER~1\...` and `/var/...`.
+pub(super) fn canonical_tempdir() -> tempfile::TempDir {
+    let real = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let text = real.to_string_lossy().into_owned();
+    tempfile::tempdir_in(PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))).unwrap()
+}
+
 #[test]
 fn raw_reset_copied_camera_imports_restore_exact_pixels() {
     let scratch = tempfile::tempdir().unwrap();
@@ -1651,7 +1660,7 @@ fn p4_auto_sync_waiting_counts_exact_and_deduplicates_changed_and_waiting() {
 fn p5_repro_replaced_or_relinked_file_drops_stale_linear_raw_and_preview_color_space() {
     use crate::document::catalog::files::FileOp;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = canonical_tempdir();
     let dng = temp.path().join("photo.dng");
     std::fs::copy(linear_fixture(), &dng).unwrap();
     let jpg = temp.path().join("replacement.jpg");
