@@ -1,5 +1,38 @@
 //! Exact-size, per-device buffer reuse. Only idle buffers enter the bounded cache.
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+
+/// Live and cumulative buffer accounting for optional idle-tile preparations.
+#[derive(Debug, Default)]
+pub(crate) struct IdleAccounting {
+    live_buffers: AtomicUsize,
+    live_bytes: AtomicU64,
+    allocations: AtomicUsize,
+    releases: AtomicUsize,
+}
+
+impl IdleAccounting {
+    pub(crate) fn alloc(&self, bytes: u64) {
+        self.live_buffers.fetch_add(1, Ordering::AcqRel);
+        self.live_bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.allocations.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn release(&self, bytes: u64) {
+        self.live_buffers.fetch_sub(1, Ordering::AcqRel);
+        self.live_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        self.releases.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn snapshot(&self) -> (usize, u64, usize, usize) {
+        (
+            self.live_buffers.load(Ordering::Acquire),
+            self.live_bytes.load(Ordering::Acquire),
+            self.allocations.load(Ordering::Acquire),
+            self.releases.load(Ordering::Acquire),
+        )
+    }
+}
 
 pub(crate) struct Pool {
     idle: Vec<wgpu::Buffer>,
@@ -54,6 +87,10 @@ impl Pool {
         }
         self.bytes += buffer.size();
         self.idle.push(buffer);
+    }
+
+    pub(crate) fn idle_stats(&self) -> (usize, u64) {
+        (self.idle.len(), self.bytes)
     }
 }
 
@@ -141,19 +178,42 @@ impl BatchPool {
 /// the last clone drops, so their reads precede any future pooled write without a host synchronization.
 #[derive(Debug)]
 pub(crate) struct Lease {
-    buffer: wgpu::Buffer,
-    batch: Arc<BatchPool>,
+    pooled: Option<(wgpu::Buffer, Arc<BatchPool>)>,
+    tracked: Option<(Arc<IdleAccounting>, u64)>,
 }
 
 impl Lease {
     pub(crate) fn from_batch(buffer: &wgpu::Buffer, batch: &Arc<BatchPool>) -> Arc<Self> {
-        Arc::new(Self { buffer: buffer.clone(), batch: Arc::clone(batch) })
+        Arc::new(Self { pooled: Some((buffer.clone(), Arc::clone(batch))), tracked: None })
+    }
+
+    pub(crate) fn from_batch_tracked(
+        buffer: &wgpu::Buffer,
+        batch: &Arc<BatchPool>,
+        accounting: &Arc<IdleAccounting>,
+    ) -> Arc<Self> {
+        let bytes = buffer.size();
+        accounting.alloc(bytes);
+        Arc::new(Self {
+            pooled: Some((buffer.clone(), Arc::clone(batch))),
+            tracked: Some((Arc::clone(accounting), bytes)),
+        })
+    }
+
+    pub(crate) fn idle_upload(bytes: u64, accounting: &Arc<IdleAccounting>) -> Arc<Self> {
+        accounting.alloc(bytes);
+        Arc::new(Self { pooled: None, tracked: Some((Arc::clone(accounting), bytes)) })
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.batch.release(self.buffer.clone());
+        if let Some((buffer, batch)) = self.pooled.take() {
+            batch.release(buffer);
+        }
+        if let Some((accounting, bytes)) = self.tracked.take() {
+            accounting.release(bytes);
+        }
     }
 }
 

@@ -155,17 +155,40 @@ impl PreviewGpu {
         }
     }
 
-    #[allow(unsafe_code)] // Native query takes integer identities and retains no Rust references.
+    #[allow(unsafe_code)] // Native budget queries retain no window or device handles.
     pub(crate) fn idle_device(&self, window: Option<u64>) -> Option<&Gpu> {
         let gpu = self.gpu.as_deref().filter(|_| self.shared_device && self.control.enabled())?;
-        #[cfg(any(windows, target_os = "macos"))]
+        let window = match window {
+            Some(0) => return None,
+            other => other.unwrap_or(0),
+        };
+        #[cfg(windows)]
         {
             unsafe extern "C" {
                 fn grainy_idle_tile_budget(vendor: u32, device: u32, window: u64) -> bool;
             }
             let info = gpu.adapter_info();
-            // A window can be minimized after the last UI frame. Recheck it at the deadline.
-            if window != Some(0) && unsafe { grainy_idle_tile_budget(info.vendor, info.device, window.unwrap_or(0)) } {
+            #[cfg(feature = "zoom-diagnostics")]
+            if crate::display::is_simulated_window(window) {
+                unsafe extern "C" {
+                    fn grainy_idle_tile_budget_test(vendor: u32, device: u32, window: u64) -> bool;
+                }
+                return unsafe { grainy_idle_tile_budget_test(info.vendor, info.device, window) }.then_some(gpu);
+            }
+            if unsafe { grainy_idle_tile_budget(info.vendor, info.device, window) } {
+                return Some(gpu);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            unsafe extern "C" {
+                fn grainy_metal_idle_tile_budget(device: *const std::ffi::c_void, window: u64) -> bool;
+            }
+            // Borrow the MTLDevice while the adapter guard is live. Native code only
+            // queries properties synchronously and never transfers ownership.
+            let adapter = unsafe { self.shared.as_ref()?.adapter.as_hal::<eframe::wgpu::hal::api::Metal>() }?;
+            let device = std::ptr::from_ref(adapter.raw_device()).cast();
+            if unsafe { grainy_metal_idle_tile_budget(device, window) } {
                 return Some(gpu);
             }
         }
@@ -173,12 +196,27 @@ impl PreviewGpu {
         None
     }
 
+    pub(crate) fn can_accept_full_cache(&self) -> bool {
+        self.shared_device && self.gpu.is_some() && self.control.enabled()
+    }
+
     pub(crate) fn accept_full_cache(&mut self, cache: GpuCache) -> bool {
-        if !self.shared_device || self.gpu.is_none() || !self.control.enabled() {
+        if !self.can_accept_full_cache() {
             return false;
         }
         self.cache[1] = cache;
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gpu_arc(&self) -> Option<Arc<Gpu>> {
+        self.gpu.clone()
+    }
+
+    pub(crate) fn poll_device(&self) {
+        if let Some(gpu) = &self.gpu {
+            let _ = gpu.device().poll(eframe::wgpu::PollType::Poll);
+        }
     }
 
     pub(crate) fn has_shared_device(&self) -> bool {

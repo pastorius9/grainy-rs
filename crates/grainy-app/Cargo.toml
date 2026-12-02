@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Synthetic viewport activity for offscreen and disabled-window frame-loop diagnostics.
+zoom-diagnostics = []
+
 [dependencies]
 tempfile = "3"
 grainy-core.workspace = true

@@ -13,7 +13,7 @@
 //! (see [`Cms`]).
 
 mod full_preview;
-pub use full_preview::{load_full_preview, PreparedFull};
+pub use full_preview::{load_full_preview, PreparedFull, VerifiedFull};
 
 pub mod library;
 

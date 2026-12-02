@@ -198,6 +198,11 @@ impl<C: 'static> Jobs<C> {
         self.running.is_empty()
     }
 
+    /// Whether any job outside `ignored` kinds is running.
+    pub(crate) fn running_other_than(&self, ignored: &[&str]) -> bool {
+        self.running.values().any(|j| !ignored.contains(&j.kind))
+    }
+
     /// The render worker's state, for the status line.
     pub fn set_render_busy(&mut self, busy: bool) {
         self.render_busy = busy;
@@ -295,6 +300,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(jobs.running("long") && !jobs.idle());
+        assert!(!jobs.running_other_than(&["long"]));
+        assert!(jobs.running_other_than(&["folders", "folder_sync"]));
         jobs.cancel(id);
         go_tx.send(()).unwrap();
         cx.clear();

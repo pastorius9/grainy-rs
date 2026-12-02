@@ -343,10 +343,10 @@ API void grainy_shell_notify_updated(const wchar_t* path) noexcept {
 }
 
 // WDDM's current local-memory budget for this process, on the preview adapter.
-API bool grainy_idle_tile_budget(unsigned vendor, unsigned device, uint64_t window) {
+static bool idle_tile_budget(unsigned vendor, unsigned device, uint64_t window, bool activeForTest) noexcept {
     if (window) {
         HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window));
-        if (GetForegroundWindow() != hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
+        if ((!activeForTest && GetForegroundWindow() != hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return false;
     }
     SYSTEM_POWER_STATUS power{};
     if (!GetSystemPowerStatus(&power) || power.ACLineStatus != 1 || power.SystemStatusFlag == 1) return false;
@@ -368,3 +368,18 @@ API bool grainy_idle_tile_budget(unsigned vendor, unsigned device, uint64_t wind
         found = true;
     }
 }
+
+
+API bool grainy_idle_tile_budget(unsigned vendor, unsigned device, uint64_t window) noexcept {
+    return idle_tile_budget(vendor, device, window, false);
+}
+
+#ifdef GRAINY_ZOOM_DIAGNOSTICS
+API bool grainy_idle_tile_budget_test(unsigned vendor, unsigned device, uint64_t window) noexcept {
+    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(window));
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    return pid == GetCurrentProcessId() && !IsWindowEnabled(hwnd) &&
+           idle_tile_budget(vendor, device, window, true);
+}
+#endif

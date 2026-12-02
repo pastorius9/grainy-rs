@@ -66,7 +66,7 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
     );
     if case.starts_with("view-") {
         use eframe::egui_wgpu;
-        let target_format = wgpu::TextureFormat::Rgba8Unorm;
+        let target_format = wgpu::TextureFormat::Bgra8Unorm;
         let renderer = egui_wgpu::Renderer::new(&device, target_format, Default::default());
         let state = egui_wgpu::RenderState {
             available_adapters: vec![adapter.clone()],
@@ -77,7 +77,7 @@ pub(super) fn interactive(path: &Path, profile: &Profile, case: &str, scratch: &
             target_format,
             renderer: Arc::new(eframe::egui::mutex::RwLock::new(renderer)),
         };
-        view_latency(path, profile, settings, state, case, scratch);
+        view_latency(path, settings, state, case, scratch);
         return;
     }
     let shared = SharedWgpu { adapter, device: device.clone(), queue };
@@ -302,26 +302,18 @@ fn frame_digest(frame: &grainy_app::render::Frame) -> String {
 
 /// Run the production view layout and request scheduler against a 60 Hz clock without a window.
 /// The frame ID advances only when the UI registers the worker's completed texture.
-fn view_latency(
-    path: &Path,
-    profile: &Profile,
-    settings: Settings,
-    state: eframe::egui_wgpu::RenderState,
-    case: &str,
-    scratch: &Path,
-) {
+fn view_latency(path: &Path, settings: Settings, state: eframe::egui_wgpu::RenderState, case: &str, scratch: &Path) {
     use eframe::{egui, wgpu};
-    use grainy_app::{document::Document, paths::Arguments, render::Resolution, GrainyApp, Mode};
+    use grainy_app::{paths::Arguments, render::Resolution, GrainyApp, Mode};
     let ctx = egui::Context::default();
-    let args = Arguments { memory: true, offline: true, ..Default::default() };
-    let mut app = GrainyApp::from_arguments_with_wgpu(&ctx, Some(state.clone()), args);
-    let repaint_requests = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    if case == "view-idle" {
-        let requests = repaint_requests.clone();
-        ctx.set_request_repaint_callback(move |_| {
-            requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        });
-    }
+    let (wake, repaints) = mpsc::channel();
+    ctx.set_request_repaint_callback(move |request| {
+        if request.viewport_id == egui::ViewportId::ROOT {
+            if let Some(at) = Instant::now().checked_add(request.delay) {
+                let _ = wake.send((request.current_cumulative_pass_nr, at, request.delay));
+            }
+        }
+    });
     let offscreen = state.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("headless editing view"),
         size: wgpu::Extent3d { width: 1920, height: 1080, depth_or_array_layers: 1 },
@@ -383,6 +375,9 @@ fn view_latency(
         std::fs::copy(&*src, &copy).expect("copy benchmark input");
         *src = copy;
     }
+    if std::env::var_os("GRAINY_BENCH_WATCH").is_some() {
+        catalog.save_preference("watch_folders", &serde_json::json!([folder])).unwrap();
+    }
     let imported = grainy_app::document::catalog::import::import_files(
         &catalog,
         &paths,
@@ -392,18 +387,27 @@ fn view_latency(
     )
     .expect("import");
     assert_eq!(imported.added.len(), paths.len(), "{:?}", imported.errors);
-    let mut doc = grainy_app::document::catalog::CatalogDocument::with_catalog(catalog).unwrap();
-    doc.refresh_now().unwrap();
-    let indices: Vec<_> = imported.added.iter().map(|id| doc.index_of(*id as u64).unwrap()).collect();
-    doc.select(indices[0]);
-    app.set_document(Box::new(doc));
-    app.set_mode(Mode::Develop);
-    app.renderer.set_monitor(Some(profile.clone()));
+    drop(catalog);
+    let args = Arguments { library: Some(scratch.join("library")), offline: true, ..Default::default() };
+    grainy_app::session_state::lock_library(&args).expect("scratch library lock");
+    let mut prefs = grainy_platform::Preferences::new(scratch.join("app/settings.json"));
+    prefs.save_language("en").unwrap();
+    prefs.save("rs_version_seen", grainy_platform::json::Value::Str(env!("CARGO_PKG_VERSION").into())).unwrap();
+    prefs.save("update_check", grainy_platform::json::Value::Bool(true)).unwrap();
+    let mut app = GrainyApp::from_arguments_with_wgpu(&ctx, Some(state.clone()), args);
+    #[cfg(feature = "zoom-diagnostics")]
+    app.state::<grainy_app::display::SimulatedActiveWindow>();
+    let mut host = eframe::Frame::_new_kittest();
     let tick = Duration::from_secs_f64(1. / 60.);
-    let mut next_tick = Instant::now();
+    let clock = Instant::now();
+    let mut next_tick = clock;
     let preset_rows = std::cell::RefCell::new(Vec::<(String, egui::Pos2)>::new());
     let viewport = std::cell::Cell::new((1920., 1080., 1.));
     let inactive = std::env::var("GRAINY_BENCH_INACTIVE").unwrap_or_default();
+    let minimized = std::cell::Cell::new(inactive == "minimized");
+    let focused = std::cell::Cell::new(inactive != "unfocused");
+    let mut probe_rgb = std::env::var_os("GRAINY_BENCH_POINTER").is_some();
+    let mut first_rgb = None;
     let mut frame = |app: &mut GrainyApp, events: Vec<egui::Event>| {
         let now = Instant::now();
         if now.saturating_duration_since(next_tick) >= tick {
@@ -420,18 +424,49 @@ fn view_latency(
         let mut input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width / scale, height / scale))),
             events,
-            focused: inactive != "unfocused",
+            time: Some(clock.elapsed().as_secs_f64()),
+            focused: focused.get(),
             ..Default::default()
         };
         let root = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
         root.native_pixels_per_point = Some(scale);
-        root.minimized = Some(inactive == "minimized");
+        root.minimized = Some(minimized.get());
+        root.inner_rect = input.screen_rect;
+        root.outer_rect = input.screen_rect;
+        root.monitor_size = Some(egui::vec2(width / scale, height / scale));
+        root.focused = Some(input.focused);
         let ui_span = pointer.map(grainy_core::timing::Span::new);
         if !input.events.is_empty() {
             preview_event("ui_input", app.frame().map_or(0, |f| f.id));
         }
         let old_id = app.frame().map(|f| f.id);
-        let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        eframe::App::raw_input_hook(app, &ctx, &mut input);
+        if minimized.get() && inactive == "minimize-after-ready" {
+            let _ = ctx.run_logic(&input, |ctx| eframe::App::logic(app, ctx, &mut host));
+            return (None, false);
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            eframe::App::logic(app, ui.ctx(), &mut host);
+            eframe::App::ui(app, ui, &mut host);
+        });
+        if probe_rgb {
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let value = &text.galley.job.text;
+                    if value.starts_with("R ") && value.contains("%  G ") {
+                        if let Some(first) = &first_rgb {
+                            if value != first {
+                                eprintln!("# sampled RGB changed {first} -> {value}");
+                                probe_rgb = false;
+                            }
+                        } else {
+                            first_rgb = Some(value.clone());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         if case == "view-hover" {
             let mut rows = preset_rows.borrow_mut();
             rows.clear();
@@ -501,6 +536,13 @@ fn view_latency(
     };
     let first_draw = std::env::var_os("GRAINY_BENCH_FROM_FIRST").is_some();
     let start = Instant::now();
+    while app.document().index_of(imported.added[0] as u64).is_none() {
+        frame(&mut app, vec![]);
+        assert!(elapsed(start) < 60_000., "catalog listing");
+    }
+    let indices: Vec<_> = imported.added.iter().map(|id| app.document().index_of(*id as u64).unwrap()).collect();
+    app.select_photo(indices[0]);
+    app.set_mode(Mode::Develop);
     let opening = loop {
         let output = frame(&mut app, vec![]);
         assert!(elapsed(start) < 180_000., "opening timeout");
@@ -516,19 +558,34 @@ fn view_latency(
     let dwell = std::env::var("GRAINY_BENCH_DWELL_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     let dwell = Duration::from_millis(dwell);
     if case == "view-idle" {
-        std::thread::sleep(dwell);
-        let requests = repaint_requests.load(std::sync::atomic::Ordering::Relaxed);
-        preview_event("idle_sample_start", fit.id);
-        std::thread::sleep(Duration::from_secs(4));
-        preview_event("idle_sample_end", fit.id);
-        println!("# idle repaint requests {}", repaint_requests.load(std::sync::atomic::Ordering::Relaxed) - requests);
+        let id = fit.id;
+        wait_at_fit(&mut app, &mut frame, dwell, &repaints);
+        if inactive == "ai" {
+            let service = app.state::<grainy_app::ai::AiState>().connection.as_ref().unwrap().service.clone();
+            let job = service.new_job("zoom-diagnostic", 1);
+            preview_event("bench_ai_busy", id);
+            frame(&mut app, vec![]);
+            wait_at_fit(&mut app, &mut frame, dwell, &repaints);
+            assert!(job.running());
+            service.end_job(&job, "done", None, None);
+            preview_event("bench_ai_done", id);
+            frame(&mut app, vec![]);
+        }
+        if inactive == "minimize-after-ready" {
+            minimized.set(true);
+            frame(&mut app, vec![]);
+            preview_event("bench_minimized", id);
+        }
+        preview_event("idle_sample_start", id);
+        wait_at_fit(&mut app, &mut frame, Duration::from_secs(8), &repaints);
+        preview_event("idle_sample_end", id);
         return;
     }
     if case == "view-export" {
         app.document_mut().select_all();
         let folder = scratch.join("exported");
         std::fs::create_dir(&folder).unwrap();
-        std::thread::sleep(dwell);
+        wait_at_fit(&mut app, &mut frame, dwell, &repaints);
         let start = Instant::now();
         app.start_export(grainy_app::export::ExportOptions {
             folder: folder.to_string_lossy().into_owned(),
@@ -599,7 +656,7 @@ fn view_latency(
             frame(&mut app, vec![]);
             assert!(elapsed(start) < 60_000.);
         }
-        std::thread::sleep(dwell);
+        wait_at_fit(&mut app, &mut frame, dwell, &repaints);
         let (name, pos) = preset_rows
             .borrow()
             .iter()
@@ -623,7 +680,7 @@ fn view_latency(
         let mut times = Vec::new();
         let start = Instant::now();
         for &index in indices.iter().skip(1).chain(indices.first()) {
-            std::thread::sleep(dwell);
+            wait_at_fit(&mut app, &mut frame, dwell, &repaints);
             let step = Instant::now();
             app.select_photo(index);
             frame(&mut app, vec![]);
@@ -662,7 +719,12 @@ fn view_latency(
                     slot.set(Some(2 * i));
                     frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
                 }
-                std::thread::sleep(if case == "view-delay-step" { dwell } else { Duration::from_millis(1500) });
+                wait_at_fit(
+                    &mut app,
+                    &mut frame,
+                    if case == "view-delay-step" { dwell } else { Duration::from_millis(1500) },
+                    &repaints,
+                );
                 let id = app.frame().unwrap().id;
                 let previous = app.settings().f64("exposure");
                 slot.set(Some(2 * i + 1));
@@ -724,7 +786,7 @@ fn view_latency(
                     settle = elapsed(last_move);
                     previous = id;
                     quiet = 0;
-                } else if app.renderer.idle() {
+                } else if app.idle() {
                     quiet += 1;
                 }
                 assert!(elapsed(last_move) < 30_000.);
@@ -747,12 +809,148 @@ fn view_latency(
         }
         return;
     }
-    wait_at_fit(&mut app, &mut frame, dwell, first_draw, tick);
+    wait_at_fit(&mut app, &mut frame, dwell, &repaints);
+    if matches!(case, "view-zoom-pan" | "view-zoom-slider" | "view-zoom-fit-zoom") {
+        let key_z = |pressed| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: Some(egui::Key::Z),
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        if case == "view-zoom-fit-zoom" {
+            let seq_start = Instant::now();
+            let pre_z1_id = app.frame().map_or(0, |f| f.id);
+            frame(&mut app, vec![key_z(true)]);
+            // Switch back to Fit on the very next frame while decode/check is in flight.
+            app.run("view.fit");
+            frame(&mut app, vec![key_z(false)]);
+            let mut fit_seen_between = false;
+            for _ in 0..5 {
+                frame(&mut app, vec![]);
+                if app.frame().is_some_and(|f| f.resolution == Resolution::Fit && f.id > pre_z1_id) {
+                    fit_seen_between = true;
+                }
+            }
+            let span_ms = elapsed(seq_start);
+            let pre_z2_id = app.frame().map_or(0, |f| f.id);
+            let last_z_start = Instant::now();
+            frame(&mut app, vec![key_z(true)]);
+            let mut released = false;
+            loop {
+                if let Some(f) = app.frame().filter(|f| f.resolution == Resolution::Full && f.id > pre_z2_id) {
+                    let ready_ms = elapsed(last_z_start);
+                    assert_eq!(f.scale, 1.0, "expected original photo pixels");
+                    println!(
+                        "# z-fit-z span={span_ms:.2} ms fit_between={fit_seen_between} accepted {}x{}, gpu={} tile={:?}, worker={:.2} ms",
+                        f.preview.width,
+                        f.preview.height,
+                        f.gpu.is_some(),
+                        f.tile_uv,
+                        f.millis
+                    );
+                    report("last z to sharp", vec![ready_ms]);
+                    return;
+                }
+                assert!(elapsed(last_z_start) < 180_000., "view-zoom-fit-zoom timeout");
+                let ev = if !released {
+                    released = true;
+                    vec![key_z(false)]
+                } else {
+                    vec![]
+                };
+                frame(&mut app, ev);
+            }
+        }
+        let (drag_start_pos, drag_end_pos) = if case == "view-zoom-pan" {
+            let rect = app.photo_rect().expect("visible photo");
+            let dx = rect.width() * 0.12;
+            let dy = (rect.height() * 0.08).min(60.0);
+            (egui::pos2(rect.right() - dx, rect.center().y - dy), egui::pos2(rect.left() + dx, rect.center().y + dy))
+        } else {
+            let slider = egui::Id::unique(("adjustment", "exposure")).with("slider");
+            let track = ctx.read_response(slider).expect("visible exposure slider").rect.shrink2(egui::vec2(4., 0.));
+            (track.left_center().lerp(track.right_center(), 0.35), track.left_center().lerp(track.right_center(), 0.80))
+        };
+        const STEPS: usize = 30;
+        let z_start = Instant::now();
+        let mut first_sharp_ms: Option<f64> = None;
+        let mut record_first = |app: &GrainyApp| {
+            if first_sharp_ms.is_none() && app.frame().is_some_and(|f| f.resolution == Resolution::Full) {
+                first_sharp_ms = Some(elapsed(z_start));
+            }
+        };
+        // Frame 0: press Z.
+        frame(&mut app, vec![key_z(true)]);
+        record_first(&app);
+        // Frame 1 (next frame): begin pointer drag immediately.
+        frame(&mut app, vec![key_z(false), egui::Event::PointerMoved(drag_start_pos), button(drag_start_pos, true)]);
+        record_first(&app);
+        for step in 1..=STEPS {
+            let pos = drag_start_pos.lerp(drag_end_pos, step as f32 / STEPS as f32);
+            frame(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            record_first(&app);
+        }
+        let drag_end = Instant::now();
+        frame(&mut app, vec![button(drag_end_pos, false)]);
+        record_first(&app);
+        let mut last_full_id = app.frame().filter(|f| f.resolution == Resolution::Full).map(|f| f.id);
+        let mut final_sharp_ms = last_full_id.map(|_| elapsed(drag_end));
+        let mut quiet = 0;
+        while quiet < 3 {
+            frame(&mut app, vec![]);
+            record_first(&app);
+            if let Some(f) = app.frame().filter(|f| f.resolution == Resolution::Full) {
+                if Some(f.id) != last_full_id {
+                    last_full_id = Some(f.id);
+                    final_sharp_ms = Some(elapsed(drag_end));
+                    quiet = 0;
+                } else if app.idle() {
+                    quiet += 1;
+                }
+            }
+            assert!(elapsed(z_start) < 180_000., "{case} timeout");
+        }
+        let final_frame = app.frame().expect("settled sharp frame");
+        assert_eq!(final_frame.resolution, Resolution::Full);
+        assert_eq!(final_frame.scale, 1.0, "expected original photo pixels");
+        if case == "view-zoom-slider" {
+            assert!(
+                (app.settings().f64("exposure") - settings.f64("exposure")).abs() > 0.05,
+                "slider drag must change exposure"
+            );
+        }
+        println!(
+            "# {case} accepted {}x{}, gpu={} tile={:?}, exposure={:.2}, worker={:.2} ms",
+            final_frame.preview.width,
+            final_frame.preview.height,
+            final_frame.gpu.is_some(),
+            final_frame.tile_uv,
+            app.settings().f64("exposure"),
+            final_frame.millis
+        );
+        report("z to first sharp", vec![first_sharp_ms.expect("first sharp frame")]);
+        report("drag end to final sharp", vec![final_sharp_ms.expect("final sharp frame")]);
+        return;
+    }
     // The driver can deliver input on an observed worker event without changing its scheduler.
     let on_signal = std::env::var_os("GRAINY_BENCH_INPUT_SIGNAL").is_some();
     if on_signal {
         let mut signal = String::new();
         assert!(std::io::stdin().read_line(&mut signal).unwrap() > 0, "missing benchmark input signal");
+    }
+    if inactive == "brief-focus" {
+        focused.set(false);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![egui::Event::PointerMoved(egui::pos2(30., 120.))]);
+        focused.set(true);
+        frame(&mut app, vec![]);
     }
     let change = std::env::var("GRAINY_BENCH_MUTATION").ok();
     if let Some(change) = change.as_deref() {
@@ -811,41 +1009,15 @@ fn view_latency(
     if case == "view-switch" {
         let _selection = grainy_core::timing::Span::new("bench.select_photo");
         app.select_photo(indices[1]);
-    } else if matches!(case, "view-button" | "view-double") {
-        let pos = if case == "view-double" {
-            let rect = app.photo_rect().expect("visible photo");
-            rect.center() + rect.size() * 0.2
-        } else {
-            opening.0.expect("visible 1:1 toolbar button")
-        };
-        let button = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Default::default(),
-        };
-        frame(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
-        if case == "view-double" {
-            frame(&mut app, vec![button(false)]);
-            assert_eq!(app.zoom(), grainy_app::Zoom::Fit, "a single canvas click keeps Fit");
-            frame(&mut app, vec![button(true)]);
-        }
+    } else if matches!(case, "view-key" | "view-button" | "view-double") {
+        events = zoom_input(case, &mut app, &mut frame, opening.0);
         start = Instant::now();
-        events.push(button(false));
-    } else if case == "view-key" {
-        events.push(egui::Event::Key {
-            key: egui::Key::Z,
-            physical_key: Some(egui::Key::Z),
-            pressed: true,
-            repeat: false,
-            modifiers: Default::default(),
-        });
     } else {
         app.run("view.zoom_toggle");
     }
     let mut first_picture = None;
     let mut visit = 0;
-    let last_visit = if change.is_some() || on_signal {
+    let last_visit = if change.is_some() || on_signal || std::env::var_os("GRAINY_BENCH_SINGLE_VISIT").is_some() {
         0
     } else if indices.len() == 2 {
         3
@@ -877,9 +1049,6 @@ fn view_latency(
                     f.tile_uv,
                     f.millis
                 );
-                if let Some(status) = app.renderer.gpu_status().filter(|_| f.gpu.is_none()) {
-                    println!("# GPU status {}", status.text);
-                }
                 let label = match visit {
                     1 => "repeat key",
                     2 => "neighbour key",
@@ -915,7 +1084,7 @@ fn view_latency(
                     println!("# histogram and flags {:016x}", hash.finish());
                     println!("# full photo, statistics and clipping {}", frame_digest(f));
                 }
-                if case == "view-key" && visit < last_visit {
+                if matches!(case, "view-key" | "view-button" | "view-double") && visit < last_visit {
                     visit += 1;
                     frame(
                         &mut app,
@@ -944,14 +1113,8 @@ fn view_latency(
                             assert!(elapsed(start) < 180_000.);
                         }
                     }
-                    wait_at_fit(&mut app, &mut frame, dwell, first_draw, tick);
-                    events.push(egui::Event::Key {
-                        key: egui::Key::Z,
-                        physical_key: Some(egui::Key::Z),
-                        pressed: true,
-                        repeat: false,
-                        modifiers: Default::default(),
-                    });
+                    wait_at_fit(&mut app, &mut frame, dwell, &repaints);
+                    events = zoom_input(case, &mut app, &mut frame, opening.0);
                     start = Instant::now();
                 } else {
                     return;
@@ -961,19 +1124,98 @@ fn view_latency(
     }
 }
 
-/// Service pending Fit completions during early dwells. An idle viewport sleeps until input.
+fn zoom_input<T>(
+    case: &str,
+    app: &mut grainy_app::GrainyApp,
+    frame: &mut impl FnMut(&mut grainy_app::GrainyApp, Vec<eframe::egui::Event>) -> T,
+    toolbar: Option<eframe::egui::Pos2>,
+) -> Vec<eframe::egui::Event> {
+    use eframe::egui;
+    if case == "view-key" {
+        vec![egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: Some(egui::Key::Z),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]
+    } else {
+        let pos = if case == "view-double" {
+            let rect = app.photo_rect().expect("visible photo");
+            rect.center() + rect.size() * 0.2
+        } else {
+            toolbar.expect("visible 1:1 toolbar button")
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+        if case == "view-double" {
+            frame(app, vec![button(false)]);
+            assert_eq!(app.zoom(), grainy_app::Zoom::Fit, "a single canvas click keeps Fit");
+            frame(app, vec![button(true)]);
+        }
+        vec![button(false)]
+    }
+}
+
+/// Service the same repaint deadlines as the native event loop. Pointer input is local to egui.
 fn wait_at_fit<T>(
     app: &mut grainy_app::GrainyApp,
     frame: &mut impl FnMut(&mut grainy_app::GrainyApp, Vec<eframe::egui::Event>) -> T,
     dwell: Duration,
-    first_draw: bool,
-    tick: Duration,
+    repaints: &mpsc::Receiver<(u64, Instant, Duration)>,
 ) {
-    let end = Instant::now() + dwell;
-    while first_draw && !app.idle() && Instant::now() + tick < end {
-        frame(app, vec![]);
+    use eframe::egui;
+    let start = Instant::now();
+    let end = start + dwell;
+    let motion = match std::env::var("GRAINY_BENCH_POINTER").as_deref() {
+        Ok("stop") => Duration::from_secs(4),
+        Ok("continuous") => dwell,
+        _ => Duration::ZERO,
+    };
+    let mut deadline = end;
+    let mut frames = 0;
+    let mut one_second = false;
+    let mut timer_frames = 0;
+    let mut folder_frames = 0;
+    let watched = std::env::var_os("GRAINY_BENCH_WATCH").is_some();
+    while Instant::now() < end {
+        if start.elapsed() < motion {
+            let r = app.photo_rect().expect("photo");
+            let pos = r.center() + r.size() * (0.2 * (start.elapsed().as_secs_f32() * 3.).sin());
+            frame(app, vec![egui::Event::PointerMoved(pos)]);
+        } else {
+            match repaints.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok((pass, at, delay)) => {
+                    let current = app.egui.cumulative_pass_nr();
+                    if (pass == current || pass.checked_add(1) == Some(current)) && at < deadline {
+                        deadline = at;
+                        one_second = (0.95..=1.0).contains(&delay.as_secs_f64());
+                    }
+                    continue;
+                }
+                Err(_) if Instant::now() < end => {
+                    frame(app, vec![]);
+                    timer_frames += usize::from(one_second);
+                    if watched
+                        && one_second
+                        && app.egui.repaint_causes().iter().any(|c| c.file.ends_with("folder_watch.rs"))
+                    {
+                        folder_frames += 1;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        deadline = end;
+        one_second = false;
+        frames += 1;
     }
-    std::thread::sleep(end.saturating_duration_since(Instant::now()));
+    println!("# dwell frames {frames}, one-second timers {timer_frames}, folder timers {folder_frames}");
 }
 
 fn canvas_digest(

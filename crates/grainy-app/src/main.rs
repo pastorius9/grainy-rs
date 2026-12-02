@@ -44,24 +44,7 @@ fn main() -> eframe::Result {
     } else {
         grainy_app::window_state::viewport(viewport, &grainy_app::paths::Locations::current().data_folder())
     };
-    let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    setup.power_preference = eframe::wgpu::PowerPreference::HighPerformance;
-    setup.device_descriptor = std::sync::Arc::new(|adapter| {
-        let limits = adapter.limits();
-        eframe::wgpu::DeviceDescriptor {
-            label: Some("Grainy shared wgpu device"),
-            required_limits: limits,
-            ..Default::default()
-        }
-    });
-    let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
-        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
-        // A window whose picture could not be set up (a size the GPU cannot draw) sets it up again.
-        on_surface_status: grainy_app::window_state::on_surface_status(),
-        ..Default::default()
-    };
-    let options =
-        eframe::NativeOptions { viewport, renderer: eframe::Renderer::Wgpu, wgpu_options, ..Default::default() };
+    let options = grainy_app::window_state::native_options(viewport);
     eframe::run_native(
         "Grainy",
         options,

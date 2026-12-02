@@ -226,8 +226,13 @@ impl Default for SoftProof {
 
 /// The monitor's ICC profile (`Renderer::set_monitor`), read when a job starts.
 pub trait Renderer {
-    /// Start a new document with fresh source caches and its own offline packet directory.
+    /// Update the offline packet directory when the library location changes.
     fn set_library(&mut self, _folder: Option<PathBuf>) {}
+
+    /// A different document generation may reuse the same asset directory and photo IDs.
+    fn replace_document(&mut self, folder: Option<PathBuf>) {
+        self.set_library(folder);
+    }
 
     /// Whether an accepted frame came from a file renderer and can trigger idle analysis I/O.
     fn prepares_analysis(&self) -> bool {
@@ -420,5 +425,4 @@ pub struct ActualHint {
     pub window: Option<u64>,
     pub roi: [f32; 4],
     pub viewport: [f32; 3],
-    pub clipping: [bool; 2],
 }

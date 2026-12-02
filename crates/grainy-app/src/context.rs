@@ -400,7 +400,7 @@ impl AppContext {
         }
         crate::folder_watch::shutdown(self);
         self.jobs.join_kind(crate::python_import::FILES_JOB);
-        self.renderer.set_library(doc.asset_folder());
+        self.renderer.replace_document(doc.asset_folder());
         let mut doc = doc;
         if let Some(waker) = self.waker.clone() {
             doc.set_origin_waker(waker);
@@ -731,6 +731,9 @@ impl AppContext {
     }
 
     pub(crate) fn set_soft_proof(&mut self, proof: crate::render::SoftProof) {
+        if self.soft_proof == proof {
+            return;
+        }
         self.base_wanted = None;
         self.soft_proof = proof.clone();
         self.renderer.set_soft_proof(proof);
@@ -1224,22 +1227,26 @@ impl AppContext {
                 && frame.id == self.requests
                 && frame.photo == self.doc.current_id()
                 && self.dialogs.is_empty()
-                && !self.exporting()
+                && !crate::folders::busy(self)
+                && !self.jobs.running(crate::commands::import::COPY_KIND)
+                && !crate::ai::busy(self)
                 && self.wanted.is_some_and(|w| w.preset_hover == 0 && w.crop == grainy_engine::Crop::Cropped)
-                && self.egui.input(|i| i.focused && i.viewport().minimized != Some(true)))
-            .then_some(crate::render::ActualHint {
-                fit_id: frame.id,
-                window: self.actual_window,
-                roi,
-                viewport,
-                clipping: [self.clip_shadows, self.clip_highlights],
-            })
+                && self.egui.input(|i| i.viewport().minimized != Some(true)))
+            .then_some(crate::render::ActualHint { fit_id: frame.id, window: self.actual_window, roi, viewport })
         });
+        // Periodic folder-tree and watch-folder polls do not use the GPU; if a scan finds
+        // new files it starts an "import" job, which immediately retires the tile above.
+        let quiet_jobs = !self.jobs.running_other_than(&[
+            "folders",
+            crate::folder_watch::SCAN_KIND,
+            "offline-index",
+            "folder_access",
+        ]);
         let allow_start = hint.is_some()
             && self.renderer.idle()
-            && self.jobs.jobs_idle()
+            && quiet_jobs
             && !self.doc.listing_pending()
-            && self.egui.input(|i| !i.pointer.any_down());
+            && self.egui.input(|i| i.focused && !i.pointer.any_down());
         self.renderer.hint_actual(hint, allow_start);
     }
 

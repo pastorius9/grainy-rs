@@ -112,6 +112,12 @@ pub fn running_job(cx: &AppContext) -> Option<Arc<grainy_mcp::service::Job>> {
     connection.service.current_job().filter(|j| j.running())
 }
 
+/// Includes a CLI request that continues after its dialog closes.
+pub(crate) fn busy(cx: &AppContext) -> bool {
+    running_job(cx).is_some()
+        || cx.state_ref::<AiState>().and_then(|s| s.ask.as_ref()).is_some_and(|a| a.runner.running())
+}
+
 /// The status bar's AI 작업 중단 button (`McpWindowState.stop_button`): shown while an AI task runs.
 pub fn stop_button(ui: &mut Ui, cx: &mut AppContext) {
     if running_job(cx).is_none() {

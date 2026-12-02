@@ -21,6 +21,10 @@
 #[path = "preview_bench/interactive.rs"]
 mod interactive;
 
+#[cfg(windows)]
+#[path = "preview_bench/native.rs"]
+mod native;
+
 use std::path::Path;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -399,6 +403,24 @@ fn main() {
     let path = Path::new(args.first().expect("RAW file"));
     let profile = Profile::from_bytes(std::fs::read(args.get(1).expect("monitor ICC")).expect("read ICC"));
     let group = args.get(2).and_then(|s| s.to_str()).unwrap_or("all");
+    if group == "view-assert" {
+        // A regression test with a real RAW and a shared GPU. Read instrumentation from the
+        // child so the assertion cannot arm or promote work on the application's behalf.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(&args[..2])
+            .arg("view-key")
+            .args(&args[3..])
+            .env("GRAINY_BENCH_TRACE", "1")
+            .env("GRAINY_BENCH_POINTER", "continuous")
+            .env("GRAINY_BENCH_DWELL_MS", "5000")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8_lossy(&output.stderr);
+        let rows = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{rows}\n{trace}");
+        assert!(trace.contains("\tidle_tile_hit") || rows.contains("\tidle_tile_hit"), "{rows}\n{trace}");
+        return;
+    }
     if matches!(
         group,
         "zoom"
@@ -411,6 +433,9 @@ fn main() {
             | "tile-check"
             | "view-zoom"
             | "view-key"
+            | "view-zoom-pan"
+            | "view-zoom-slider"
+            | "view-zoom-fit-zoom"
             | "view-button"
             | "view-double"
             | "view-switch"
@@ -419,6 +444,13 @@ fn main() {
             | "view-tour"
             | "view-hover"
             | "view-idle"
+            | "native-frame"
+            | "native-key"
+            | "native-button"
+            | "native-double"
+            | "native-delay-step"
+            | "native-export"
+            | "native-idle"
             | "view-export"
             | "view-click"
             | "view-stroke"
@@ -431,6 +463,19 @@ fn main() {
         {
             std::env::set_var("LOCALAPPDATA", scratch.path().join("Local"));
             std::env::set_var("APPDATA", scratch.path().join("Roaming"));
+        }
+        if group.starts_with("view-") {
+            grainy_app::logger::init();
+            grainy_app::hdr::enable();
+        }
+        if group.starts_with("native-") {
+            #[cfg(windows)]
+            {
+                native::run(path, group, scratch.path());
+                return;
+            }
+            #[cfg(not(windows))]
+            panic!("{group} requires Windows");
         }
         interactive::interactive(path, &profile, group, scratch.path());
         return;
