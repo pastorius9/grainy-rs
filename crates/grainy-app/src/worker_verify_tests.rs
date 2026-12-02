@@ -1160,6 +1160,7 @@ fn t10_finished_check_wins_over_waiting_same_original_full_request() {
             verify_gate: Some(Arc::new(VerifierGate::new())),
             ..Default::default()
         }),
+        test_gpu: Default::default(),
     });
 
     let mut state = PreviewState::new(None, None);
@@ -1301,4 +1302,763 @@ fn t11_fit_during_check_keeps_zoom_source_and_replaced_tile_cannot_block_new_pla
     assert_eq!(fg_decodes.load(Ordering::SeqCst), 0);
     assert_eq!(checks.load(Ordering::SeqCst), 1);
     wait_idle(&worker);
+}
+
+fn shared_wgpu_for_test(test_name: &str) -> Option<crate::gpu_worker::SharedWgpu> {
+    if grainy_gpu::gpu_tests_switched_off(test_name) {
+        return None;
+    }
+    use grainy_gpu::wgpu;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()?;
+    if adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        return None;
+    }
+    let (device, queue) = pollster::block_on(
+        adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() }),
+    )
+    .ok()?;
+    Some(crate::gpu_worker::SharedWgpu { adapter, device, queue })
+}
+
+/// Build a valid uncompressed 16-bit Bayer DNG larger than `PREVIEW_SIZE` (2112x1408)
+/// by resizing the golden `bayer0.dng` header so `PreparedFull::load`, `verify_while`,
+/// and `GpuCache::prepare_tile` all exercise the real production pipeline.
+fn write_large_dng(dir: &Path, name: &str, seed: u16) -> PathBuf {
+    const W: usize = 2112;
+    const H: usize = 1408;
+    const HEADER: usize = 560;
+    let src = std::fs::read(grainy_testkit::root().join("golden/rawload/_files/bayer0.dng")).unwrap();
+    let mut out = Vec::with_capacity(HEADER + W * H * 2);
+    out.extend_from_slice(&src[..HEADER]);
+    let ifd = u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize;
+    let count = u16::from_le_bytes(out[ifd..ifd + 2].try_into().unwrap()) as usize;
+    for i in 0..count {
+        let at = ifd + 2 + i * 12;
+        let tag = u16::from_le_bytes(out[at..at + 2].try_into().unwrap());
+        let patch = |buf: &mut [u8], ty: u16, cnt: u32, val: u32| {
+            buf[at + 2..at + 4].copy_from_slice(&ty.to_le_bytes());
+            buf[at + 4..at + 8].copy_from_slice(&cnt.to_le_bytes());
+            buf[at + 8..at + 12].copy_from_slice(&val.to_le_bytes());
+        };
+        match tag {
+            0x0100 => patch(&mut out, 4, 1, W as u32),
+            0x0101 => patch(&mut out, 4, 1, H as u32),
+            0x0111 => patch(&mut out, 4, 1, HEADER as u32),
+            0x0116 => patch(&mut out, 4, 1, H as u32),
+            0x0117 => patch(&mut out, 4, 1, (W * H * 2) as u32),
+            _ => {}
+        }
+    }
+    for y in 0..H {
+        let base = ((y as u32 * 23).wrapping_add(u32::from(seed) * 7919)) as u16;
+        for x in 0..W {
+            let v = 2048u16.wrapping_add(base.wrapping_add(((x as u32 * 17) & 0x3fff) as u16)) & 0x7fff;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let path = dir.join(name);
+    std::fs::write(&path, out).unwrap();
+    path
+}
+
+fn tile_settings() -> Settings {
+    let mut s = grainy_core::defaults();
+    s.set("raw_mode", "legacy");
+    s.set("dcp_profile", false);
+    s.set("working_space", "sRGB");
+    s
+}
+
+fn make_gpu_worker(shared: crate::gpu_worker::SharedWgpu, ops: TestOps) -> (Worker, mpsc::Receiver<()>) {
+    let mut worker =
+        Worker::start_with_ops(Some(crate::gpu_worker::Control::new(true)), Some(shared), None, Arc::new(ops));
+    let (tx, rx) = mpsc::channel();
+    worker.set_waker(Arc::new(move || {
+        let _ = tx.send(());
+    }));
+    worker.set_view_size(Some(1024));
+    (worker, rx)
+}
+
+fn arm_and_wait_ready(worker: &mut Worker, fit_id: u64, roi: [f32; 4], tile_ready: &Gate, expected_ready: usize) {
+    worker.hint_actual(
+        Some(crate::render::ActualHint { fit_id, window: None, roi, viewport: [1200.0, 800.0, 1.0] }),
+        true,
+    );
+    tile_ready.wait_entered(expected_ready);
+}
+
+fn gpu_of(worker: &Worker) -> Arc<grainy_gpu::Gpu> {
+    lock(&worker.shared.test_gpu).clone().expect("shared GPU must be initialized")
+}
+
+/// Kept-tile Test 1: A prepared tile exists, Z is pressed, Fit arrives during the check,
+/// then Z again: the second Z uses the kept tile (`idle_tile_hit`), with 0 foreground decodes and 1 check.
+#[test]
+fn t12_kept_tile_survives_fit_during_check_and_hits_on_second_zoom() {
+    let Some(shared) = shared_wgpu_for_test("t12_kept_tile_survives_fit_during_check_and_hits_on_second_zoom") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = write_large_dng(tmp.path(), "a.dng", 1);
+    let fg_decodes = Arc::new(AtomicUsize::new(0));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let hit_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let bg_done = Gate::open_already();
+    let tile_ready = Gate::open_already();
+    let verify_gate = Gate::closed();
+    let _vg = OpenOnDrop(verify_gate.clone());
+    let wait_enter = Gate::open_already();
+
+    let (bg_g, tr_g, vg, we) = (bg_done.clone(), tile_ready.clone(), verify_gate.clone(), wait_enter.clone());
+    let (fg_d, ck, hits) = (fg_decodes.clone(), checks.clone(), hit_ids.clone());
+    let (mut worker, rx) = make_gpu_worker(
+        shared,
+        TestOps {
+            bg_decode: Some(Arc::new(move |p, s| {
+                let out = PreparedFull::load(p, s).ok();
+                bg_g.enter_and_wait();
+                out
+            })),
+            verify: Some(Arc::new(move |d, p, s, cancelled| {
+                ck.fetch_add(1, Ordering::SeqCst);
+                vg.enter_and_wait();
+                d.verify_while(p, s, cancelled)
+            })),
+            load_full: Some(Arc::new(move |p, s, tok, res| {
+                fg_d.fetch_add(1, Ordering::SeqCst);
+                load(p, None, s, tok, res, None)
+            })),
+            on_wait_enter: Some(Arc::new(move || we.enter_and_wait())),
+            on_idle_tile_ready: Some(Arc::new(move |_| tr_g.enter_and_wait())),
+            on_idle_tile_hit: Some(Arc::new(move |id| lock(&hits).push(id))),
+            zoom_delay: Duration::ZERO,
+            tile_delay: Duration::ZERO,
+            decode_busy: Some(Arc::new(AtomicBool::new(false))),
+            verify_gate: Some(Arc::new(VerifierGate::new())),
+            ..Default::default()
+        },
+    );
+
+    let settings = tile_settings();
+    let roi = [0.25, 0.25, 0.75, 0.75];
+    worker.preview(job(1, 1, &path, Resolution::Fit, settings.clone()));
+    let fit1 = recv_frame_id(&mut worker, &rx, 1);
+    assert!(fit1.gpu.is_some(), "expected shared zero-copy GPU Fit");
+    bg_done.wait_entered(1);
+    wait_idle(&worker);
+
+    arm_and_wait_ready(&mut worker, 1, roi, &tile_ready, 1);
+    let gpu = gpu_of(&worker);
+    assert!(gpu.pool_counters().idle_tile_live_buffers > 0, "prepared tile must hold live GPU buffers");
+
+    // First Z promotes the prepared tile and blocks inside the content check.
+    worker.set_tile_roi(Some(roi));
+    worker.preview(job(2, 1, &path, Resolution::Full, settings.clone()));
+    verify_gate.wait_entered(1);
+    wait_enter.wait_entered(1);
+
+    // Fit arrives during the check and must answer straight away while the tile is kept.
+    worker.set_tile_roi(None);
+    worker.preview(job(3, 1, &path, Resolution::Fit, settings.clone()));
+    let fit3 = recv_frame_id(&mut worker, &rx, 3);
+    assert_eq!(fit3.resolution, Resolution::Fit);
+
+    // Second Z joins the running check and must adopt the kept tile (`idle_tile_hit`).
+    let expected_waits = wait_enter.entered() + 1;
+    worker.set_tile_roi(Some(roi));
+    worker.preview(job(4, 1, &path, Resolution::Full, settings));
+    wait_enter.wait_entered(expected_waits);
+    verify_gate.open();
+
+    let sharp = recv_frame_id(&mut worker, &rx, 4);
+    assert_eq!(sharp.resolution, Resolution::Full);
+    assert!(sharp.gpu.is_some() && sharp.tile_uv.is_some());
+    assert_eq!(*lock(&hit_ids), vec![4], "second Z must adopt the kept tile (idle_tile_hit)");
+    assert_eq!(fg_decodes.load(Ordering::SeqCst), 0, "must perform 0 foreground decodes");
+    assert_eq!(checks.load(Ordering::SeqCst), 1, "must perform 1 content check");
+    wait_idle(&worker);
+}
+
+/// Kept-tile Test 2: A prepared tile exists, Z is pressed, and a newer full-resolution request
+/// for another tile region of the same photo arrives during the check:
+/// the newest request is answered, and the kept tile is used if it covers that region, or released if it doesn't.
+#[test]
+fn t13_kept_tile_across_newer_full_region_uses_when_covered_and_releases_when_not() {
+    let Some(shared) =
+        shared_wgpu_for_test("t13_kept_tile_across_newer_full_region_uses_when_covered_and_releases_when_not")
+    else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = write_large_dng(tmp.path(), "a.dng", 2);
+    let settings = tile_settings();
+
+    // Part A: newer Full region IS covered by the kept tile -> uses kept tile (`idle_tile_hit`).
+    {
+        let fg_decodes = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let hit_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let bg_done = Gate::open_already();
+        let tile_ready = Gate::open_already();
+        let verify_gate = Gate::closed();
+        let _vg = OpenOnDrop(verify_gate.clone());
+        let wait_enter = Gate::open_already();
+
+        let (bg_g, tr_g, vg, we) = (bg_done.clone(), tile_ready.clone(), verify_gate.clone(), wait_enter.clone());
+        let (fg_d, ck, hits) = (fg_decodes.clone(), checks.clone(), hit_ids.clone());
+        let (mut worker, rx) = make_gpu_worker(
+            shared.clone(),
+            TestOps {
+                bg_decode: Some(Arc::new(move |p, s| {
+                    let out = PreparedFull::load(p, s).ok();
+                    bg_g.enter_and_wait();
+                    out
+                })),
+                verify: Some(Arc::new(move |d, p, s, cancelled| {
+                    ck.fetch_add(1, Ordering::SeqCst);
+                    vg.enter_and_wait();
+                    d.verify_while(p, s, cancelled)
+                })),
+                load_full: Some(Arc::new(move |p, s, tok, res| {
+                    fg_d.fetch_add(1, Ordering::SeqCst);
+                    load(p, None, s, tok, res, None)
+                })),
+                on_wait_enter: Some(Arc::new(move || we.enter_and_wait())),
+                on_idle_tile_ready: Some(Arc::new(move |_| tr_g.enter_and_wait())),
+                on_idle_tile_hit: Some(Arc::new(move |id| lock(&hits).push(id))),
+                zoom_delay: Duration::ZERO,
+                tile_delay: Duration::ZERO,
+                decode_busy: Some(Arc::new(AtomicBool::new(false))),
+                verify_gate: Some(Arc::new(VerifierGate::new())),
+                ..Default::default()
+            },
+        );
+
+        let outer = [0.20, 0.20, 0.80, 0.80];
+        let inner = [0.30, 0.30, 0.70, 0.70];
+        worker.preview(job(1, 1, &path, Resolution::Fit, settings.clone()));
+        recv_frame_id(&mut worker, &rx, 1);
+        bg_done.wait_entered(1);
+        wait_idle(&worker);
+
+        arm_and_wait_ready(&mut worker, 1, outer, &tile_ready, 1);
+
+        worker.set_tile_roi(Some(outer));
+        worker.preview(job(2, 1, &path, Resolution::Full, settings.clone()));
+        verify_gate.wait_entered(1);
+        wait_enter.wait_entered(1);
+
+        let expected_waits = wait_enter.entered() + 1;
+        worker.set_tile_roi(Some(inner));
+        worker.preview(job(3, 1, &path, Resolution::Full, settings.clone()));
+        wait_enter.wait_entered(expected_waits);
+        verify_gate.open();
+
+        let sharp = recv_frame_id(&mut worker, &rx, 3);
+        let uv = sharp.tile_uv.expect("expected GPU tile");
+        assert!(
+            uv[0] <= inner[0] && uv[1] <= inner[1] && uv[2] >= inner[2] && uv[3] >= inner[3],
+            "returned tile {uv:?} must cover requested inner region {inner:?}"
+        );
+        assert_eq!(*lock(&hit_ids), vec![3], "covered sub-region must adopt the kept tile (idle_tile_hit)");
+        assert_eq!(fg_decodes.load(Ordering::SeqCst), 0);
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        wait_idle(&worker);
+    }
+
+    // Part B: newer Full region is NOT covered by the kept tile -> kept tile is released, newest request answered.
+    {
+        let fg_decodes = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let hit_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let bg_done = Gate::open_already();
+        let tile_ready = Gate::open_already();
+        let verify_gate = Gate::closed();
+        let _vg = OpenOnDrop(verify_gate.clone());
+        let wait_enter = Gate::open_already();
+
+        let (bg_g, tr_g, vg, we) = (bg_done.clone(), tile_ready.clone(), verify_gate.clone(), wait_enter.clone());
+        let (fg_d, ck, hits) = (fg_decodes.clone(), checks.clone(), hit_ids.clone());
+        let (mut worker, rx) = make_gpu_worker(
+            shared,
+            TestOps {
+                bg_decode: Some(Arc::new(move |p, s| {
+                    let out = PreparedFull::load(p, s).ok();
+                    bg_g.enter_and_wait();
+                    out
+                })),
+                verify: Some(Arc::new(move |d, p, s, cancelled| {
+                    ck.fetch_add(1, Ordering::SeqCst);
+                    vg.enter_and_wait();
+                    d.verify_while(p, s, cancelled)
+                })),
+                load_full: Some(Arc::new(move |p, s, tok, res| {
+                    fg_d.fetch_add(1, Ordering::SeqCst);
+                    load(p, None, s, tok, res, None)
+                })),
+                on_wait_enter: Some(Arc::new(move || we.enter_and_wait())),
+                on_idle_tile_ready: Some(Arc::new(move |_| tr_g.enter_and_wait())),
+                on_idle_tile_hit: Some(Arc::new(move |id| lock(&hits).push(id))),
+                zoom_delay: Duration::ZERO,
+                tile_delay: Duration::ZERO,
+                decode_busy: Some(Arc::new(AtomicBool::new(false))),
+                verify_gate: Some(Arc::new(VerifierGate::new())),
+                ..Default::default()
+            },
+        );
+
+        let left = [0.10, 0.10, 0.50, 0.50];
+        let right = [0.45, 0.45, 0.85, 0.85];
+        worker.preview(job(1, 1, &path, Resolution::Fit, settings.clone()));
+        recv_frame_id(&mut worker, &rx, 1);
+        bg_done.wait_entered(1);
+        wait_idle(&worker);
+
+        arm_and_wait_ready(&mut worker, 1, left, &tile_ready, 1);
+        let gpu = gpu_of(&worker);
+        assert!(gpu.pool_counters().idle_tile_live_buffers > 0);
+
+        worker.set_tile_roi(Some(left));
+        worker.preview(job(2, 1, &path, Resolution::Full, settings.clone()));
+        verify_gate.wait_entered(1);
+        wait_enter.wait_entered(1);
+
+        let expected_waits = wait_enter.entered() + 1;
+        worker.set_tile_roi(Some(right));
+        worker.preview(job(3, 1, &path, Resolution::Full, settings));
+        wait_enter.wait_entered(expected_waits);
+        // While Full(3) is waiting on the check, the tile from Full(2) must still be kept.
+        assert!(
+            gpu.pool_counters().idle_tile_live_buffers > 0,
+            "tile from yielded Full(2) must be kept until Full(3) checks coverage"
+        );
+        verify_gate.open();
+
+        let sharp = recv_frame_id(&mut worker, &rx, 3);
+        let uv = sharp.tile_uv.expect("expected GPU tile");
+        assert!(
+            uv[0] <= right[0] && uv[1] <= right[1] && uv[2] >= right[2] && uv[3] >= right[3],
+            "returned tile {uv:?} must cover requested right region {right:?}"
+        );
+        assert!(lock(&hit_ids).is_empty(), "uncovered region must not adopt the kept tile");
+        assert_eq!(fg_decodes.load(Ordering::SeqCst), 0);
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        let c = gpu.pool_counters();
+        assert_eq!(c.idle_tile_live_buffers, 0, "uncovered kept tile must be released ({c:?})");
+        assert_eq!(c.idle_tile_live_bytes, 0, "uncovered kept tile bytes must return to 0 ({c:?})");
+        wait_idle(&worker);
+    }
+}
+
+/// Kept-tile Test 3: Switching to another photo, changing the load key, changing the library,
+/// `replace_document`, and shutting down while a tile is kept:
+/// the tile is released, nothing from the first photo is shown, and pool counters show memory is returned.
+#[test]
+fn t14_kept_tile_released_on_photo_switch_load_key_change_library_change_and_shutdown() {
+    let Some(shared) =
+        shared_wgpu_for_test("t14_kept_tile_released_on_photo_switch_load_key_change_library_change_and_shutdown")
+    else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path_a = write_large_dng(tmp.path(), "a.dng", 3);
+    let path_b = write_large_dng(tmp.path(), "b.dng", 9);
+    let settings = tile_settings();
+    let roi = [0.25, 0.25, 0.75, 0.75];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Trigger {
+        PhotoSwitch,
+        LoadKeyChange,
+        LibraryChange,
+        ReplaceDocument,
+        Shutdown,
+    }
+
+    for trigger in [
+        Trigger::PhotoSwitch,
+        Trigger::LoadKeyChange,
+        Trigger::LibraryChange,
+        Trigger::ReplaceDocument,
+        Trigger::Shutdown,
+    ] {
+        let published_a = Arc::new(AtomicUsize::new(0));
+        let hit_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let bg_done = Gate::open_already();
+        let tile_ready = Gate::open_already();
+        let verify_gate = Gate::closed();
+        let _vg = OpenOnDrop(verify_gate.clone());
+        let verify_finished = Gate::open_already();
+        let wait_enter = Gate::open_already();
+        let preview_exit = Gate::open_already();
+
+        let (bg_g, tr_g, vg, vf, we, pe) = (
+            bg_done.clone(),
+            tile_ready.clone(),
+            verify_gate.clone(),
+            verify_finished.clone(),
+            wait_enter.clone(),
+            preview_exit.clone(),
+        );
+        let (pa, path_a_check, hits) = (published_a.clone(), path_a.clone(), hit_ids.clone());
+        let (mut worker, rx) = make_gpu_worker(
+            shared.clone(),
+            TestOps {
+                bg_decode: Some(Arc::new(move |p, s| {
+                    let out = PreparedFull::load(p, s).ok();
+                    bg_g.enter_and_wait();
+                    out
+                })),
+                verify: Some(Arc::new(move |d, p, s, cancelled| {
+                    vg.enter_and_wait();
+                    let res = d.verify_while(p, s, cancelled);
+                    vf.enter_and_wait();
+                    res
+                })),
+                on_publish: Some(Arc::new(move |p| {
+                    if p == path_a_check {
+                        pa.fetch_add(1, Ordering::SeqCst);
+                    }
+                })),
+                on_wait_enter: Some(Arc::new(move || we.enter_and_wait())),
+                on_idle_tile_ready: Some(Arc::new(move |_| tr_g.enter_and_wait())),
+                on_idle_tile_hit: Some(Arc::new(move |id| lock(&hits).push(id))),
+                on_preview_exit: Some(Arc::new(move || pe.enter_and_wait())),
+                zoom_delay: Duration::ZERO,
+                tile_delay: Duration::ZERO,
+                decode_busy: Some(Arc::new(AtomicBool::new(false))),
+                verify_gate: Some(Arc::new(VerifierGate::new())),
+                ..Default::default()
+            },
+        );
+
+        // Prepare a tile on photo A, press Z, then answer Fit during the check so the tile is KEPT.
+        worker.preview(job(1, 1, &path_a, Resolution::Fit, settings.clone()));
+        recv_frame_id(&mut worker, &rx, 1);
+        bg_done.wait_entered(1);
+        wait_idle(&worker);
+        arm_and_wait_ready(&mut worker, 1, roi, &tile_ready, 1);
+        let gpu = gpu_of(&worker);
+
+        worker.set_tile_roi(Some(roi));
+        worker.preview(job(2, 1, &path_a, Resolution::Full, settings.clone()));
+        verify_gate.wait_entered(1);
+        wait_enter.wait_entered(1);
+
+        worker.set_tile_roi(None);
+        worker.preview(job(3, 1, &path_a, Resolution::Fit, settings.clone()));
+        recv_frame_id(&mut worker, &rx, 3);
+        wait_idle(&worker);
+
+        let kept = gpu.pool_counters();
+        assert!(
+            kept.idle_tile_live_buffers > 0 && kept.idle_tile_live_bytes > 0,
+            "{trigger:?}: tile must be kept while at Fit for the same original ({kept:?})"
+        );
+
+        match trigger {
+            Trigger::PhotoSwitch => {
+                worker.preview(job(4, 2, &path_b, Resolution::Fit, settings.clone()));
+                let frame_b = recv_frame_id(&mut worker, &rx, 4);
+                assert_eq!(frame_b.photo, 2);
+                let after = gpu.pool_counters();
+                assert_eq!(after.idle_tile_live_buffers, 0, "PhotoSwitch must release kept tile ({after:?})");
+                assert_eq!(after.idle_tile_live_bytes, 0, "PhotoSwitch must return kept tile bytes ({after:?})");
+                verify_gate.open();
+                verify_finished.wait_entered(1);
+                assert_eq!(published_a.load(Ordering::SeqCst), 0, "photo A must not be published");
+                assert!(worker.poll().is_empty(), "nothing from photo A may be shown");
+                wait_idle(&worker);
+            }
+            Trigger::LoadKeyChange => {
+                let mut prophoto = settings.clone();
+                prophoto.set("working_space", "ProPhoto");
+                worker.preview(job(4, 1, &path_a, Resolution::Fit, prophoto.clone()));
+                recv_frame_id(&mut worker, &rx, 4);
+                let after = gpu.pool_counters();
+                assert_eq!(after.idle_tile_live_buffers, 0, "LoadKeyChange must release kept tile ({after:?})");
+                assert_eq!(after.idle_tile_live_bytes, 0, "LoadKeyChange must return kept tile bytes ({after:?})");
+                verify_gate.open();
+                verify_finished.wait_entered(1);
+                assert_eq!(published_a.load(Ordering::SeqCst), 0, "old load key must not be published");
+                assert!(lock(&hit_ids).is_empty());
+                assert!(worker.poll().is_empty());
+                wait_idle(&worker);
+            }
+            Trigger::LibraryChange => {
+                worker.set_library(Some(tmp.path().join("lib2")));
+                preview_exit.wait_entered(1);
+                let after = gpu.pool_counters();
+                assert_eq!(after.idle_tile_live_buffers, 0, "LibraryChange must release kept tile ({after:?})");
+                assert_eq!(after.idle_tile_live_bytes, 0, "LibraryChange must return kept tile bytes ({after:?})");
+                verify_gate.open();
+                verify_finished.wait_entered(1);
+                assert_eq!(published_a.load(Ordering::SeqCst), 0);
+                assert!(worker.poll().is_empty());
+            }
+            Trigger::ReplaceDocument => {
+                worker.replace_document(None);
+                preview_exit.wait_entered(1);
+                let after = gpu.pool_counters();
+                assert_eq!(after.idle_tile_live_buffers, 0, "ReplaceDocument must release kept tile ({after:?})");
+                assert_eq!(after.idle_tile_live_bytes, 0, "ReplaceDocument must return kept tile bytes ({after:?})");
+                verify_gate.open();
+                verify_finished.wait_entered(1);
+                assert_eq!(published_a.load(Ordering::SeqCst), 0);
+                assert!(worker.poll().is_empty());
+            }
+            Trigger::Shutdown => {
+                drop(worker);
+                preview_exit.wait_entered(1);
+                let after = gpu.pool_counters();
+                assert_eq!(after.idle_tile_live_buffers, 0, "Shutdown must release kept tile ({after:?})");
+                assert_eq!(after.idle_tile_live_bytes, 0, "Shutdown must return kept tile bytes ({after:?})");
+                verify_gate.open();
+                verify_finished.wait_entered(1);
+                assert_eq!(published_a.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+}
+
+/// Extra test covering slider-edit reuse, `newer_full_waiting` kept-tile survival,
+/// and a newer idle-tile plan preparing cleanly while a tile is kept and replacing it (at most one tile).
+#[test]
+fn t15_kept_tile_reused_after_slider_edit_and_replaced_by_newer_idle_tile_plan() {
+    let Some(shared) =
+        shared_wgpu_for_test("t15_kept_tile_reused_after_slider_edit_and_replaced_by_newer_idle_tile_plan")
+    else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let path = write_large_dng(tmp.path(), "a.dng", 5);
+    let settings = tile_settings();
+    let roi = [0.25, 0.25, 0.75, 0.75];
+
+    // Part A: Z -> Fit with exposure edit (slider drag) -> Full with new exposure adopts kept tile.
+    {
+        let fg_decodes = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let hit_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let bg_done = Gate::open_already();
+        let tile_ready = Gate::open_already();
+        let verify_gate = Gate::closed();
+        let _vg = OpenOnDrop(verify_gate.clone());
+        let wait_enter = Gate::open_already();
+
+        let (bg_g, tr_g, vg, we) = (bg_done.clone(), tile_ready.clone(), verify_gate.clone(), wait_enter.clone());
+        let (fg_d, ck, hits) = (fg_decodes.clone(), checks.clone(), hit_ids.clone());
+        let (mut worker, rx) = make_gpu_worker(
+            shared.clone(),
+            TestOps {
+                bg_decode: Some(Arc::new(move |p, s| {
+                    let out = PreparedFull::load(p, s).ok();
+                    bg_g.enter_and_wait();
+                    out
+                })),
+                verify: Some(Arc::new(move |d, p, s, cancelled| {
+                    ck.fetch_add(1, Ordering::SeqCst);
+                    vg.enter_and_wait();
+                    d.verify_while(p, s, cancelled)
+                })),
+                load_full: Some(Arc::new(move |p, s, tok, res| {
+                    fg_d.fetch_add(1, Ordering::SeqCst);
+                    load(p, None, s, tok, res, None)
+                })),
+                on_wait_enter: Some(Arc::new(move || we.enter_and_wait())),
+                on_idle_tile_ready: Some(Arc::new(move |_| tr_g.enter_and_wait())),
+                on_idle_tile_hit: Some(Arc::new(move |id| lock(&hits).push(id))),
+                zoom_delay: Duration::ZERO,
+                tile_delay: Duration::ZERO,
+                decode_busy: Some(Arc::new(AtomicBool::new(false))),
+                verify_gate: Some(Arc::new(VerifierGate::new())),
+                ..Default::default()
+            },
+        );
+
+        worker.preview(job(1, 1, &path, Resolution::Fit, settings.clone()));
+        recv_frame_id(&mut worker, &rx, 1);
+        bg_done.wait_entered(1);
+        wait_idle(&worker);
+        arm_and_wait_ready(&mut worker, 1, roi, &tile_ready, 1);
+
+        worker.set_tile_roi(Some(roi));
+        worker.preview(job(2, 1, &path, Resolution::Full, settings.clone()));
+        verify_gate.wait_entered(1);
+        wait_enter.wait_entered(1);
+
+        let mut edited = settings.clone();
+        edited.set("exposure", 1.25);
+        worker.set_tile_roi(None);
+        worker.preview(job(3, 1, &path, Resolution::Fit, edited.clone()));
+        recv_frame_id(&mut worker, &rx, 3);
+
+        // Allow verification to complete while at Fit (like a drag lasting > check duration).
+        verify_gate.open();
+        worker.set_tile_roi(Some(roi));
+        worker.preview(job(4, 1, &path, Resolution::Full, edited.clone()));
+        let sharp = recv_frame_id(&mut worker, &rx, 4);
+        assert_eq!(sharp.resolution, Resolution::Full);
+        assert!(sharp.gpu.is_some() && sharp.tile_uv.is_some());
+        assert_eq!(*lock(&hit_ids), vec![4], "final Full after slider edit must adopt the kept tile");
+        assert_eq!(fg_decodes.load(Ordering::SeqCst), 0);
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        wait_idle(&worker);
+    }
+
+    // Part B: A kept tile does not stop a new idle-tile plan from preparing and replacing it,
+    // keeping at most one tile's GPU buffers live.
+    {
+        let hit_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let bg_done = Gate::open_already();
+        let tile_ready = Gate::open_already();
+        let verify_gate = Gate::closed();
+        let _vg = OpenOnDrop(verify_gate.clone());
+        let wait_enter = Gate::open_already();
+
+        let (bg_g, tr_g, vg, we) = (bg_done.clone(), tile_ready.clone(), verify_gate.clone(), wait_enter.clone());
+        let hits = hit_ids.clone();
+        let (mut worker, rx) = make_gpu_worker(
+            shared.clone(),
+            TestOps {
+                bg_decode: Some(Arc::new(move |p, s| {
+                    let out = PreparedFull::load(p, s).ok();
+                    bg_g.enter_and_wait();
+                    out
+                })),
+                verify: Some(Arc::new(move |d, p, s, cancelled| {
+                    vg.enter_and_wait();
+                    d.verify_while(p, s, cancelled)
+                })),
+                on_wait_enter: Some(Arc::new(move || we.enter_and_wait())),
+                on_idle_tile_ready: Some(Arc::new(move |_| tr_g.enter_and_wait())),
+                on_idle_tile_hit: Some(Arc::new(move |id| lock(&hits).push(id))),
+                zoom_delay: Duration::ZERO,
+                tile_delay: Duration::ZERO,
+                decode_busy: Some(Arc::new(AtomicBool::new(false))),
+                verify_gate: Some(Arc::new(VerifierGate::new())),
+                ..Default::default()
+            },
+        );
+
+        let roi1 = [0.15, 0.15, 0.55, 0.55];
+        let roi2 = [0.40, 0.40, 0.80, 0.80];
+        worker.preview(job(1, 1, &path, Resolution::Fit, settings.clone()));
+        recv_frame_id(&mut worker, &rx, 1);
+        bg_done.wait_entered(1);
+        wait_idle(&worker);
+        arm_and_wait_ready(&mut worker, 1, roi1, &tile_ready, 1);
+        let gpu = gpu_of(&worker);
+        let one_tile = gpu.pool_counters();
+        assert!(one_tile.idle_tile_live_buffers > 0);
+
+        // Z1 -> Fit(3): tile 1 is kept.
+        worker.set_tile_roi(Some(roi1));
+        worker.preview(job(2, 1, &path, Resolution::Full, settings.clone()));
+        verify_gate.wait_entered(1);
+        wait_enter.wait_entered(1);
+        worker.set_tile_roi(None);
+        worker.preview(job(3, 1, &path, Resolution::Fit, settings.clone()));
+        recv_frame_id(&mut worker, &rx, 3);
+        wait_idle(&worker);
+        assert_eq!(gpu.pool_counters().idle_tile_live_buffers, one_tile.idle_tile_live_buffers);
+
+        // Arm a fresh idle-tile plan for roi2 while roi1 is kept: it must prepare and replace roi1.
+        arm_and_wait_ready(&mut worker, 3, roi2, &tile_ready, 2);
+        let after_replace = gpu.pool_counters();
+        assert_eq!(
+            after_replace.idle_tile_live_buffers, one_tile.idle_tile_live_buffers,
+            "at most one idle/kept tile may remain live after replacement ({after_replace:?})"
+        );
+        assert!(
+            after_replace.idle_tile_releases >= one_tile.idle_tile_live_buffers,
+            "replaced kept tile's buffers must have been released ({after_replace:?})"
+        );
+
+        // Next Z for roi2 adopts the newly prepared tile (`idle_tile_hit`).
+        let expected_waits = wait_enter.entered() + 1;
+        worker.set_tile_roi(Some(roi2));
+        worker.preview(job(4, 1, &path, Resolution::Full, settings.clone()));
+        wait_enter.wait_entered(expected_waits);
+        verify_gate.open();
+        let sharp = recv_frame_id(&mut worker, &rx, 4);
+        let uv = sharp.tile_uv.expect("expected GPU tile");
+        assert!(uv[0] <= roi2[0] && uv[1] <= roi2[1] && uv[2] >= roi2[2] && uv[3] >= roi2[3]);
+        assert_eq!(*lock(&hit_ids), vec![4], "newer prepared tile must be adopted");
+        wait_idle(&worker);
+    }
+
+    // Part C: `newer_full_waiting` path — a newer covered Full arrives right after verification
+    // finishes (before publish), so Full(2) caches the source and yields; Full(3) gets `source_hit`
+    // and still adopts the kept tile (`idle_tile_hit`).
+    {
+        let fg_decodes = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let hit_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let bg_done = Gate::open_already();
+        let tile_ready = Gate::open_already();
+        let accept_entered = Gate::closed();
+        let _ae = OpenOnDrop(accept_entered.clone());
+
+        let (bg_g, tr_g, ae) = (bg_done.clone(), tile_ready.clone(), accept_entered.clone());
+        let (fg_d, ck, hits) = (fg_decodes.clone(), checks.clone(), hit_ids.clone());
+        let (mut worker, rx) = make_gpu_worker(
+            shared,
+            TestOps {
+                bg_decode: Some(Arc::new(move |p, s| {
+                    let out = PreparedFull::load(p, s).ok();
+                    bg_g.enter_and_wait();
+                    out
+                })),
+                verify: Some(Arc::new(move |d, p, s, cancelled| {
+                    ck.fetch_add(1, Ordering::SeqCst);
+                    d.verify_while(p, s, cancelled)
+                })),
+                load_full: Some(Arc::new(move |p, s, tok, res| {
+                    fg_d.fetch_add(1, Ordering::SeqCst);
+                    load(p, None, s, tok, res, None)
+                })),
+                on_verify_accept: Some(Arc::new(move |_| ae.enter_and_wait())),
+                on_idle_tile_ready: Some(Arc::new(move |_| tr_g.enter_and_wait())),
+                on_idle_tile_hit: Some(Arc::new(move |id| lock(&hits).push(id))),
+                zoom_delay: Duration::ZERO,
+                tile_delay: Duration::ZERO,
+                decode_busy: Some(Arc::new(AtomicBool::new(false))),
+                verify_gate: Some(Arc::new(VerifierGate::new())),
+                ..Default::default()
+            },
+        );
+
+        let outer = [0.20, 0.20, 0.80, 0.80];
+        let inner = [0.30, 0.30, 0.70, 0.70];
+        worker.preview(job(1, 1, &path, Resolution::Fit, settings.clone()));
+        recv_frame_id(&mut worker, &rx, 1);
+        bg_done.wait_entered(1);
+        wait_idle(&worker);
+        arm_and_wait_ready(&mut worker, 1, outer, &tile_ready, 1);
+
+        // Full(2) finishes verification and pauses inside `on_verify_accept` right before checking `newer_full_waiting`.
+        worker.set_tile_roi(Some(outer));
+        worker.preview(job(2, 1, &path, Resolution::Full, settings.clone()));
+        accept_entered.wait_entered(1);
+
+        // Queue a newer covered Full(3) while Full(2) is about to check `newer_full_waiting`.
+        worker.set_tile_roi(Some(inner));
+        worker.preview(job(3, 1, &path, Resolution::Full, settings));
+        accept_entered.open();
+
+        let sharp = recv_frame_id(&mut worker, &rx, 3);
+        let uv = sharp.tile_uv.expect("expected GPU tile");
+        assert!(uv[0] <= inner[0] && uv[1] <= inner[1] && uv[2] >= inner[2] && uv[3] >= inner[3]);
+        assert_eq!(*lock(&hit_ids), vec![3], "newer_full_waiting must preserve kept tile for Full(3)");
+        assert_eq!(fg_decodes.load(Ordering::SeqCst), 0);
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        wait_idle(&worker);
+    }
 }

@@ -37,9 +37,57 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 struct WarmTile {
+    photo: u64,
+    path: PathBuf,
+    key: LoadSettings,
+    crop: Crop,
+    roi: [f32; 4],
     source: std::sync::Weak<Photo>,
     token: u64,
     cache: grainy_engine::gpu::GpuCache,
+}
+
+impl WarmTile {
+    fn matches_original(&self, photo: u64, path: &Path, key: &LoadSettings) -> bool {
+        self.photo == photo && self.path == path && self.key == *key
+    }
+
+    fn covers(&self, roi: [f32; 4]) -> bool {
+        self.roi[0] <= roi[0] && self.roi[1] <= roi[1] && self.roi[2] >= roi[2] && self.roi[3] >= roi[3]
+    }
+
+    fn fits(
+        &self,
+        job: &PreviewJob,
+        source: &Source,
+        effective: &Settings,
+        soft_proof: &crate::render::SoftProof,
+        has_stats: bool,
+        tile_roi: Option<[f32; 4]>,
+    ) -> bool {
+        let Some(roi) = tile_roi else {
+            return false;
+        };
+        if !self.source.ptr_eq(&Arc::downgrade(&source.photo))
+            || !self.matches_original(job.photo, &job.path, &source.load_settings)
+            || self.crop != job.crop
+            || !self.covers(roi)
+            || !has_stats
+            || (soft_proof.enabled && soft_proof.gamut_warning)
+        {
+            return false;
+        }
+        let defaults = grainy_core::defaults();
+        !effective.bool("hdr")
+            && !effective.bool("negative")
+            && !effective.bool("grain")
+            && !effective.bool("noise_luma")
+            && !effective.bool("ai_denoise")
+            && !(effective.bool("clarity") && effective.f64("detail_version") >= 4.0)
+            && effective.str("working_space") == "sRGB"
+            && effective.value("masks").as_array().is_none_or(Vec::is_empty)
+            && grainy_engine::GEOMETRY_KEYS.iter().all(|k| effective.value(k) == defaults.value(k))
+    }
 }
 
 // Only the preview worker advances this state. The UI reads it to pause or promote.
@@ -140,6 +188,8 @@ struct Shared {
     tile_roi: Mutex<Option<[f32; 4]>>,
     #[cfg(test)]
     test_ops: Arc<TestOps>,
+    #[cfg(test)]
+    test_gpu: Mutex<Option<Arc<grainy_gpu::Gpu>>>,
 }
 
 #[cfg(test)]
@@ -158,6 +208,8 @@ type SpawnVerifyHook =
 type PathHook = Arc<dyn Fn(&Path) + Send + Sync>;
 #[cfg(test)]
 type WaitHook = Arc<dyn Fn() + Send + Sync>;
+#[cfg(test)]
+type IdHook = Arc<dyn Fn(u64) + Send + Sync>;
 
 #[cfg(test)]
 struct TestOps {
@@ -169,7 +221,11 @@ struct TestOps {
     on_publish: Option<PathHook>,
     on_wait_enter: Option<WaitHook>,
     on_verify_accept: Option<PathHook>,
+    on_idle_tile_ready: Option<IdHook>,
+    on_idle_tile_hit: Option<IdHook>,
+    on_preview_exit: Option<WaitHook>,
     zoom_delay: Duration,
+    tile_delay: Duration,
     allow_cpu_zoom: bool,
     decode_busy: Option<Arc<AtomicBool>>,
     verify_gate: Option<Arc<VerifierGate>>,
@@ -187,7 +243,11 @@ impl Default for TestOps {
             on_publish: None,
             on_wait_enter: None,
             on_verify_accept: None,
+            on_idle_tile_ready: None,
+            on_idle_tile_hit: None,
+            on_preview_exit: None,
             zoom_delay: Duration::from_millis(750),
+            tile_delay: Duration::from_millis(2250),
             allow_cpu_zoom: false,
             decode_busy: None,
             verify_gate: None,
@@ -288,6 +348,7 @@ impl Worker {
             view: Mutex::new(None),
             tile_roi: Mutex::new(None),
             test_ops,
+            test_gpu: Mutex::new(None),
         });
         Self::spawn_threads(shared)
     }
@@ -459,10 +520,14 @@ impl Renderer for Worker {
         if let (Some(hint), Some(fit)) = (hint, self.last_preview.as_ref()) {
             if fit.id == hint.fit_id && fit.resolution == Resolution::Fit {
                 grainy_core::timing::preview_event("idle_tile_armed", fit.id);
+                #[cfg(test)]
+                let tile_delay = self.shared.test_ops.tile_delay;
+                #[cfg(not(test))]
+                let tile_delay = Duration::from_millis(2250);
                 queues.idle_tile = Some(Arc::new(IdleTile {
                     hint,
                     fit: fit.clone(),
-                    deadline: Instant::now() + Duration::from_millis(2250),
+                    deadline: Instant::now() + tile_delay,
                     work: Arc::default(),
                     phase: AtomicU8::new(WAITING),
                 }));
@@ -715,6 +780,7 @@ mod idle_tile_tests {
             view: Default::default(),
             tile_roi: Default::default(),
             test_ops: Arc::new(TestOps::default()),
+            test_gpu: Default::default(),
         });
         let (tx, rx) = std::sync::mpsc::channel();
         let wait_shared = shared.clone();
@@ -1476,6 +1542,8 @@ struct PreviewState {
     last_stats: Option<WholeStats>,
     zoom_source: Option<Arc<ZoomSource>>,
     verifying: Option<Verifying>,
+    /// A prepared tile whose full-resolution request yielded to a newer request for the same original.
+    kept_tile: Option<WarmTile>,
 }
 
 /// A fit source is reduced to the view only when that saves at least this share of its long side.
@@ -1506,13 +1574,29 @@ impl PreviewState {
             last_stats: None,
             zoom_source: None,
             verifying: None,
+            kept_tile: None,
         }
+    }
+
+    fn drop_kept_tile(&mut self) {
+        if self.kept_tile.take().is_some() {
+            if let Some(gpu) = &self.gpu {
+                gpu.poll_device();
+            }
+            grainy_core::timing::preview_event("idle_tile_released", 0);
+        }
+    }
+
+    fn replace_kept_tile(&mut self, tile: WarmTile) {
+        self.drop_kept_tile();
+        self.kept_tile = Some(tile);
     }
 
     fn reap_finished_verifying(&mut self) {
         if self.verifying.as_ref().is_some_and(|v| matches!(v.outcome.get(), Some(VerifyOutcome::Rejected))) {
             self.verifying = None;
             self.zoom_source = None;
+            self.drop_kept_tile();
         } else if let Some(v) = &mut self.verifying {
             if v.outcome.get().is_some() {
                 if let Some(handle) = v.handle.take() {
@@ -1537,6 +1621,7 @@ impl PreviewState {
                 match wait {
                     VerifyWait::Done => {
                         let Some(v) = self.verifying.take() else {
+                            self.drop_kept_tile();
                             return PreparedDecision::Reload;
                         };
                         self.zoom_source = None;
@@ -1549,6 +1634,7 @@ impl PreviewState {
                                     hook(&job.path);
                                 }
                                 if LoadSettings::new(&job.path, &job.settings) != *key {
+                                    self.drop_kept_tile();
                                     let superseded = {
                                         let q = lock(&shared.queues);
                                         shared.shutdown.load(Ordering::Acquire) || q.preview.is_some()
@@ -1566,6 +1652,8 @@ impl PreviewState {
                                             .as_ref()
                                             .is_some_and(|n| !same_original_in_memory(&job.path, key, &n.job))
                                     {
+                                        drop(q);
+                                        self.drop_kept_tile();
                                         return PreparedDecision::Superseded;
                                     }
                                     q.preview.as_ref().is_some_and(|n| n.job.resolution == Resolution::Full)
@@ -1578,6 +1666,7 @@ impl PreviewState {
                                 return PreparedDecision::Ready { photo, metadata, newer_full_waiting };
                             }
                             Some(VerifyOutcome::Rejected) | None => {
+                                self.drop_kept_tile();
                                 let superseded = {
                                     let q = lock(&shared.queues);
                                     shared.shutdown.load(Ordering::Acquire) || q.preview.is_some()
@@ -1594,6 +1683,7 @@ impl PreviewState {
                     VerifyWait::SupersededOther => {
                         self.verifying = None;
                         self.zoom_source = None;
+                        self.drop_kept_tile();
                         return PreparedDecision::Superseded;
                     }
                 }
@@ -1604,6 +1694,7 @@ impl PreviewState {
             };
             if !slot.started.load(Ordering::Acquire) {
                 self.zoom_source = None;
+                self.drop_kept_tile();
                 return PreparedDecision::Reload;
             }
             if !slot.done.load(Ordering::Acquire) {
@@ -1612,16 +1703,19 @@ impl PreviewState {
                     DecodeWait::SupersededSame => return PreparedDecision::Superseded,
                     DecodeWait::SupersededOther => {
                         self.zoom_source = None;
+                        self.drop_kept_tile();
                         return PreparedDecision::Superseded;
                     }
                 }
             }
             let Some(prepared) = slot.decoded.get().and_then(Option::as_ref).cloned() else {
                 self.zoom_source = None;
+                self.drop_kept_tile();
                 return PreparedDecision::Reload;
             };
             if LoadSettings::new(&job.path, &job.settings) != *key {
                 self.zoom_source = None;
+                self.drop_kept_tile();
                 return PreparedDecision::Reload;
             }
             let gate = verifier_gate(shared);
@@ -1630,15 +1724,18 @@ impl PreviewState {
                 GateWait::SupersededSame => return PreparedDecision::Superseded,
                 GateWait::SupersededOther => {
                     self.zoom_source = None;
+                    self.drop_kept_tile();
                     return PreparedDecision::Superseded;
                 }
                 GateWait::TimedOut => {
                     self.zoom_source = None;
+                    self.drop_kept_tile();
                     return PreparedDecision::Reload;
                 }
             }
             let Some(verifying) = spawn_verifier(shared, gate, prepared, job, key) else {
                 self.zoom_source = None;
+                self.drop_kept_tile();
                 return PreparedDecision::Reload;
             };
             self.verifying = Some(verifying);
@@ -1686,6 +1783,9 @@ impl PreviewState {
         }
         if self.zoom_source.as_ref().is_some_and(|slot| slot.path != job.path || slot.key != key) {
             self.zoom_source = None;
+        }
+        if self.kept_tile.as_ref().is_some_and(|tile| !tile.matches_original(job.photo, &job.path, &key)) {
+            self.drop_kept_tile();
         }
 
         if let Some(at) = self
@@ -1791,6 +1891,9 @@ impl PreviewState {
 
     fn warm_tile(&mut self, plan: &IdleTile) -> Option<WarmTile> {
         let job = &plan.fit;
+        if job.crop != Crop::Cropped {
+            return None;
+        }
         let key = LoadSettings::new(&job.path, &job.settings);
         // Only stage an original the foreground will still validate by content digest.
         // An already zoomed original keeps its normal resident cache.
@@ -1813,7 +1916,16 @@ impl PreviewState {
         let cache = gpu.while_idle(plan.work.clone(), || {
             grainy_engine::gpu::GpuCache::prepare_tile(image, &job.settings.0, &options, gpu, token, tile)
         })?;
-        (!plan.work.cancelled()).then(|| WarmTile { source: Arc::downgrade(&photo), token, cache })
+        (!plan.work.cancelled()).then(|| WarmTile {
+            photo: job.photo,
+            path: job.path.clone(),
+            key,
+            crop: job.crop,
+            roi: plan.hint.roi,
+            source: Arc::downgrade(&photo),
+            token,
+            cache,
+        })
     }
 
     fn prepare_zoom(&mut self, job: &PreviewJob, original: (u32, u32)) -> bool {
@@ -1891,7 +2003,10 @@ impl PreviewState {
     }
 
     fn render(&mut self, job: &PreviewJob, inputs: RenderInputs<'_>) -> Result<Option<Frame>, String> {
-        let RenderInputs { monitor, soft_proof, hdr_view, view, tile_roi, promotion } = inputs;
+        let RenderInputs { monitor, soft_proof, hdr_view, view, mut tile_roi, promotion } = inputs;
+        if let Some(warm) = promotion {
+            self.replace_kept_tile(warm);
+        }
         let started = Instant::now();
         let zero_copy_gpu = self.gpu.as_ref().is_some_and(|g| g.has_shared_device());
         // A new monitor's LittleCMS bounds depend only on its profile. Build them alongside
@@ -1910,36 +2025,12 @@ impl PreviewState {
             self.source(job)
         } {
             Ok(Some(at)) => at,
-            other => {
-                if promotion.is_some() {
-                    drop(promotion);
-                    if let Some(gpu) = &self.gpu {
-                        gpu.poll_device();
-                    }
-                }
-                return other.map(|_| None);
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                self.drop_kept_tile();
+                return Err(err);
             }
         };
-        if let Some(warm) = promotion {
-            let adopted = if warm.source.ptr_eq(&Arc::downgrade(&self.sources[at].photo)) {
-                let token = warm.token;
-                if self.gpu.as_mut().is_some_and(|gpu| gpu.accept_full_cache(warm.cache)) {
-                    self.sources[at].token = token;
-                    grainy_core::timing::preview_event("idle_tile_hit", job.id);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                drop(warm);
-                false
-            };
-            if !adopted {
-                if let Some(gpu) = &self.gpu {
-                    gpu.poll_device();
-                }
-            }
-        }
         let effective = grainy_engine::working_settings(&job.settings.0);
         let fit_long = view
             .filter(|_| job.resolution == Resolution::Fit)
@@ -1963,6 +2054,36 @@ impl PreviewState {
         let reduce = fit_long.filter(|&long| self.sources[at].would_reduce(long));
         if let Some(long) = reduce {
             self.reduce(at, long)?;
+        }
+        if job.resolution == Resolution::Full {
+            let has_stats = self.last_stats.as_ref().is_some_and(|s| s.matches(job));
+            if let Some(warm) = self.kept_tile.take() {
+                let adopted = if warm.fits(job, &self.sources[at], &effective, soft_proof, has_stats, tile_roi) {
+                    let token = warm.token;
+                    let roi = warm.roi;
+                    if self.gpu.as_mut().is_some_and(|gpu| gpu.accept_full_cache(warm.cache)) {
+                        self.sources[at].token = token;
+                        tile_roi = Some(roi);
+                        grainy_core::timing::preview_event("idle_tile_hit", job.id);
+                        #[cfg(test)]
+                        if let Some(hook) = self.worker.upgrade().and_then(|s| s.test_ops.on_idle_tile_hit.clone()) {
+                            hook(job.id);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    drop(warm);
+                    false
+                };
+                if !adopted {
+                    if let Some(gpu) = &self.gpu {
+                        gpu.poll_device();
+                    }
+                    grainy_core::timing::preview_event("idle_tile_released", job.id);
+                }
+            }
         }
         let source = match (&self.reduced, reduce) {
             (Some((_, _, reduced)), Some(_)) => reduced,
@@ -2157,6 +2278,12 @@ impl PreviewState {
     }
 }
 
+impl Drop for PreviewState {
+    fn drop(&mut self) {
+        self.drop_kept_tile();
+    }
+}
+
 fn caught<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err("internal error".to_owned()))
 }
@@ -2233,6 +2360,19 @@ fn monitor_and_histogram_share_one_develop_and_zoom_keeps_the_fit_stages() {
 }
 
 fn preview_loop(shared: &Arc<Shared>) {
+    #[cfg(test)]
+    struct ExitNotify(Option<WaitHook>);
+    #[cfg(test)]
+    impl Drop for ExitNotify {
+        fn drop(&mut self) {
+            if let Some(hook) = self.0.take() {
+                hook();
+            }
+        }
+    }
+    #[cfg(test)]
+    let _exit_notify = ExitNotify(shared.test_ops.on_preview_exit.clone());
+
     let mut state = PreviewState::new(shared.gpu.clone(), shared.shared_wgpu.clone());
     state.library.clone_from(&shared.library);
     state.worker = Arc::downgrade(shared);
@@ -2248,6 +2388,13 @@ fn preview_loop(shared: &Arc<Shared>) {
             let mut queues = lock(&shared.queues);
             loop {
                 if shared.shutdown.load(Ordering::SeqCst) {
+                    drop(queues);
+                    if prepared.take().is_some() {
+                        if let Some(gpu) = &state.gpu {
+                            gpu.poll_device();
+                        }
+                    }
+                    state.drop_kept_tile();
                     return;
                 }
                 if let Some(job) = queues.preview.take() {
@@ -2263,6 +2410,12 @@ fn preview_loop(shared: &Arc<Shared>) {
                         gpu.poll_device();
                     }
                     grainy_core::timing::preview_event("idle_tile_released", 0);
+                    queues = lock(&shared.queues);
+                    continue;
+                }
+                if state.kept_tile.is_some() && state.gpu.as_ref().is_none_or(|g| !g.can_accept_full_cache()) {
+                    drop(queues);
+                    state.drop_kept_tile();
                     queues = lock(&shared.queues);
                     continue;
                 }
@@ -2321,7 +2474,17 @@ fn preview_loop(shared: &Arc<Shared>) {
                     if let Ok(Some(tile)) = caught(|| Ok(state.warm_tile(&plan))) {
                         plan.phase.store(READY, Ordering::Release);
                         grainy_core::timing::preview_event("idle_tile_ready", plan.fit.id);
-                        prepared = Some((plan, tile));
+                        state.drop_kept_tile();
+                        prepared = Some((plan.clone(), tile));
+                        #[cfg(test)]
+                        {
+                            if let Some(gpu) = state.gpu.as_ref().and_then(|g| g.gpu_arc()) {
+                                *lock(&shared.test_gpu) = Some(gpu);
+                            }
+                            if let Some(hook) = &shared.test_ops.on_idle_tile_ready {
+                                hook(plan.fit.id);
+                            }
+                        }
                     } else {
                         plan.phase.store(SKIPPED, Ordering::Release);
                     }
@@ -2360,8 +2523,15 @@ fn preview_loop(shared: &Arc<Shared>) {
             Ok(())
         });
         let QueuedPreview { job, view, tile_roi, warm } = queued;
-        let promotion =
-            warm.and_then(|plan| prepared.take_if(|(owner, _)| Arc::ptr_eq(owner, &plan)).map(|(_, tile)| tile));
+        let promotion = match warm {
+            Some(plan) => prepared.take_if(|(owner, _)| Arc::ptr_eq(owner, &plan)).map(|(_, tile)| tile),
+            None => {
+                if let Some((_, tile)) = prepared.take_if(|(owner, _)| owner.work.promoted()) {
+                    state.replace_kept_tile(tile);
+                }
+                None
+            }
+        };
         let monitor = lock(&shared.monitor).clone();
         let soft_proof = lock(&shared.soft_proof).clone();
         let hdr_view = *lock(&shared.hdr_view);
@@ -2392,6 +2562,10 @@ fn preview_loop(shared: &Arc<Shared>) {
             })
         }) {
             Ok(Some(mut frame)) => {
+                #[cfg(test)]
+                if let Some(gpu) = state.gpu.as_ref().and_then(|g| g.gpu_arc()) {
+                    *lock(&shared.test_gpu) = Some(gpu);
+                }
                 #[cfg(test)]
                 let allow_zoom = frame.gpu.is_some() || shared.test_ops.allow_cpu_zoom;
                 #[cfg(not(test))]
@@ -2439,6 +2613,7 @@ fn preview_loop(shared: &Arc<Shared>) {
                 continue;
             }
             Err(message) => {
+                state.drop_kept_tile();
                 log::warn!("render of {} failed: {message}", job.path.display());
                 Reply::Failed { id: job.id, photo: job.photo, message }
             }

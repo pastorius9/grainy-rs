@@ -196,12 +196,21 @@ impl PreviewGpu {
         None
     }
 
+    pub(crate) fn can_accept_full_cache(&self) -> bool {
+        self.shared_device && self.gpu.is_some() && self.control.enabled()
+    }
+
     pub(crate) fn accept_full_cache(&mut self, cache: GpuCache) -> bool {
-        if !self.shared_device || self.gpu.is_none() || !self.control.enabled() {
+        if !self.can_accept_full_cache() {
             return false;
         }
         self.cache[1] = cache;
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gpu_arc(&self) -> Option<Arc<Gpu>> {
+        self.gpu.clone()
     }
 
     pub(crate) fn poll_device(&self) {
