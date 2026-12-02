@@ -2510,14 +2510,15 @@ fn p6_photo_changed_render_counts_and_no_stale_frame_or_skipped_render() {
 
     // 1) Initial open of photo 1 (a legacy DNG whose `after_load` calls `store_metadata` -> `set_origin`)
     //    must submit ONLY 1 render (set_origin must NOT bump edit.version() or cause a duplicate render!).
-    let _ = settle_app(&ctx, &mut app, 10);
+    let _ = settle_app(&ctx, &mut app, 250);
     let r_open = render_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(r_open, 1, "initial open of DNG must submit exactly 1 render (never double-render on set_origin)");
     assert!(app.cx.frame().is_some());
 
     // 2) Listing refresh where open photo stays id1 -> 0 extra render requests.
     app.cx.doc.request_refresh(false);
-    let _ = settle_app(&ctx, &mut app, 10);
+    let _ = settle_app(&ctx, &mut app, 250);
+    assert!(app.cx.idle(), "listing refresh must settle");
     assert_eq!(
         render_count.load(std::sync::atomic::Ordering::SeqCst),
         r_open,
@@ -2526,7 +2527,7 @@ fn p6_photo_changed_render_counts_and_no_stale_frame_or_skipped_render() {
 
     // 3) Switch photo 1 -> photo 2 -> exactly 1 render request (identical to 97f5c1cd!).
     app.cx.select_photo(1);
-    let _ = settle_app(&ctx, &mut app, 10);
+    let _ = settle_app(&ctx, &mut app, 250);
     let r_switch = render_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(r_switch - r_open, 1, "select_photo switch = 1 render (matches 97f5c1cd)");
     assert_eq!(app.cx.frame().unwrap().photo, id2);
@@ -2540,7 +2541,8 @@ fn p6_photo_changed_render_counts_and_no_stale_frame_or_skipped_render() {
         missing: 0,
     };
     crate::folders::apply_many(&mut app.cx, vec![plan_other]).unwrap();
-    let _ = settle_app(&ctx, &mut app, 10);
+    let _ = settle_app(&ctx, &mut app, 250);
+    assert!(app.cx.idle(), "non-open ApplyRelinks listing refresh must settle");
     assert_eq!(
         render_count.load(std::sync::atomic::Ordering::SeqCst),
         r_switch,
@@ -2559,7 +2561,8 @@ fn p6_photo_changed_render_counts_and_no_stale_frame_or_skipped_render() {
     crate::commands::files::relink_to(&mut app.cx, &p2_new);
     // Unpause now so the stale pre-relink reply arrives alongside the reopen!
     paused.store(false, std::sync::atomic::Ordering::SeqCst);
-    let _ = settle_app(&ctx, &mut app, 15);
+    let _ = settle_app(&ctx, &mut app, 250);
+    assert!(app.cx.idle(), "Relink listing refresh must settle");
     let r_relink = render_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         r_relink - r_before_relink,
@@ -2579,7 +2582,8 @@ fn p6_photo_changed_render_counts_and_no_stale_frame_or_skipped_render() {
         missing: 0,
     };
     crate::folders::apply_many(&mut app.cx, vec![plan_open]).unwrap();
-    let _ = settle_app(&ctx, &mut app, 15);
+    let _ = settle_app(&ctx, &mut app, 250);
+    assert!(app.cx.idle(), "open ApplyRelinks listing refresh must settle");
     let r_apply_open = render_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(r_apply_open - r_relink, 1, "ApplyRelinks of open photo = 1 fresh render");
     assert!(app.cx.frame().is_some());
@@ -2588,7 +2592,8 @@ fn p6_photo_changed_render_counts_and_no_stale_frame_or_skipped_render() {
     let backup = temp.path().join("backup.sqlite");
     app.cx.doc.file_op(crate::document::catalog::files::FileOp::Backup { path: backup.clone() }).unwrap();
     crate::commands::files::restore_from(&mut app.cx, &backup);
-    let _ = settle_app(&ctx, &mut app, 15);
+    let _ = settle_app(&ctx, &mut app, 250);
+    assert!(app.cx.idle(), "Restore listing refresh must settle");
     let r_restore = render_count.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(r_restore - r_apply_open, 1, "Restore = 1 fresh render");
     assert!(app.cx.frame().is_some());
