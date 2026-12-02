@@ -389,7 +389,10 @@ fn p2_300_waiting_dngs_all_reset_past_10s_and_open_light_goes_first() {
 
     let mut doc = CatalogDocument::with_catalog(catalog).unwrap();
     doc.set_mono_clock(Arc::clone(&clock));
-    doc.set_probe_pool(origin::DngProbePool::with_prober(4, 64, Arc::clone(&clock), prober));
+    // One reader thread: the synthetic clock moves 50 ms per finished read, so with two concurrent reads on
+    // a busy CI runner one stalled read could see the other finish 200 reads and count as a 10 s read that
+    // timed out (a test artifact; a real read must really take 10 s). One thread keeps each read at 50 ms.
+    doc.set_probe_pool(origin::DngProbePool::with_prober(1, 64, Arc::clone(&clock), prober));
     doc.refresh_now().unwrap();
 
     let ctx = egui::Context::default();
