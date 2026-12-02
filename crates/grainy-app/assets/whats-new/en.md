@@ -2,6 +2,14 @@
 
 The notes Grainy RS shows the first time it opens after an update (Korean: ko.md). Each new version adds a `## version — title` section to this file and to ko.md. The GitHub release notes are in docs/releases.
 
+## 0.8.0 — A new look, Sync that keeps masks, faster 1:1 zoom
+
+- **The new look, stage 1.** The screen is darker and calmer, and each panel's header shows what you changed in it. Buttons and shortcuts stay where they were.
+- **Sync and Paste no longer erase masks and healing.** They are not copied by default. Tick them to copy them as before.
+- **Built-in presets never change masks or healing.** When you save a preset, you can choose to include masks and healing (off by default).
+- **Resetting a RAW photo takes it back to how it looked right after import.** Double-clicking a slider does the same for that value.
+- **1:1 zoom is almost instant once a photo has been on screen for a moment.** In tests inside the app it took 0.04–0.05 seconds instead of 0.26–0.31.
+
 ## 0.7.0 — Export presets and watermarks, faster 1:1 zoom
 
 - **Save the export settings you use often as presets.** Six are built in, including ones for the web and for print. Check several to export with all of them at once.
