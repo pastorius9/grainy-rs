@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use grainy_core::{Image, Plane, Settings};
 
-use crate::pool::{BatchPool, Lease, Pool};
+use crate::pool::{BatchPool, IdleAccounting, Lease, Pool};
 use crate::{params, Error, Resident, Result};
 
 const SLAB_BYTES: u64 = 64 * 1024;
@@ -35,6 +35,20 @@ impl IdleWork {
     pub fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
+    pub fn promoted(&self) -> bool {
+        self.foreground.load(Ordering::Acquire)
+    }
+}
+
+/// Snapshot of foreground pool idle storage and live optional-tile GPU buffers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolCounters {
+    pub foreground_idle_buffers: usize,
+    pub foreground_idle_bytes: u64,
+    pub idle_tile_live_buffers: usize,
+    pub idle_tile_live_bytes: u64,
+    pub idle_tile_allocations: usize,
+    pub idle_tile_releases: usize,
 }
 
 struct IdleTile {
@@ -105,6 +119,7 @@ pub struct Gpu {
     pub(crate) box2_taps: wgpu::Buffer,
     staging: Arc<Mutex<Pool>>,
     batch_buffers: Arc<BatchBuffers>,
+    idle_accounting: Arc<IdleAccounting>,
     pub(crate) film_stocks: Mutex<HashMap<String, Arc<wgpu::Buffer>>>,
 }
 
@@ -510,6 +525,7 @@ impl Gpu {
             laplacian_layout,
             staging: Pool::new(512 * 1024 * 1024, 2),
             batch_buffers: BatchBuffers::new(),
+            idle_accounting: Arc::new(IdleAccounting::default()),
             film_stocks: Mutex::new(HashMap::new()),
         };
         if own_callbacks {
@@ -542,6 +558,22 @@ impl Gpu {
     /// Port of `native_gpu.status`: the selected adapter and backend.
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
         &self.info
+    }
+
+    /// Snapshot of foreground buffer-pool storage and live optional-tile GPU buffers.
+    pub fn pool_counters(&self) -> PoolCounters {
+        let (foreground_idle_buffers, foreground_idle_bytes) =
+            self.batch_buffers.outputs.lock().unwrap_or_else(std::sync::PoisonError::into_inner).idle_stats();
+        let (idle_tile_live_buffers, idle_tile_live_bytes, idle_tile_allocations, idle_tile_releases) =
+            self.idle_accounting.snapshot();
+        PoolCounters {
+            foreground_idle_buffers,
+            foreground_idle_bytes,
+            idle_tile_live_buffers,
+            idle_tile_live_bytes,
+            idle_tile_allocations,
+            idle_tile_releases,
+        }
     }
 
     /// Fence each dispatch of an interruptible background tile. Keep the ordinary
@@ -621,7 +653,9 @@ impl Gpu {
             wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         )?;
         self.check()?;
-        Ok(Frame { buffer, width, height, owner: self.owner, _lease: None })
+        let lease = IDLE_TILE
+            .with_borrow(|slot| slot.is_some().then(|| Lease::idle_upload(buffer.size(), &self.idle_accounting)));
+        Ok(Frame { buffer, width, height, owner: self.owner, _lease: lease })
     }
 
     /// Port of the readback in `native_gpu.develop_resident`; waits with a bounded timeout and returns device errors.
@@ -941,6 +975,14 @@ impl<'a> Batch<'a> {
         }))
     }
 
+    fn lease_output(&self, out: &wgpu::Buffer) -> Arc<Lease> {
+        if Arc::ptr_eq(&self.pools, &self.gpu.batch_buffers) {
+            Lease::from_batch(out, &self.outputs)
+        } else {
+            Lease::from_batch_tracked(out, &self.outputs, &self.gpu.idle_accounting)
+        }
+    }
+
     pub(crate) fn alloc_frame(&mut self, width: usize, height: usize) -> Result<Frame> {
         let bytes = self.gpu.bytes(height, width)?;
         let out = self.outputs.take(
@@ -952,7 +994,7 @@ impl<'a> Batch<'a> {
                 mapped_at_creation: false,
             },
         );
-        let lease = Lease::from_batch(&out, &self.outputs);
+        let lease = self.lease_output(&out);
         Ok(Frame { buffer: out, width, height, owner: self.gpu.owner, _lease: Some(lease) })
     }
 
@@ -1037,7 +1079,7 @@ impl<'a> Batch<'a> {
         }
         self.pending += 1;
         self.yield_idle_dispatch()?;
-        let lease = Lease::from_batch(&out, &self.outputs);
+        let lease = self.lease_output(&out);
         Ok(Frame {
             buffer: out,
             width: source.width,
@@ -1104,7 +1146,7 @@ impl<'a> Batch<'a> {
         }
         self.pending += 1;
         self.yield_idle_dispatch()?;
-        let lease = Lease::from_batch(&out, &self.outputs);
+        let lease = self.lease_output(&out);
         Ok(Frame { buffer: out, width: out_width, height: out_height, owner: self.gpu.owner, _lease: Some(lease) })
     }
 
